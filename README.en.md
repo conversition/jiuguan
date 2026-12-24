@@ -1,42 +1,84 @@
 <p align="center">
-  <img src="docs/assets/jiuguan-banner.svg" width="100%" alt="Jiuguan — a local-first, controllable multi-Agent role-play platform">
+  <img src="docs/assets/jiuguan-banner.svg" width="100%" alt="Jiuguan · A story studio by the lake">
+</p>
+
+<p align="center"><a href="README.md">简体中文</a> · <strong>English</strong></p>
+
+<h1 align="center">Jiuguan · From role-play to film</h1>
+
+<p align="center">A local-first workspace for long-form stories, storyboards, voice and video.</p>
+
+<p align="center">
+  <a href="https://github.com/conversition/jiuguan/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/conversition/jiuguan?style=flat-square&amp;label=Release&amp;color=e4a556&amp;labelColor=14293e"></a>
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-507f83?style=flat-square&amp;labelColor=14293e"></a>
+  <img alt="Node.js 22.22.2" src="https://img.shields.io/badge/Node.js-22.22.2-507f83?style=flat-square&amp;labelColor=14293e">
+  <img alt="Windows 10 / 11" src="https://img.shields.io/badge/Windows-10%20%2F%2011-507f83?style=flat-square&amp;labelColor=14293e">
 </p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · <strong>English</strong>
+  <a href="https://github.com/conversition/jiuguan/releases/latest"><strong>Download</strong></a>　·　
+  <a href="#quick-start">Quick start</a>　·　
+  <a href="docs/MODELS.md">Models</a>　·　
+  <a href="docs/AGENT-自主安装交接.md">Agent setup</a>　·　
+  <a href="https://github.com/conversition/jiuguan/issues">Issues</a>
 </p>
 
-# Jiuguan
+## One scene, three shots
 
-Jiuguan is a **Windows-first, local-first** role-play chat host inspired by the asset workflow of
-SillyTavern. It combines character cards, worldbooks, presets, Skills, persistent sessions,
-streaming generation, private mobile access and a bounded multi-Agent runtime.
+> “Still open?” someone calls from the boat. A gust catches the lantern by the door. After a long pause, the door opens. “I saved you the window seat.”
 
-Jiuguan is not an official SillyTavern fork or affiliated project. SillyTavern focuses on a mature
-front-end ecosystem; Jiuguan currently focuses on server-side state, context orchestration,
-controlled autonomy and one source of truth shared by PC and phone.
+![Illustrated storyboard showing a moonlit lake, a lantern and a lakeside inn](docs/assets/three-shots.svg)
 
-> [!IMPORTANT]
-> This public `v0.3.0` repository contains no user sessions, character cards, worldbooks, presets,
-> learned Skills, installed plugins, API keys, device credentials, private hostnames or signing
-> material. Empty asset lists on first launch are expected.
+*The Window Seat · Original storyboard illustration with sample timing and tracks.*
 
-[Agent installation and model checklist](docs/MODELS.md)
+| Shot | Picture | Sound |
+| --- | --- | --- |
+| 01 · 0–3 s | A small boat turns toward the shore. | An oar lifts from the water. A voice calls out. |
+| 02 · 3–5 s | Lantern light sweeps across the doorframe. | Wind rises. A latch clicks. |
+| 03 · 5–9 s | A sliver of warm light falls across the steps. | “I saved you the window seat.” |
 
-## Source update
+Find the scene by conversation turn, drag the timing of an action, or ask the AI to revise just the second shot. Try “Let the lantern swing once more before the latch clicks.” Review the edit alongside the source passage before generating video.
 
-Session transfer, screenplay editing, storyboards and optional local media integrations are included. Windows launchers use %LOCALAPPDATA%\Jiuguan\public-data. Back up older sessions and use session export/import to migrate. Supply your own compatible H3 API graph via JG_H3_TEMPLATE and configure voice engines in tools/voice/config.local.json. See [third-party notices](THIRD_PARTY.md).
+## Inside the studio
 
+| Workspace | What you can do |
+| --- | --- |
+| **Role-play** | Import character cards, worldbooks and presets. Follow long stories with character state, a plot index and memory retrieval. |
+| **Screenplay** | Select a passage, direct or adapt it, then bring the result back to its scene. Switch between prose and script. |
+| **Storyboards** | Start with guided steps or switch to advanced controls. Edit one shot, assign references and check costume continuity before finalizing H3 shots. |
+| **Illustration** | Connect ComfyUI, choose a style workflow, illustrate a turn or a specific shot and inspect the prompts used at each stage. |
+| **Voice** | Organize recordings by character and delivery, audition individual lines and select takes. VoiceStudio handles synthesis with optional RVC conversion. |
+| **Editing** | Locate missing assets from the scene overview. Arrange video, dialogue, ambience, foley and your own music on separate tracks, then export one or more scenes. |
 
-## Highlights
+**Moving to another PC?** Save your drafts, export a full session package, preview its contents on the second PC and import it. For later transfers, compare progress with an incremental package. Keep packages private. Configure provider credentials and external engines separately on each device.
 
-- React web client and Node.js host
-- Character-card, worldbook, preset, regex and Skill management infrastructure
-- SQLite session truth with optional PostgreSQL/pgvector semantic indexing
-- Streaming turns, reconnect/recovery and mobile-oriented UI
-- Generic plugin host and first-party CommandCode Provider source
-- PolicyRouter, Context Compiler and bounded Harness infrastructure
-- Tailscale-only private HTTPS launcher and Android packaging source
+## Quick start
+
+On Windows 10/11 x64, install Node.js `22.22.2` and pnpm `10.33.0`. [Download the source ZIP](https://github.com/conversition/jiuguan/releases/download/v0.3.0/jiuguan-v0.3.0-clean-source.zip) and extract it into a new folder. Run these commands from the directory containing `package.json`.
+
+```powershell
+pnpm public:verify
+pnpm install --frozen-lockfile
+pnpm build
+pnpm smoke
+```
+
+Run the clean-source check before the first build. Double-click **一键启动.bat**, configure the Provider panel and import your own character card. The initial library is empty. Chat works without installing any media engines.
+
+<details>
+<summary><strong>Optional models and engines</strong></summary>
+
+```powershell
+pnpm models list
+pnpm models pull memory
+pnpm models test memory
+```
+
+The offline BGE test checks for a 512-dimensional embedding. See the [model checklist](docs/MODELS.md) for voice weights. Supply compatible local engines, a ComfyUI workflow and an H3 API graph via `JG_H3_TEMPLATE`. FFmpeg is required for film export. See [third-party notices](THIRD_PARTY.md).
+
+</details>
+
+Windows launchers use `%LOCALAPPDATA%\Jiuguan\public-data`. Back up older sessions and migrate using session packages. Data stays on the host PC. Remote providers receive the prompts and context needed for the requests you make.
 
 ## Public-safe defaults
 
@@ -53,45 +95,6 @@ start fail-closed:
 
 No historical test session or authorization window is bundled. Enabling a lane requires an exact
 session, a physical-request ceiling, a cost ceiling and a rollback policy.
-
-## Snapshot update (2026-11-05)
-
-This snapshot re-exports the internal development line `5a0aa7d`:
-
-- ChatSession moved into its own `packages/session` package; turn commit, context assembly and state
-  writes now share one entry point.
-- Added `packages/skill-hub` with the Skill package lifecycle commands
-  (`skill:package-propose / verify / apply / migrate`) and the `skill:real-*` gates.
-- Added the Agent loop production dispatcher, admission fences, completion gates and an evidence
-  ledger — all still disabled by the public profile.
-- Added `packages/agent-closure` and `pnpm p16:closure-report` for per-domain closure evidence.
-- Variable patch applies and rollbacks are recorded as body-free, INSERT-only observations.
-- Model IDs may contain non-ASCII characters, fixing 500s on providers that use Chinese model names.
-- The asset library now resolves through `JG_ASSET_BASE` or `<data dir>\library`.
-
-Style and procedure text tables ship **empty** in the public tree: they are user assets, materialised
-locally with `JG_STYLE_SRC` and `pnpm style:import`. Worldbooks are never preselected.
-
-## Quick start
-
-Requirements: Windows 10/11 x64, Node.js `22.22.2`, pnpm `10.33.0`, Git and a modern browser.
-
-```powershell
-git clone https://github.com/conversition/jiuguan.git
-Set-Location jiuguan
-
-pnpm install --frozen-lockfile
-pnpm public:verify
-pnpm build
-pnpm smoke
-```
-
-Then run `一键启动.bat`. The local UI opens at `http://localhost:5173` and the API binds to
-`127.0.0.1:17800`. Stop it with `停止.bat`.
-
-Configure your own Provider in the UI, then import only content that you own or are permitted to
-use. Local-first means data and credentials remain on the PC host; it does not mean that a
-user-selected remote model runs offline.
 
 ## Mobile access
 
