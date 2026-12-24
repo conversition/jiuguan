@@ -1,7 +1,8 @@
 import { lookup as lookupDns } from 'node:dns/promises';
-import { request as httpRequest, type IncomingHttpHeaders } from 'node:http';
+import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { isIP, type LookupFunction } from 'node:net';
+import { connect as tcpConnect, isIP, type LookupFunction, type Socket } from 'node:net';
+import { connect as tlsConnect } from 'node:tls';
 
 export type SafeFetchErrorCode =
   | 'aborted'
@@ -33,6 +34,8 @@ export interface SafeFetchOptions {
   allowNonStandardPortForTests?: boolean;
   /** 调用方生命周期；中止时销毁当前连接并拒绝后续重定向。 */
   signal?: AbortSignal;
+  /** 可选 HTTP CONNECT 代理 URL（`''` 强制禁用，未传且非测试环境读取 `JG_ASSET_PROXY_URL`）。 */
+  proxyUrl?: string;
 }
 
 export interface SafeFetchResult {
@@ -281,6 +284,204 @@ interface SingleResponse extends SafeFetchResult {
   redirect?: string;
 }
 
+interface ProxyConfig {
+  host: string;
+  port: number;
+}
+
+function resolveProxyConfig(options: SafeFetchOptions): ProxyConfig | undefined {
+  if (options.proxyUrl === '') return undefined;
+  const raw = options.proxyUrl !== undefined
+    ? options.proxyUrl.trim()
+    : (options.allowPrivateNetworkForTests ? '' : (process.env.JG_ASSET_PROXY_URL ?? '').trim());
+  if (!raw) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new SafeFetchError('invalid-url', '资源代理 URL 无效');
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+    throw new SafeFetchError('invalid-url', '资源代理配置必须为无凭据 http(s)');
+  }
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  if (!Number.isInteger(port) || port < 1 || port > 65_535 || !parsed.hostname) {
+    throw new SafeFetchError('invalid-url', '资源代理端口或主机无效');
+  }
+  return { host: parsed.hostname.replace(/^\[|\]$/g, ''), port };
+}
+
+function attachIncomingResponse(
+  response: IncomingMessage,
+  url: URL,
+  options: SafeFetchOptions,
+  succeed: (value: SingleResponse) => void,
+  fail: (error: unknown) => void,
+  onEnded: () => void,
+): void {
+  const status = response.statusCode ?? 0;
+  const location = response.headers.location;
+  if ([301, 302, 303, 307, 308].includes(status) && location) {
+    let redirect: string;
+    try {
+      redirect = new URL(location, url).toString();
+    } catch {
+      response.destroy();
+      fail(new SafeFetchError('invalid-url', '资源重定向地址无效'));
+      return;
+    }
+    succeed({ status, headers: response.headers, body: Buffer.alloc(0), finalUrl: url.toString(), redirect });
+    response.destroy();
+    return;
+  }
+  const declared = Number(response.headers['content-length']);
+  if (Number.isFinite(declared) && declared > options.maxBytes) {
+    fail(new SafeFetchError('response-too-large', '资源响应超过大小上限'));
+    response.destroy();
+    return;
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  response.on('data', (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > options.maxBytes || chunks.length >= MAX_RESPONSE_CHUNKS) {
+      fail(new SafeFetchError('response-too-large', '资源响应超过大小或分片上限'));
+      response.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  response.once('end', () => {
+    onEnded();
+    succeed({ status, headers: response.headers, body: Buffer.concat(chunks, size), finalUrl: url.toString() });
+  });
+}
+
+function openConnectTunnel(
+  proxy: ProxyConfig,
+  targetHost: string,
+  targetPort: number,
+  waitMs: number,
+  signal?: AbortSignal,
+): Promise<Socket> {
+  return new Promise((resolveSocket, rejectSocket) => {
+    let done = false;
+    const sock = tcpConnect(proxy.port, proxy.host);
+    const finishErr = (err: unknown): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      sock.destroy();
+      rejectSocket(err instanceof SafeFetchError ? err : new SafeFetchError('network-error', '代理隧道建立失败'));
+    };
+    const onAbort = (): void => finishErr(new SafeFetchError('aborted', '资源请求已取消'));
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => finishErr(new SafeFetchError('timeout', '资源请求超时')), waitMs);
+    let head = '';
+    const onData = (chunk: Buffer): void => {
+      head += chunk.toString('latin1');
+      if (head.length > 8192) { finishErr(new SafeFetchError('network-error', '代理响应头过长')); return; }
+      const end = head.indexOf('\r\n\r\n');
+      if (end < 0) return;
+      sock.off('data', onData);
+      const statusLine = head.slice(0, end).split('\r\n', 1)[0] ?? '';
+      if (!/^HTTP\/1\.[01]\s+200\b/i.test(statusLine)) {
+        finishErr(new SafeFetchError('network-error', `代理拒绝 CONNECT: ${statusLine}`));
+        return;
+      }
+      done = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      const extra = Buffer.from(head.slice(end + 4), 'latin1');
+      if (extra.length > 0) sock.unshift(extra);
+      resolveSocket(sock);
+    };
+    sock.once('error', finishErr);
+    sock.on('data', onData);
+    sock.once('connect', () => {
+      const authority = targetHost.includes(':') ? `[${targetHost}]:${targetPort}` : `${targetHost}:${targetPort}`;
+      sock.write(`CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\nConnection: close\r\n\r\n`);
+    });
+  });
+}
+
+async function requestViaProxy(
+  url: URL,
+  proxy: ProxyConfig,
+  options: SafeFetchOptions,
+  deadline: number,
+): Promise<SingleResponse> {
+  const isHttps = url.protocol === 'https:';
+  const targetPort = Number(url.port || (isHttps ? 443 : 80));
+  const rawHost = url.hostname.replace(/^\[|\]$/g, '');
+  const waitMs = remainingMs(deadline);
+  const tunnel = isHttps ? await openConnectTunnel(proxy, rawHost, targetPort, waitMs, options.signal) : undefined;
+  return new Promise((resolveResponse, rejectResponse) => {
+    let settled = false;
+    let ended = false;
+    let responseSeen = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const succeed = (value: SingleResponse): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolveResponse(value);
+    };
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      tunnel?.destroy();
+      rejectResponse(options.signal?.aborted
+        ? new SafeFetchError('aborted', '资源请求已取消')
+        : error instanceof SafeFetchError
+        ? error
+        : new SafeFetchError('network-error', '资源网络请求失败'));
+    };
+    const headers = {
+      Host: url.host,
+      'User-Agent': 'jiuguan-assets/1',
+      Accept: options.accept ?? '*/*',
+      'Accept-Encoding': 'identity',
+    };
+    const req = isHttps
+      ? httpsRequest(url, {
+          method: 'GET',
+          headers,
+          agent: false,
+          createConnection: () => tlsConnect({ socket: tunnel!, servername: rawHost }),
+          maxHeaderSize: 32 * 1024,
+          signal: options.signal,
+        }, onResp)
+      : httpRequest({
+          host: proxy.host,
+          port: proxy.port,
+          method: 'GET',
+          path: url.toString(),
+          headers,
+          maxHeaderSize: 32 * 1024,
+          signal: options.signal,
+        }, onResp);
+    function onResp(response: IncomingMessage): void {
+      responseSeen = true;
+      response.once('error', fail);
+      response.once('aborted', () => fail(new SafeFetchError('network-error', '资源响应意外中止')));
+      response.once('close', () => {
+        if (!ended && !settled) fail(new SafeFetchError('network-error', '资源响应提前关闭'));
+      });
+      attachIncomingResponse(response, url, options, succeed, fail, () => { ended = true; });
+    }
+    req.once('error', fail);
+    req.once('close', () => {
+      if (!responseSeen && !settled) fail(new SafeFetchError('network-error', '资源连接提前关闭'));
+    });
+    timer = setTimeout(() => { fail(new SafeFetchError('timeout', '资源请求超时')); req.destroy(); }, remainingMs(deadline));
+    req.end();
+  });
+}
+
 function requestOnce(
   url: URL,
   target: ResolvedTarget,
@@ -330,55 +531,7 @@ function requestOnce(
       response.once('close', () => {
         if (!ended && !settled) fail(new SafeFetchError('network-error', '资源响应提前关闭'));
       });
-      const status = response.statusCode ?? 0;
-      const location = response.headers.location;
-      if ([301, 302, 303, 307, 308].includes(status) && location) {
-        let redirect: string;
-        try {
-          redirect = new URL(location, url).toString();
-        } catch {
-          response.destroy();
-          fail(new SafeFetchError('invalid-url', '资源重定向地址无效'));
-          return;
-        }
-        // 不读取重定向 body，立即关闭旧跳连接，避免无限滴流占用资源。
-        succeed({
-          status,
-          headers: response.headers,
-          body: Buffer.alloc(0),
-          finalUrl: url.toString(),
-          redirect,
-        });
-        response.destroy();
-        return;
-      }
-      const declared = Number(response.headers['content-length']);
-      if (Number.isFinite(declared) && declared > options.maxBytes) {
-        fail(new SafeFetchError('response-too-large', '资源响应超过大小上限'));
-        response.destroy();
-        return;
-      }
-      const chunks: Buffer[] = [];
-      let size = 0;
-      response.on('data', (chunk: Buffer) => {
-        if (settled) return;
-        size += chunk.length;
-        if (size > options.maxBytes || chunks.length >= MAX_RESPONSE_CHUNKS) {
-          fail(new SafeFetchError('response-too-large', '资源响应超过大小或分片上限'));
-          response.destroy();
-          return;
-        }
-        chunks.push(chunk);
-      });
-      response.once('end', () => {
-        ended = true;
-        succeed({
-          status,
-          headers: response.headers,
-          body: Buffer.concat(chunks, size),
-          finalUrl: url.toString(),
-        });
-      });
+      attachIncomingResponse(response, url, options, succeed, fail, () => { ended = true; });
     });
     request.once('error', fail);
     request.once('close', () => {
@@ -408,12 +561,14 @@ function requestOnce(
 export async function safeFetchBuffer(rawUrl: string, options: SafeFetchOptions): Promise<SafeFetchResult> {
   throwIfAborted(options);
   const maxRedirects = validateOptions(options);
+  const proxy = resolveProxyConfig(options);
   const deadline = Date.now() + options.timeoutMs;
   let current = parseTarget(rawUrl, options);
   for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount++) {
     throwIfAborted(options);
-    const target = await resolveTarget(current, options, deadline);
-    const response = await requestOnce(current, target, options, deadline);
+    const response = proxy
+      ? await requestViaProxy(current, proxy, options, deadline)
+      : await requestOnce(current, await resolveTarget(current, options, deadline), options, deadline);
     if (!response.redirect) return response;
     throwIfAborted(options);
     if (redirectCount === maxRedirects) {

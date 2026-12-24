@@ -12,8 +12,6 @@ import { MaintenanceMemoryWriteReceipts, type MemoryWriteFactProjection, type Me
   type MemoryWriteStoredHistory } from './maintenance-memory-write-receipt.ts';
 import { MaintenanceSummaryWriteReceipts, type SummaryWriteIntent, type SummaryWriteProjection,
   type SummaryWriteReadback, type SummaryWriteStoredHistory } from './maintenance-summary-write-receipt.ts';
-import { parseAgentLoopSummaryWriteOrigin, type AgentLoopSummaryWriteOrigin } from './agent-loop-summary-write-origin.ts';
-import { normalizeAgentLoopActionObject } from './agent-loop-action-receipt.ts';
 import {
   isMemoryConsolidationApplyContext,
   isMemoryConsolidationProposalContext,
@@ -25,8 +23,6 @@ import {
   validateMaintenanceProposal,
   type MaintenanceMessageEvidenceBinding,
   type MaintenancePendingProposalRecordLike,
-  type MemoryConsolidationProposalContext,
-  type RollingSummaryProposalContext,
 } from './memory-summary-maintenance-types.ts';
 
 export interface MemorySummarySessionBinding {
@@ -76,16 +72,6 @@ export interface SummaryWriteHistoricalEvidence {
 }
 
 /** Own business origin plus the original intent/readback; never a live AL permit. */
-export interface AgentLoopSummaryWriteHistoricalEvidence extends SummaryWriteHistoricalEvidence {
-  readonly origin: AgentLoopSummaryWriteOrigin;
-}
-
-/** Private local artifact only. Neither its body nor a copy is an AL capability. */
-export interface AgentLoopSummaryWriteHistoricalArtifact {
-  readonly proposal: MaintenancePendingProposalRecordLike['proposal'];
-  readonly evidence: AgentLoopSummaryWriteHistoricalEvidence;
-}
-
 export interface SummaryRetrievalIdentity {
   readonly summaryDigest: string;
   readonly throughRound: number;
@@ -215,37 +201,6 @@ function digest(value: unknown): string {
 
 /** Pin host data without invoking getters/toJSON or retaining mutable aliases.
  * Preserve original key order: legacy proposal/context digests are byte based. */
-function pinAgentLoopSummaryPending(input: MaintenancePendingProposalRecordLike): MaintenancePendingProposalRecordLike {
-  let nodes = 0;
-  const copy = (value: unknown, depth: number): unknown => {
-    if (++nodes > 32_768 || depth > 16) throw new Error('agent-loop-summary-write-input-invalid');
-    if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
-    if (typeof value === 'number' && Number.isFinite(value)) return value;
-    if (!value || typeof value !== 'object') throw new Error('agent-loop-summary-write-input-invalid');
-    if (Array.isArray(value)) {
-      if (Reflect.ownKeys(value).length !== value.length + 1) throw new Error('agent-loop-summary-write-input-invalid');
-      return Object.freeze(Array.from({ length: value.length }, (_, i) => {
-        const field = Object.getOwnPropertyDescriptor(value, String(i));
-        if (!field?.enumerable || !Object.hasOwn(field, 'value')) throw new Error('agent-loop-summary-write-input-invalid');
-        return copy(field.value, depth + 1);
-      }));
-    }
-    if (![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new Error('agent-loop-summary-write-input-invalid');
-    const result = Object.create(null) as Record<string, unknown>;
-    for (const key of Reflect.ownKeys(value)) {
-      const field = Object.getOwnPropertyDescriptor(value, key);
-      if (typeof key !== 'string' || !field?.enumerable || !Object.hasOwn(field, 'value')) throw new Error('agent-loop-summary-write-input-invalid');
-      result[key] = copy(field.value, depth + 1);
-    }
-    return Object.freeze(result);
-  };
-  const pinned = copy(input, 0) as MaintenancePendingProposalRecordLike;
-  const keys = ['jobRunId', 'sessionId', 'taskKind', 'sourceRevision', 'proposal', 'context'];
-  if (Object.keys(pinned).length !== keys.length || keys.some(key => !Object.hasOwn(pinned, key))
-    || JSON.stringify(pinned).length > 1_048_576) throw new Error('agent-loop-summary-write-input-invalid');
-  return pinned;
-}
-
 function memoryRollbackDigest(marker: Pick<OperationMarker, 'runId' | 'sessionId' | 'proposalDigest'>,
   at: string): string {
   return digest({ version: 'maintenance-memory-rollback-v1', runId: marker.runId,
@@ -524,9 +479,7 @@ export class MemorySummaryMaintenanceCommitter {
       sessionId: binding.sessionId, now,
       readOperation: (runId) => {
         const marker = readMarker(binding.memory, binding.sessionId, runId);
-        return marker ? { status: marker.status, operationDigest: digest(marker),
-          ...(typeof marker.receipt.agentLoopOriginDigest === 'string'
-            ? { agentLoopOriginDigest: marker.receipt.agentLoopOriginDigest } : {}) } : null;
+        return marker ? { status: marker.status, operationDigest: digest(marker) } : null;
       },
       readProjection: (expected) => this.#summaryWriteProjection(expected),
     });
@@ -816,114 +769,6 @@ export class MemorySummaryMaintenanceCommitter {
     return this.#withDomainReadback(result, pending.jobRunId);
   }
 
-  /** Trusted-local producer only. Origin JSON is metadata, never an execution
-   * permit; the AL host capability/Runtime admission remain separate boundaries.
-   * Unlike legacy commit(), its own intent and origin are mandatory business TX
-   * participants. A post-COMMIT readback gap never authorizes writing again.
-   * The trusted assertion must not execute transaction control or manipulate
-   * the connection. Tail checks detect drift; they are not an SQL sandbox and
-   * cannot undo a raw COMMIT performed by an already privileged host callback. */
-  commitAgentLoopSummary(
-    input: MaintenancePendingProposalRecordLike,
-    originInput: AgentLoopSummaryWriteOrigin,
-    authorizeCommit: (stage: 'before-write' | 'after-write') => unknown,
-  ): MemorySummaryCommitResult {
-    if (this.binding.memory.db.isTransaction !== false || typeof authorizeCommit !== 'function') {
-      throw new Error('agent-loop-summary-write-boundary-invalid');
-    }
-    const pending = pinAgentLoopSummaryPending(input), origin = parseAgentLoopSummaryWriteOrigin(originInput);
-    if (pending.taskKind !== 'rolling_summary' || pending.sessionId !== this.binding.sessionId
-      || pending.jobRunId !== origin.runId || pending.sessionId !== origin.sessionId
-      || pending.sourceRevision !== origin.sourceRevision || digest(pending.proposal) !== origin.proposalDigest
-      || digest(pending.context) !== origin.contextDigest || !isRollingSummaryApplyContext(pending.context)
-      || origin.attemptId !== `attempt.al.${origin.claimDigest.slice(7)}`) {
-      throw new Error('agent-loop-summary-write-origin-conflict');
-    }
-    const normalizedProposal = validateMaintenanceProposal('rolling_summary', pending.proposal.payload, pending.context);
-    if (pending.proposal.taskKind !== 'rolling_summary' || digest(normalizedProposal) !== origin.proposalDigest) {
-      throw new Error('agent-loop-summary-write-proposal-invalid');
-    }
-    let lastNow = origin.authorizedAt;
-    const assertTime = () => {
-      const now = agentClosureTimestamp(this.now(), 'agent-loop-summary-write-now');
-      if (now < lastNow || now < origin.authorizedAt || now >= origin.authorizationExpiresAt) {
-        throw new Error('agent-loop-summary-write-authorization-expired');
-      }
-      lastNow = now;
-    };
-    const authorize = (stage: 'before-write' | 'after-write') => {
-      assertTime();
-      const before = this.#agentLoopAuthorizationSnapshot();
-      if (stage === 'before-write' && this.currentRevision(pending.sessionId) !== pending.sourceRevision) {
-        throw new Error('agent-loop-summary-write-source-stale');
-      }
-      const result = authorizeCommit(stage);
-      if (result !== undefined) {
-        if (result !== null && typeof result === 'object') {
-          try { void Promise.prototype.then.call(result, () => undefined, () => undefined); }
-          catch { /* A foreign then getter is never read. */ }
-        }
-        throw new Error('agent-loop-summary-write-authorization-invalid');
-      }
-      if (stage === 'before-write' && this.currentRevision(pending.sessionId) !== pending.sourceRevision) {
-        throw new Error('agent-loop-summary-write-source-stale');
-      }
-      assertTime();
-      if (this.binding.memory.db.isTransaction !== true || this.#agentLoopAuthorizationSnapshot() !== before) {
-        throw new Error('agent-loop-summary-write-authorization-mutated');
-      }
-      // Tail validation itself may take time on a large Session. Do not stamp
-      // a commit using the clock sampled before that final read-only scan.
-      assertTime();
-    };
-    const result = this.binding.memory.transaction(() => {
-      const prior = readMarker(this.binding.memory, pending.sessionId, pending.jobRunId);
-      const previousOrigin = this.#summaryWriteReceipts.readAgentLoopOriginInTransaction(pending.jobRunId);
-      if (prior || previousOrigin) {
-        const history = this.#readAgentLoopSummaryWriteEvidenceInTransaction(pending.jobRunId);
-        if (!prior || !history || history.origin.originDigest !== origin.originDigest
-          || prior.sourceRevision !== pending.sourceRevision || prior.proposalDigest !== origin.proposalDigest
-          || prior.taskKind !== 'rolling_summary' || history.state !== 'applied') {
-          throw new Error('agent-loop-summary-write-replay-conflict');
-        }
-        return markerResult(prior);
-      }
-      authorize('before-write');
-      const write = this.#commitSummary(pending, origin.proposalDigest, origin);
-      if (write.status === 'stale') return write;
-      const evidence = this.#readAgentLoopSummaryWriteEvidenceInTransaction(pending.jobRunId);
-      if (!evidence || evidence.origin.originDigest !== origin.originDigest || evidence.state !== 'applied') {
-        throw new Error('agent-loop-summary-write-evidence-required');
-      }
-      if (evidence.intent.committedAt < lastNow) throw new Error('agent-loop-summary-write-authorization-expired');
-      lastNow = evidence.intent.committedAt;
-      // Own writes (including intent/owner metadata) change the aggregate source
-      // token. From here on assert the live claim, not the old source snapshot.
-      authorize('after-write');
-      return write;
-    });
-    return this.#withDomainReadback(result, pending.jobRunId);
-  }
-
-  /** Source assertion callbacks are read-only even for noop/ABA SQL writes.
-   * Bind schema and all ordinary Session tables; virtual/shadow index storage
-   * is derived, not another origin/intent authority. No new persistence. */
-  #agentLoopAuthorizationSnapshot(): string {
-    const db = this.binding.memory.db;
-    if (db.isTransaction !== true) throw new Error('agent-loop-summary-write-transaction-required');
-    const schema = db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name').all();
-    const tempSchema = db.prepare('SELECT type,name,tbl_name,sql FROM sqlite_temp_master ORDER BY type,name').all();
-    const databases = db.prepare('PRAGMA database_list').all() as Array<{ name: string }>;
-    if (databases.some(row => row.name !== 'main' && row.name !== 'temp')) throw new Error('agent-loop-summary-write-attached-database');
-    const tables = (db.prepare('PRAGMA table_list').all() as Array<{ schema: string; name: string; type: string }>)
-      .filter(row => ['main', 'temp'].includes(row.schema) && row.type === 'table' && row.name !== 'sqlite_schema')
-      .sort((a, b) => `${a.schema}.${a.name}` < `${b.schema}.${b.name}` ? -1 : `${a.schema}.${a.name}` > `${b.schema}.${b.name}` ? 1 : 0)
-      .map(row => ({ schema: row.schema, name: row.name,
-        rows: db.prepare(`SELECT * FROM "${row.schema}"."${row.name.replace(/"/gu, '""')}"`).all() }));
-    return digest({ schema, tempSchema, databases, tables, changes: db.prepare('SELECT total_changes() AS value').get(),
-      applicationId: db.prepare('PRAGMA application_id').get(), version: db.prepare('PRAGMA user_version').get() });
-  }
-
   recover(pending: MaintenancePendingProposalRecordLike): MemorySummaryCommitResult | null {
     if (pending.sessionId !== this.binding.sessionId) throw new Error('maintenance-memory-summary-session-conflict');
     const marker = readMarker(this.binding.memory, pending.sessionId, pending.jobRunId);
@@ -954,88 +799,6 @@ export class MemorySummaryMaintenanceCommitter {
     const result = this.binding.memory.transaction(() => this.#readSummaryWriteEvidenceInTransaction(runId));
     if (this.binding.memory.db.isTransaction !== false) throw new Error('summary-write-evidence-outer-transaction');
     return result;
-  }
-
-  /** Historical origin join only. It does not reconstruct a missing post-COMMIT
-   * readback, consult today's source token, authorize or replay a domain write. */
-  readAgentLoopSummaryWriteEvidence(runId: string): AgentLoopSummaryWriteHistoricalEvidence | null {
-    if (this.binding.memory.db.isTransaction !== false) throw new Error('agent-loop-summary-evidence-outer-transaction');
-    const result = this.binding.memory.transaction(() => this.#readAgentLoopSummaryWriteEvidenceInTransaction(runId));
-    if (this.binding.memory.db.isTransaction !== false) throw new Error('agent-loop-summary-evidence-outer-transaction');
-    return result;
-  }
-
-  /** Read this run's ORIGINAL after-image, never today's Summary. The original
-   * verified historical join is mandatory; this reader cannot repair a pending
-   * receipt, revive a rollback or retrofit a legacy write with AL provenance.
-   * Original context bytes were not stored in this anchor and are not invented. */
-  readAgentLoopSummaryWriteArtifact(runId: string): AgentLoopSummaryWriteHistoricalArtifact | null {
-    if (this.binding.memory.db.isTransaction !== false) throw new Error('agent-loop-summary-artifact-outer-transaction');
-    if (typeof runId !== 'string' || !/^mjob_[a-f0-9]{32}$/u.test(runId)) {
-      throw new Error('agent-loop-summary-artifact-input-invalid');
-    }
-    const result = this.binding.memory.transaction(() => {
-      const evidence = this.#readAgentLoopSummaryWriteEvidenceInTransaction(runId);
-      if (!evidence) return null;
-      if (evidence.state !== 'applied' || evidence.readback === null || evidence.readback.status !== 'verified') {
-        throw new Error('agent-loop-summary-artifact-unavailable');
-      }
-      const marker = readMarker(this.binding.memory, this.binding.sessionId, runId);
-      if (!marker || marker.status !== 'applied') throw new Error('agent-loop-summary-artifact-unavailable');
-      const anchor = normalizeAgentLoopActionObject(marker.rollbackAnchor, ['version', 'taskKind', 'runId', 'sessionId',
-        'proposalDigest', 'historyEpoch', 'baseSummaryDigest', 'inputDigest', 'sourceEvidence', 'before', 'after']);
-      const before = normalizeAgentLoopActionObject(anchor.before, ['longterm', 'summaryRound']);
-      const after = normalizeAgentLoopActionObject(anchor.after, ['longterm', 'summaryRound']);
-      const { intent, origin, readback } = evidence;
-      if (anchor.version !== 'memory-summary-maintenance-rollback-v1' || anchor.taskKind !== 'rolling_summary'
-        || anchor.runId !== runId || anchor.sessionId !== this.binding.sessionId || anchor.proposalDigest !== origin.proposalDigest
-        || anchor.historyEpoch !== intent.historyEpoch || anchor.historyEpoch !== readback.historyEpoch
-        || typeof before.longterm !== 'string' || !Number.isSafeInteger(before.summaryRound) || Number(before.summaryRound) < 0
-        || typeof after.longterm !== 'string' || after.longterm.length < 1 || after.longterm.length > 16_000
-        || !Number.isSafeInteger(after.summaryRound) || Number(after.summaryRound) <= Number(before.summaryRound)
-        || after.summaryRound !== intent.throughRound || after.summaryRound !== readback.throughRound
-        || digest(after.longterm) !== intent.summaryDigest || intent.summaryDigest !== readback.summaryDigest
-        || anchor.baseSummaryDigest !== maintenanceValueDigest(before.longterm) || !Array.isArray(anchor.sourceEvidence)
-        || anchor.inputDigest !== maintenanceSummaryInputDigest({ historyEpoch: intent.historyEpoch,
-          expectedSummaryRound: Number(before.summaryRound), targetRound: Number(after.summaryRound),
-          baseSummaryDigest: String(anchor.baseSummaryDigest), sourceEvidence: anchor.sourceEvidence as MaintenanceMessageEvidenceBinding[] })
-        || marker.receipt.status !== 'committed' || marker.receipt.writes !== 1 || marker.receipt.deduped !== false
-        || marker.receipt.throughRound !== after.summaryRound || marker.receipt.writeDigest !== digest(after)
-        || marker.receipt.committedAt !== intent.committedAt || marker.receipt.agentLoopOriginDigest !== origin.originDigest) {
-        throw new Error('agent-loop-summary-artifact-invalid');
-      }
-      // The original proposal/context protocol is byte-based, not key-sorted.
-      // The only two legal payload fields have two possible original orders;
-      // recover the one bound by its durable digest instead of changing history.
-      const payloads = [{ summary: after.longterm, throughRound: Number(after.summaryRound) },
-        { throughRound: Number(after.summaryRound), summary: after.longterm }];
-      const proposals = payloads.map(payload => Object.freeze({ taskKind: 'rolling_summary' as const,
-        payload: Object.freeze(payload) }));
-      const matching = proposals.filter(proposal => digest(proposal) === origin.proposalDigest
-        && digest(proposal) === intent.proposalDigest && digest(proposal) === readback.proposalDigest);
-      if (matching.length !== 1) throw new Error('agent-loop-summary-artifact-invalid');
-      return Object.freeze({ proposal: matching[0]!, evidence });
-    });
-    if (this.binding.memory.db.isTransaction !== false) throw new Error('agent-loop-summary-artifact-outer-transaction');
-    return result;
-  }
-
-  #readAgentLoopSummaryWriteEvidenceInTransaction(runId: string): AgentLoopSummaryWriteHistoricalEvidence | null {
-    const record = this.#summaryWriteReceipts.readAgentLoopOriginInTransaction(runId);
-    const marker = readMarker(this.binding.memory, this.binding.sessionId, runId);
-    if (!record) {
-      if (marker?.receipt.agentLoopOriginDigest !== undefined) throw new Error('agent-loop-summary-evidence-origin-missing');
-      return null;
-    }
-    const history = this.#readSummaryWriteEvidenceInTransaction(runId), origin = record.origin;
-    if (!marker || !history || marker.taskKind !== 'rolling_summary'
-      || history.intent.intentDigest !== record.intentDigest || history.intent.operationDigest !== record.operationDigest
-      || history.intent.committedAt !== record.committedAt || history.intent.runId !== origin.runId
-      || history.intent.sessionId !== origin.sessionId || history.intent.sourceRevision !== origin.sourceRevision
-      || history.intent.proposalDigest !== origin.proposalDigest
-      || marker.status === 'applied' && (marker.receipt.agentLoopOriginDigest !== origin.originDigest
-        || digest(marker) !== record.operationDigest)) throw new Error('agent-loop-summary-evidence-origin-conflict');
-    return Object.freeze({ ...history, origin });
   }
 
   #readSummaryWriteEvidenceInTransaction(runId: string): SummaryWriteHistoricalEvidence | null {
@@ -1115,7 +878,7 @@ export class MemorySummaryMaintenanceCommitter {
     });
   }
 
-  #setSummaryCurrentOwner(expected: SummaryWriteIntent | null, required = false): void {
+  #setSummaryCurrentOwner(expected: SummaryWriteIntent | null): void {
     let opened = false;
     try {
       this.binding.memory.db.exec('SAVEPOINT summary_current_owner;');
@@ -1132,7 +895,6 @@ export class MemorySummaryMaintenanceCommitter {
     } catch (error) {
       if (this.binding.memory.db.isTransaction !== true) throw error;
       if (opened) this.binding.memory.db.exec('ROLLBACK TO summary_current_owner; RELEASE summary_current_owner;');
-      if (required) throw error;
       // Monotonic summary watermarks and the mandatory history epoch also fence any retained old owner.
     }
   }
@@ -1569,7 +1331,6 @@ export class MemorySummaryMaintenanceCommitter {
   #commitSummary(
     pending: MaintenancePendingProposalRecordLike,
     proposalDigest: string,
-    agentLoopOrigin?: AgentLoopSummaryWriteOrigin,
   ): MemorySummaryCommitResult {
     if (!isRollingSummaryApplyContext(pending.context)) {
       throw new Error('maintenance-summary-context-invalid');
@@ -1631,7 +1392,6 @@ export class MemorySummaryMaintenanceCommitter {
       sessionId: pending.sessionId, sourceRevision: pending.sourceRevision,
       proposalDigest, writes: 1, throughRound,
       writeDigest: digest(after), deduped: false, committedAt,
-      ...(agentLoopOrigin ? { agentLoopOriginDigest: agentLoopOrigin.originDigest } : {}),
     });
     const marker: OperationMarker = Object.freeze({
       version: 'memory-summary-maintenance-operation-v1', status: 'applied',
@@ -1642,7 +1402,7 @@ export class MemorySummaryMaintenanceCommitter {
     writeMarker(this.binding.memory, marker);
     const truthVersion = bumpTruthVersion(this.binding.memory, pending.sessionId, committedAt);
     const result = Object.freeze({ status: 'committed' as const, receipt, rollbackAnchor });
-    this.#setSummaryCurrentOwner(null, agentLoopOrigin !== undefined);
+    this.#setSummaryCurrentOwner(null);
     try {
       const input = {
         intentVersion: 'maintenance-summary-write-intent-v1', runId: pending.jobRunId,
@@ -1650,15 +1410,13 @@ export class MemorySummaryMaintenanceCommitter {
         operationDigest: digest(marker), throughRound, summaryDigest: digest(summary), truthVersion,
         historyEpoch: context.historyEpoch,
       } as const;
-      const expected = agentLoopOrigin ? this.#summaryWriteReceipts.stageAgentLoop(input, agentLoopOrigin)
-        : this.#summaryWriteReceipts.stage(input);
+      const expected = this.#summaryWriteReceipts.stage(input);
       if (expected) {
-        this.#setSummaryCurrentOwner(expected, agentLoopOrigin !== undefined);
+        this.#setSummaryCurrentOwner(expected);
         this.#freshSummaryReadbacks.set(result, expected);
       }
     } catch (error) {
       if (this.binding.memory.db.isTransaction !== true) throw error;
-      if (agentLoopOrigin) throw error;
       // Optional evidence cannot undo the existing Summary business transaction.
     }
     return result;

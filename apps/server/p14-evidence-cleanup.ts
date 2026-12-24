@@ -17,11 +17,10 @@ import {
   sep,
 } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import {
-  P14_MAINTENANCE_OPERATIONAL_ACCOUNTING_VERSION,
-  P14_MAINTENANCE_OPERATIONAL_MAX_COST_MICROUSD,
-  P14_MAINTENANCE_OPERATIONAL_REPLAY_SUITE_ID,
-} from '../../packages/operational-replay-contract/index.ts';
+// Historical evidence formats remain readable after replay retirement.
+export const P14_MAINTENANCE_OPERATIONAL_ACCOUNTING_VERSION = 'p14-maintenance-operational-accounting-v3';
+export const P14_MAINTENANCE_OPERATIONAL_MAX_COST_MICROUSD = 2_500_000;
+export const P14_MAINTENANCE_OPERATIONAL_REPLAY_SUITE_ID = 'p14-q9-maintenance-operational-suite-v2';
 
 const EVIDENCE_DIRECTORY = 'p14-evidence';
 const BINDING_FILE = 'binding.json';

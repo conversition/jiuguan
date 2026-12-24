@@ -1,0 +1,77 @@
+/* Optional post-production surface. No selectors affect the reading view. */
+.film-editor {
+  flex:1; min-width:0; min-height:0; overflow:auto; scrollbar-width:thin;
+  container:film / inline-size; color:var(--ink-2); background:var(--bg);
+  padding:12px clamp(10px,1.6cqw,28px) 30px; font-variant-numeric:tabular-nums;
+  --film-line:color-mix(in srgb,var(--border) 70%,transparent);
+}
+.film-editor a {color:var(--accent-ink); text-underline-offset:3px;}
+.film-row {display:flex; flex-wrap:wrap; gap:7px; align-items:center; min-width:0; overflow-wrap:anywhere;}
+.film-editor :is(.film-row,.film-act,.film-shelf) > * {min-width:0; max-width:100%;}
+.film-editor > header {gap:6px;}
+.film-editor .film-name {
+  font-size:16px; font-weight:600; flex:1 1 155px; min-width:110px; padding-left:0; color:var(--ink-1);
+  background:transparent; border-color:transparent; border-radius:0; border-bottom-color:var(--border);
+}
+.film-editor .film-name:focus-visible {padding-left:6px;}
+.film-hints {padding-block:6px; justify-content:space-between;}
+.film-editor [role=alert],.film-hints strong {color:var(--warn);}
+.film-exports {padding:6px 9px; margin-bottom:8px; background:var(--bg-hover); border-radius:6px;}
+.film-exports progress {accent-color:var(--accent); flex:1 1 80px; max-width:180px;}
+.film-upper {
+  display:grid; grid-template-columns:minmax(0,1.15fr) minmax(310px,1fr);
+  gap:16px; border-block:1px solid var(--border); padding-block:12px;
+}
+.film-monitor,.film-shelf {min-width:0; display:flex; flex-direction:column; gap:7px;}
+.film-stage {
+  height:clamp(180px,27dvh,340px); background:var(--bg-elev); border-radius:8px;
+  display:grid; place-items:center; overflow:hidden; container-type:size;
+}
+.film-stage > div {background:#07080b; display:grid; place-items:center; position:relative; width:min(100cqw,177.7778cqh);}
+.film-stage > [data-ratio="9:16"] {width:min(100cqw,56.25cqh);}
+.film-stage > [data-ratio="1:1"] {width:min(100cqw,100cqh);}
+.film-stage span {color:#e0e0e0; font-size:12px; text-align:center;}
+.film-stage :is(img,video) {position:absolute; object-fit:contain; pointer-events:none;}
+.film-monitor .film-row {justify-content:space-between;}
+.film-monitor output {font:12px monospace;}
+.film-editor .film-monitor input {padding:0; width:100%; min-height:16px; accent-color:var(--accent);}
+.film-editor :is(.film-switch,.film-items) button[aria-pressed=true] {
+  color:var(--accent-ink); background:var(--bg-hover); border-color:var(--accent-ink);
+}
+.film-switch button {flex:auto; padding-inline:7px;}
+.film-shelf .film-search {flex:1 1 98px;}
+.film-items {flex:1 1 120px; max-height:26dvh; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin;}
+.film-act {display:flex; align-items:center; gap:8px; padding:5px 4px; cursor:pointer; border-bottom:1px solid var(--film-line);}
+.film-act:hover {background:var(--bg-hover);}
+.film-act span {flex:1; overflow-wrap:anywhere;}
+.film-items .film-row {margin-bottom:5px;}
+.film-editor .film-file {flex:1; text-align:left; white-space:normal; overflow-wrap:anywhere;}
+.film-editor .film-source {width:100%; text-overflow:ellipsis;}
+.film-editor input[type=checkbox] {min-height:18px; width:16px; margin:0; accent-color:var(--accent);}
+.film-shelf audio {flex:1 1 200px; height:36px; min-width:0;}
+.film-delivery {margin-block:9px 14px; font-size:12px;}
+.film-delivery summary {cursor:pointer; color:var(--accent-ink);}
+.film-editor dialog {
+  margin:auto; padding:18px; color:var(--ink-2); background:var(--bg-card);
+  border-radius:12px; border:1px solid var(--border); width:min(520px,93vw); max-height:84dvh; overflow:auto;
+  overflow-wrap:anywhere;
+}
+.film-editor dialog::backdrop {background:rgba(14,16,20,.52);}
+.film-editor dialog h3,.film-editor dialog b {flex:1 1 125px; color:var(--ink-1);}
+.film-editor dialog article {border-top:1px solid var(--border); margin-top:12px; padding-top:6px;}
+.film-editor dialog .film-row {margin-top:10px;}
+.film-import summary {cursor:pointer; color:var(--accent-ink);}
+.film-import ol {max-height:26dvh; overflow:auto; padding:0; margin:6px 0; overscroll-behavior:contain;}
+.film-import li {display:grid; gap:2px; padding-block:6px; border-bottom:1px solid var(--film-line);}
+.film-import li small {font-variant-numeric:tabular-nums; color:var(--accent-ink);}
+@container film (max-width:690px){
+  .film-upper {grid-template-columns:minmax(0,1fr); gap:10px;}
+  .film-stage {height:clamp(148px,45cqw,230px);}
+  .film-switch {gap:4px;}
+  .film-editor .film-switch button {padding-inline:4px; font-size:12px;}
+  .film-editor > header {gap:5px;}
+  .film-editor > header button {flex:auto;}
+  .film-editor .film-name {flex-basis:55%;}
+  .film-delivery {gap:6px;}
+  .film-delivery select {padding-inline:4px;}
+}

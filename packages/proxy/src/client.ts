@@ -4,6 +4,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import type { ProviderConfig } from './config.ts';
+import { requestFailureReasonFromBody, type ProviderRequestFailureReason } from './request-failure-reason.ts';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -48,6 +49,8 @@ export interface ChatUsage {
   completion_tokens: number;
   total_tokens: number;
   cached_input_tokens?: number;
+  /** Explicitly reported uncached input; absent means unknown, never zero by default. */
+  uncached_input_tokens?: number;
   cache_write_tokens?: number;
   reasoning_tokens?: number;
 }
@@ -57,6 +60,7 @@ export interface ChatResponse {
   toolCalls: ToolCall[];
   finishReason: string;
   usage?: ChatUsage | null;
+  streamDiagnostics?: { sseEvents: number; reasoningChars: number; unknownDeltaKeys?: readonly string[] };
   /** 原始响应（调试） */
   raw: unknown;
 }
@@ -93,10 +97,19 @@ export function transferOfficialDeepSeekModelEvidence(source: unknown, target: C
 /** 仅供宿主观测与准入使用；Registry 只向 Provider SPI 透传 runId，不下传其余本地元数据。 */
 export type ModelCallLane =
   | 'turn_final'
+  | 'director_storyboard'
+  | 'permissive_writer'
   | 'interactive_prelude'
   | 'context_compiler'
+  | 'worldbook_preparation'
+  | 'worldbook_digest'
   | 'variable_compile'
   | 'rolling_summary'
+  | 'director_cue'
+  | 'worldbook_refinement'
+  | 'post_turn_extract'
+  | 'visual_seed'
+  | 'plain_turn_repair'
   | 'story_index'
   | 'aql_replan'
   | 'quiet_generate'
@@ -113,6 +126,8 @@ export type ModelCallLane =
   | 'npc'
   | 'critic'
   | 'rp_child_analysis'
+  | 'character_learning'
+  | 'voice_director'
   | 'unclassified';
 
 /** 单次酒馆内部模型调用的稳定身份。CLI 客户端可忽略该元数据。 */
@@ -123,6 +138,8 @@ export interface ChatProviderCall {
   round?: number;
   lane?: ModelCallLane;
   callIndex?: number;
+  /** Host-only operation phase; never included in provider request payloads. */
+  turnOperationPhase?: 'body-continuation' | 'body-rate-limit-retry' | 'body-segment-prose' | 'body-segment-structure';
   /** Host-owned absolute wall deadline; arbitration includes queueing time, never sent in model payloads. */
   deadlineAt?: string;
   /** Host-only synchronous fence at the granted physical dispatch; never part of Provider payloads. */
@@ -134,6 +151,8 @@ export interface ChatProviderCall {
    * 普通主对话不设置，继续使用客户端默认重试策略；Provider 适配器不得提高该值。
    */
   maxTransportAttempts?: number;
+  /** Host-only per-call non-stream transport timeout; bounded to five minutes. */
+  transportTimeoutMs?: number;
 }
 
 /** OpenAI-compatible SSE 工具参数分片的稳定身份；旧两参数回调可忽略第三参。 */
@@ -165,13 +184,26 @@ export interface ChatCompletionClient {
 }
 
 export class OpenAICompatibleError extends Error {
+  /** Bounded hint derived at the HTTP boundary; never contains upstream text. */
+  readonly requestFailureReason?: ProviderRequestFailureReason;
   constructor(
     message: string,
     public status?: number,
     public body?: unknown,
+    public retryAfterSeconds?: number,
+    requestFailureReason?: ProviderRequestFailureReason,
   ) {
     super(message);
     this.name = 'OpenAICompatibleError';
+    this.requestFailureReason = requestFailureReason;
+  }
+}
+
+/** A completed provider response explicitly reported finish_reason=content_filter. */
+export class ProviderContentFilteredError extends Error {
+  constructor() {
+    super('provider-content-filtered');
+    this.name = 'ProviderContentFilteredError';
   }
 }
 
@@ -188,11 +220,14 @@ export async function streamSSE(
   body: ReadableStream<Uint8Array>,
   onData: (json: unknown) => void,
   signal?: AbortSignal,
+  onFirstBytes?: () => void,
+  onBytes?: () => void,
 ): Promise<{ sawDone: boolean; malformedData: number }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
   let malformedData = 0;
+  let sawBytes = false;
   const cancelForAbort = () => {
     // Some fetch implementations resolve a pending read as EOF on abort instead
     // of rejecting it. Explicit cancellation closes the upstream body in both
@@ -205,6 +240,7 @@ export async function streamSSE(
     const t = line.trim();
     if (!t.startsWith('data:')) return false;
     const payload = t.slice(5).trim();
+    if (!payload) return false;
     if (payload === '[DONE]') return true;
     let parsed: unknown;
     try {
@@ -218,19 +254,49 @@ export async function streamSSE(
     onData(parsed);
     return false;
   };
+  const closeReader = async (): Promise<void> => {
+    try {
+      await reader.cancel();
+    } catch {
+      // Best effort close when stream finishes on [DONE].
+    }
+  };
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      // 不直接写 ReadableStreamReadResult<Uint8Array>：该全局类型只在 DOM lib 里，
+      // 插件自带的 tsconfig 没有它（报 TS2304）。用 reader 自身的返回类型推导，
+      // 仍是 discriminated union，done=true 后 value 照常收窄为 undefined。
+      let item: Awaited<ReturnType<typeof reader.read>>;
+      try { item = await reader.read(); }
+      catch (error) {
+        if (signal?.aborted) throw error;
+        // Only classify failure of the underlying reader; callbacks below may
+        // reject for source/policy reasons and must never trigger recovery.
+        throw Object.assign(new Error('stream-read-failed', { cause: error }),
+          { diagnosticCode: 'provider-transport-failed' as const });
+      }
+      const { done, value } = item;
       if (done) break;
+      if (value.byteLength > 0) onBytes?.();
+      if (!sawBytes && value.byteLength > 0) {
+        sawBytes = true;
+        try { onFirstBytes?.(); } catch { /* Observability cannot break a stream. */ }
+      }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() ?? '';
       for (const line of lines) {
-        if (consume(line)) return { sawDone: true, malformedData };
+        if (consume(line)) {
+          await closeReader();
+          return { sawDone: true, malformedData };
+        }
       }
     }
     buffer += decoder.decode();
-    if (buffer.trim() && consume(buffer)) return { sawDone: true, malformedData };
+    if (buffer.trim() && consume(buffer)) {
+      await closeReader();
+      return { sawDone: true, malformedData };
+    }
     return { sawDone: false, malformedData };
   } catch (error) {
     // A parser/consumer/read failure must terminate the upstream body. Keep the
@@ -254,6 +320,15 @@ export async function streamSSE(
 // ── 网关容错重试（2026-08-23）：opencode.ai 对大体量请求间歇 5xx / 超时 / 200 空响应
 // 小请求稳定、体量一大就随机翻车（酒馆回合 + 导演分镜同受影响）。重试可吸收瞬时故障。
 const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+/** Bounded header scalar only; no response headers or bodies enter telemetry. */
+function retryAfterSeconds(response: Response): number | undefined {
+  const value = response.headers.get('retry-after')?.trim();
+  if (!value) return undefined;
+  const seconds = /^\d+$/u.test(value) ? Number(value)
+    : Math.ceil((Date.parse(value) - Date.now()) / 1000);
+  if (!Number.isFinite(seconds)) return undefined;
+  return Math.min(300, Math.max(1, Math.ceil(seconds)));
+}
 /** 总尝试次数（= 重试次数 + 1） */
 const MAX_ATTEMPTS = 3;
 const LEGACY_OPENCODE_ZEN_GO_CHAT_PATH = '/zen/go/v1/chat/completions';
@@ -266,6 +341,32 @@ export interface OpenAICompatibleClientOptions {
 }
 /** 防止恶意/畸形兼容上游用超大 index 构造稀疏数组拖垮事件循环。 */
 const MAX_STREAM_TOOL_CALLS = 128;
+
+/** Some relays stream a single OpenAI completion message instead of deltas. */
+function parseStreamMessageSnapshot(value: unknown): { content: string | null; toolCalls: ToolCall[] } | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const message = value as Record<string, unknown>;
+  if (message.role !== undefined && message.role !== 'assistant') return;
+  const content = message.content ?? null;
+  const calls = message.tool_calls === undefined ? [] : message.tool_calls;
+  if ((content !== null && typeof content !== 'string') || !Array.isArray(calls) || calls.length > MAX_STREAM_TOOL_CALLS) return;
+  const toolCalls: ToolCall[] = [];
+  const ids = new Set<string>();
+  for (const value of calls) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+    const call = value as Record<string, unknown>;
+    if (typeof call.id !== 'string' || !call.id.trim() || ids.has(call.id)
+      || (call.type !== undefined && call.type !== 'function') || !call.function
+      || typeof call.function !== 'object' || Array.isArray(call.function)) return;
+    const fn = call.function as Record<string, unknown>;
+    if (typeof fn.name !== 'string' || !fn.name.trim()
+      || typeof fn.arguments !== 'string' || !fn.arguments.trim()) return;
+    ids.add(call.id);
+    toolCalls.push({ id: call.id, name: fn.name, arguments: fn.arguments });
+  }
+  return content?.trim() || toolCalls.length ? { content, toolCalls } : undefined;
+}
+
 const sleep = (ms: number, signal?: AbortSignal): Promise<void> => {
   if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
   if (signal.aborted) return Promise.reject(new AbortTurnError());
@@ -309,8 +410,13 @@ function isLegacyOpenCodeZenGoChatEndpoint(endpoint: string): boolean {
   }
 }
 
+function hasFilteredChoice(choices: unknown): boolean {
+  return Array.isArray(choices) && choices.some(choice => choice?.finish_reason === 'content_filter');
+}
+
 /** 判定「无效空响应」：请求要求产出（正文或工具调用），响应却两者皆空 → 网关/模型静默失败，值得重试 */
 function isInvalidEmpty(res: ChatResponse, req: ChatRequest): boolean {
+  if (res.finishReason === 'content_filter') return false;
   if (res.content && res.content.trim()) return false;
   if (res.toolCalls.length > 0) return false;
   // 有正文或工具调用都算有产出；仅当两样都没有才视为空失败（后果由上层 safeParse/落库判空）
@@ -322,19 +428,30 @@ function hasImageContent(messages: ChatMessage[]): boolean {
 }
 
 function supportsVisionModel(model: string): boolean {
+  // A transport's multimodal support says nothing about arbitrary model aliases.
   const m = model.toLowerCase();
-  return [
-    'gpt-4o', 'gpt-4.1', 'o3', 'o4', 'vision', 'vl', 'qwen-vl', 'qwen2.5-vl',
-    'gemini', 'claude-3', 'claude-4', 'pixtral', 'llama-3.2', 'llava', 'kimi-vl',
-  ].some((key) => m.includes(key));
+  if (/text[-_ ]?only|no[-_ ]?vision|(?:^|[-_/])(?:embedding|audio|transcribe|tts|realtime|instruct-text)(?:[-_/]|$)/.test(m)) return false;
+  return /^(?:openai\/)?(?:gpt-4(?:o|\.1)(?:-mini|-nano)?|o3(?:-pro)?|o4-mini|gpt-5(?:\.\d+)?(?:-mini|-nano|-pro)?)(?:-\d{4}-\d\d-\d\d)?$/.test(m)
+    || /^(?:anthropic\/)?claude-(?:3(?:[.-][57])?-(?:opus|sonnet|haiku)|(?:opus|sonnet|haiku)-4(?:[.-]\d+)?|4-(?:sonnet|opus))(?:-\d{8}|-latest)?$/.test(m)
+    || /^(?:google\/)?gemini-(?:1\.5|2(?:\.\d+)?|3(?:\.\d+)?)-(?:flash(?:-lite)?|pro)(?:-\d{3}|-latest|-preview)?$/.test(m)
+    || /^(?:qwen\/)?qwen(?:2(?:\.5)?|3)?-vl(?:-(?:plus|max|chat|\d+b|instruct|thinking))*$/.test(m)
+    || /^(?:meta-llama\/)?llama-3\.2-(?:11|90)b-vision(?:-instruct)?$/.test(m)
+    || /^(?:mistralai\/)?pixtral-(?:large|12b)(?:-\d{4}|-latest)?$/.test(m)
+    || /^(?:llava|kimi-vl)(?:-[\w.]+)*$/.test(m);
 }
 
-function assertVisionReady(req: ChatRequest, model: string, endpoint: string): void {
-  const supported = isOfficialDeepSeekEndpoint(endpoint)
+export function supportsVisionInput(model:string,endpoint:string){
+  return isOfficialDeepSeekEndpoint(endpoint)
     ? ['deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'].includes(model)
     : supportsVisionModel(model);
-  if (hasImageContent(req.messages) && !supported) {
-    throw new OpenAICompatibleError(`当前模型 ${model} 未声明支持图片输入，请在 Provider 面板切换到支持 vision/多模态的模型后重试。`, 400);
+}
+function assertVisionReady(req: ChatRequest, model: string, endpoint: string): void {
+  // Keep user-attached images working with explicitly named compatible endpoints.
+  // Automatic art review only uses the stricter supportsVisionInput gate above.
+  const explicitAlias = !isOfficialDeepSeekEndpoint(endpoint) && /(?:^|[-_/])vision$/i.test(model)
+    && !/text[-_ ]?only|no[-_ ]?vision|o3-mini|llama-3\.2-(?:1b|3b)/i.test(model);
+  if (hasImageContent(req.messages) && !explicitAlias && !supportsVisionInput(model,endpoint)) {
+    throw new OpenAICompatibleError(`当前模型未声明支持图片输入，请在 Provider 面板切换到支持 vision/多模态的模型后重试。`, 400);
   }
 }
 function assertOfficialDeepSeekVision(req: ChatRequest, payload: Record<string, unknown>, endpoint: string): void {
@@ -346,6 +463,18 @@ function assertOfficialDeepSeekVision(req: ChatRequest, payload: Record<string, 
 /** 单次尝试超时：首轮用配置全超时；重试轮缩到 ≤60s，避免失败链把单次调用拖成 N×全超时 */
 function attemptTimeoutMs(cfg: ProviderConfig, attempt: number): number {
   return attempt === 0 ? cfg.timeoutMs : Math.min(cfg.timeoutMs, 60_000);
+}
+
+/** Explicit overrides and short test timeouts retain their request-start deadline. */
+export function streamFirstDeltaBudget(timeoutMs: number, configured: string | undefined): {
+  firstDeltaTimeoutMs: number; startFirstDeltaBeforeHeaders: boolean;
+} {
+  const parsed = Number(configured);
+  if (configured && /^\d+$/u.test(configured) && Number.isSafeInteger(parsed) && parsed > 0) {
+    return { firstDeltaTimeoutMs: Math.min(parsed, 2_147_483_647), startFirstDeltaBeforeHeaders: true };
+  }
+  if (timeoutMs < 30_000) return { firstDeltaTimeoutMs: timeoutMs, startFirstDeltaBeforeHeaders: true };
+  return { firstDeltaTimeoutMs: Math.max(timeoutMs, 240_000), startFirstDeltaBeforeHeaders: false };
 }
 
 function isOfficialDeepSeekEndpoint(endpoint: string): boolean {
@@ -380,6 +509,12 @@ function withDeepSeekJsonOutput(body: Record<string, unknown>, endpoint: string,
   return { ...body, thinking: { type: 'disabled' }, response_format: { type: 'json_object' } };
 }
 
+export function normalizeOpenAIBaseUrl(baseUrl: string): string {
+  const base = baseUrl.trim().replace(/\/+$/u, '');
+  if (!base) return '';
+  return base.endsWith('/v1') ? base : `${base}/v1`;
+}
+
 export class OpenAICompatibleClient {
   private readonly maxAttempts: number;
   private readonly strictLiveTransport: boolean;
@@ -412,7 +547,9 @@ export class OpenAICompatibleClient {
   }
 
   private get base(): string {
-    return `${this.cfg.baseUrl.replace(/\/$/, '')}/v1`;
+    // Accept either a gateway root or its versioned API base. Preserve proxy
+    // prefixes and resolve once so chat and models never request /v1/v1.
+    return normalizeOpenAIBaseUrl(this.cfg.baseUrl);
   }
 
   private headers(endpoint?: string): Record<string, string> {
@@ -441,6 +578,8 @@ export class OpenAICompatibleClient {
 
   /** 非流式调用（工具调用首选：一次拿到完整结构化输出；5xx/超时/200空自动重试） */
   async complete(req: ChatRequest, signal?: AbortSignal, call?: ChatProviderCall): Promise<ChatResponse> {
+    const transportTimeoutMs=call?.transportTimeoutMs;
+    if(transportTimeoutMs!==undefined&&(!Number.isSafeInteger(transportTimeoutMs)||transportTimeoutMs<1||transportTimeoutMs>300_000))throw new Error('transportTimeoutMs invalid');
     let lastErr: OpenAICompatibleError | Error | null = null;
     const maxAttempts = this.attemptLimit(call);
     const endpoint = `${this.base}/chat/completions`;
@@ -467,13 +606,13 @@ export class OpenAICompatibleClient {
       assertVisionReady({ ...req, messages: payload.messages as ChatMessage[] }, String(payload.model ?? this.cfg.model), endpoint);
       let res: Response;
       try {
-        const timeoutSignal = AbortSignal.timeout(attemptTimeoutMs(this.cfg, attempt));
+        const timeoutSignal = AbortSignal.timeout(transportTimeoutMs ?? attemptTimeoutMs(this.cfg, attempt));
         res = await fetch(endpoint, {
           method: 'POST',
           headers,
           body: JSON.stringify(payload),
           signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
-          ...(this.strictLiveTransport || rejectRedirects || isOfficialDeepSeekEndpoint(endpoint) && hasImageContent(payload.messages as ChatMessage[])
+          ...(this.strictLiveTransport || rejectRedirects || hasImageContent(payload.messages as ChatMessage[])
             ? { redirect: 'error' as const } : {}),
         });
       } catch (e) {
@@ -493,7 +632,8 @@ export class OpenAICompatibleClient {
       }
       if (signal?.aborted) throw new AbortTurnError();
       if (!res.ok) {
-        const err = new OpenAICompatibleError(`chat/completions 失败 HTTP ${res.status}: ${text.slice(0, 300)}`, res.status, text);
+        const err = new OpenAICompatibleError(`chat/completions 失败 HTTP ${res.status}`, res.status, text,
+          res.status === 429 ? retryAfterSeconds(res) : undefined, requestFailureReasonFromBody(text));
         if (isRetryableStatus(res.status) && attempt < maxAttempts - 1) {
           lastErr = err;
           await sleep(600 * (attempt + 1), signal);
@@ -557,8 +697,15 @@ export class OpenAICompatibleClient {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (signal?.aborted) throw new AbortTurnError();
       // 外部取消与超时合并：任一触发即中止（Node 22 AbortSignal.any）；每次尝试重建超时，避免累加过期信号
-      const timeoutSignal = AbortSignal.timeout(attemptTimeoutMs(this.cfg, attempt));
-      const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+      const transportStartedAt = Date.now();
+      let headersMs: number | null = null;
+      let firstBytesMs: number | null = null;
+      let reasoningChars = 0;
+      const reportTimeout = () => {
+        const safeRun = call?.runId && /^[A-Za-z0-9_-]{1,128}$/u.test(call.runId) ? call.runId : 'unavailable';
+        try { console.warn(`[Provider流超时] run=${safeRun} / attempt=${attempt + 1} / headersMs=${headersMs ?? 'none'} / firstBytesMs=${firstBytesMs ?? 'none'} / elapsedMs=${Math.max(0, Date.now() - transportStartedAt)} / reasoningChars=${reasoningChars}`); }
+        catch { /* Diagnostics must not replace the timeout. */ }
+      };
       const model = req.model ?? this.cfg.model;
       const payload = withDeepSeekJsonOutput(withDeepSeekForcedToolDefault({
         model,
@@ -576,6 +723,34 @@ export class OpenAICompatibleClient {
       assertOfficialDeepSeekVision(req, payload, endpoint);
       assertVisionReady({ ...req, messages: payload.messages as ChatMessage[] }, String(payload.model ?? this.cfg.model), endpoint);
 
+      // The upstream may spend a long time generating. Bound silence instead of
+      // total duration; the caller's independent deadline remains authoritative.
+      const idle = new AbortController();
+      const timeoutSignal = idle.signal;
+      const { firstDeltaTimeoutMs, startFirstDeltaBeforeHeaders } = streamFirstDeltaBudget(
+        this.cfg.timeoutMs, process.env.JG_FIRST_DELTA_TIMEOUT_MS,
+      );
+      let hasVisibleDelta = false;
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      const renewIdle = () => {
+        clearTimeout(idleTimer);
+        if (timeoutSignal.aborted) return;
+        // Before visible output, production requests need the same generous
+        // silence budget as the first-delta deadline, including before headers.
+        const idleMs = hasVisibleDelta || startFirstDeltaBeforeHeaders
+          ? this.cfg.timeoutMs : firstDeltaTimeoutMs;
+        idleTimer = setTimeout(() => idle.abort(new DOMException('Provider stream inactive', 'TimeoutError')), idleMs);
+        idleTimer.unref?.();
+      };
+      const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+      renewIdle();
+      let firstDeltaTimer: ReturnType<typeof setTimeout> | undefined;
+      const startFirstDeltaTimer = () => {
+        firstDeltaTimer = setTimeout(() => idle.abort(new DOMException('Provider stream first visible delta timeout', 'TimeoutError')), firstDeltaTimeoutMs);
+        firstDeltaTimer.unref?.();
+      };
+      if (startFirstDeltaBeforeHeaders) startFirstDeltaTimer();
+      try {
       let res: Response;
       try {
         res = await fetch(endpoint, {
@@ -583,23 +758,35 @@ export class OpenAICompatibleClient {
           headers,
           body: JSON.stringify(payload),
           signal: combined,
-          ...(this.strictLiveTransport || rejectRedirects || isOfficialDeepSeekEndpoint(endpoint) && hasImageContent(payload.messages as ChatMessage[])
+          ...(this.strictLiveTransport || rejectRedirects || hasImageContent(payload.messages as ChatMessage[])
             ? { redirect: 'error' as const } : {}),
         });
+        headersMs = Math.max(0, Date.now() - transportStartedAt);
+        if (!startFirstDeltaBeforeHeaders) startFirstDeltaTimer();
+        renewIdle();
       } catch (e) {
         // 网络层 / 超时中止：先区分用户取消（AbortTurnError）与瞬时故障（可重试）
         if (signal?.aborted) throw new AbortTurnError();
-        lastErr = e as Error;
-        if (attempt < maxAttempts - 1) { await sleep(600 * (attempt + 1)); continue; }
-        throw e;
+        if (timeoutSignal.aborted) reportTimeout();
+        const failure = timeoutSignal.aborted ? timeoutSignal.reason : e;
+        lastErr = failure as Error;
+        if (attempt < maxAttempts - 1) { await sleep(600 * (attempt + 1), signal); continue; }
+        throw failure;
       }
 
       if (!res.ok) {
-        const text = await res.text();
-        const err = new OpenAICompatibleError(`stream 失败 HTTP ${res.status}: ${text.slice(0, 300)}`, res.status, text);
+        let text: string;
+        try { text = await res.text(); }
+        catch (error) {
+          if (signal?.aborted) throw new AbortTurnError();
+          if (timeoutSignal.aborted) { reportTimeout(); throw timeoutSignal.reason; }
+          throw error;
+        }
+        const err = new OpenAICompatibleError(`stream 失败 HTTP ${res.status}`, res.status, text,
+          res.status === 429 ? retryAfterSeconds(res) : undefined, requestFailureReasonFromBody(text));
         if (isRetryableStatus(res.status) && attempt < maxAttempts - 1) {
           lastErr = err;
-          await sleep(600 * (attempt + 1));
+          await sleep(600 * (attempt + 1), signal);
           continue;
         }
         throw err;
@@ -608,44 +795,71 @@ export class OpenAICompatibleClient {
 
       let content = '';
       let finishReason = '';
+      let filteredTerminal = false;
       let usage: ChatResponse['usage'] = null;
+      let sseEvents = 0;
+      const unknownDeltaKeys = new Set<string>();
       const toolCalls: ToolCall[] = [];
+      let messageSnapshot: unknown;
+      let ambiguousSnapshot = false;
       /** 本次尝试已向调用方派发的增量数（决定空响应能否安全重试：已派过增量则不再重试，避免正文重复） */
       let emitted = 0;
-      const emitDelta = (c: string): void => { emitted++; onDelta(c); };
+      const markVisible = (): void => { hasVisibleDelta = true; clearTimeout(firstDeltaTimer); renewIdle(); };
+      const emitDelta = (c: string): void => { emitted++; markVisible(); onDelta(c); };
       const emitToolArg = (n: string, a: string, delta: ChatToolArgumentDelta): void => {
         emitted++;
+        markVisible();
         onToolArg?.(n, a, delta);
       };
 
       try {
         const terminal = await streamSSE(res.body, (json) => {
+          sseEvents++;
           const chunk = json as {
-            choices?: { delta?: { content?: string | null; tool_calls?: unknown[] }; finish_reason?: string | null }[];
+            choices?: { index?: number; delta?: { content?: string | null; tool_calls?: unknown[]; reasoning_content?: unknown; reasoning?: unknown };
+              message?: unknown; finish_reason?: string | null }[];
             usage?: unknown;
           };
+          // 任一 choice 的过滤终态优先于同帧的正文、工具解析和取消。
+          if (hasFilteredChoice(chunk.choices)) {
+            filteredTerminal = true;
+            finishReason = 'content_filter';
+          }
           if (chunk.usage !== undefined && chunk.usage !== null) usage = parseChatUsage(chunk.usage);
           const choice = chunk.choices?.[0];
           if (!choice) return;
+          for (const reasoning of [choice.delta?.reasoning_content, choice.delta?.reasoning]) {
+            if (typeof reasoning === 'string') reasoningChars += reasoning.length;
+          }
+          if (choice.delta && typeof choice.delta === 'object') {
+            for (const key of Object.keys(choice.delta)) {
+              if (key && !['role', 'content', 'tool_calls', 'reasoning_content', 'reasoning', 'refusal'].includes(key)
+                && unknownDeltaKeys.size < 8) unknownDeltaKeys.add(key);
+            }
+          }
           if (signal?.aborted) throw new AbortTurnError();
-          if (choice.delta?.content) {
+          if (!filteredTerminal && choice.message != null) {
+            if (messageSnapshot !== undefined || chunk.choices?.length !== 1 || (choice.index ?? 0) !== 0) ambiguousSnapshot = true;
+            else messageSnapshot = choice.message;
+          }
+          if (!filteredTerminal && choice.delta?.content) {
             content += choice.delta.content;
             emitDelta(choice.delta.content);
           }
           if (choice.delta?.tool_calls) {
-            for (const value of choice.delta.tool_calls) {
+            for (const [pos, value] of choice.delta.tool_calls.entries()) {
               if (!value || typeof value !== 'object' || Array.isArray(value)) {
                 throw new OpenAICompatibleError('stream tool_calls 增量结构非法');
               }
               const tc = value as Record<string, unknown>;
-              const rawIndex = tc.index ?? 0;
+              const rawId = tc.id;
+              const rawIndex = resolveStreamToolCallIndex(toolCalls, tc.index, rawId, pos);
               if (!Number.isSafeInteger(rawIndex)
                 || (rawIndex as number) < 0
                 || (rawIndex as number) >= MAX_STREAM_TOOL_CALLS) {
                 throw new OpenAICompatibleError('stream tool_calls index 非法');
               }
               const idx = rawIndex as number;
-              const rawId = tc.id;
               const rawFunction = tc.function;
               if (rawId !== undefined && typeof rawId !== 'string') {
                 throw new OpenAICompatibleError('stream tool_calls id 非法');
@@ -663,6 +877,8 @@ export class OpenAICompatibleClient {
               if (argumentsDelta !== undefined && typeof argumentsDelta !== 'string') {
                 throw new OpenAICompatibleError('stream tool_calls arguments 非法');
               }
+              // 过滤后仍校验工具结构，但不再累积或派发工具参数。
+              if (filteredTerminal) continue;
               toolCalls[idx] = toolCalls[idx] ?? { id: rawId ?? '', name: '', arguments: '' };
               if (rawId) toolCalls[idx].id = rawId;
               if (nameDelta) toolCalls[idx].name += nameDelta;
@@ -684,9 +900,16 @@ export class OpenAICompatibleClient {
               }
             }
           }
-          if (choice.finish_reason) finishReason = choice.finish_reason;
-        }, combined);
+          if (!filteredTerminal && choice.finish_reason) finishReason = choice.finish_reason;
+        }, combined, () => { firstBytesMs = Math.max(0, Date.now() - transportStartedAt); }, renewIdle);
+        if (filteredTerminal && (signal?.aborted || timeoutSignal.aborted || terminal.malformedData > 0)) {
+          throw new ProviderContentFilteredError();
+        }
         if (signal?.aborted) throw new AbortTurnError();
+        // Cancelling a pending reader may resolve it as EOF. A deadline is not
+        // a normal stream ending, even if finish_reason arrived beforehand.
+        // An idle timeout remains authoritative even if cancellation yielded EOF.
+        if (timeoutSignal.aborted) throw timeoutSignal.reason;
         if (terminal.malformedData > 0) {
           const err = new OpenAICompatibleError(`stream 含 ${terminal.malformedData} 个损坏 data 块`);
           if (emitted === 0 && attempt < maxAttempts - 1) {
@@ -699,7 +922,8 @@ export class OpenAICompatibleClient {
         // Some compatible vendors omit [DONE] but still emit finish_reason.
         // A bare EOF with neither marker is truncated and must never be committed.
         if (!terminal.sawDone && !finishReason) {
-          const err = new OpenAICompatibleError('stream 在协议终态前中断');
+          const err = Object.assign(new OpenAICompatibleError('stream 在协议终态前中断'),
+            { diagnosticCode: 'provider-stream-incomplete' as const });
           if (emitted === 0 && attempt < maxAttempts - 1) {
             lastErr = err;
             await sleep(600 * (attempt + 1), signal);
@@ -707,9 +931,34 @@ export class OpenAICompatibleClient {
           }
           throw err;
         }
+        // A complete message is a separate framing mode. Prefer ordinary deltas
+        // as soon as any were received, and never append a duplicate snapshot.
+        if (!filteredTerminal && !content && toolCalls.length === 0 && !ambiguousSnapshot
+          && (!finishReason || finishReason === 'stop' || finishReason === 'tool_calls' || finishReason === 'length')) {
+          const snapshot = parseStreamMessageSnapshot(messageSnapshot);
+          if (snapshot?.content) {
+            content = snapshot.content;
+            emitDelta(content);
+          }
+          for (const tool of snapshot?.toolCalls ?? []) {
+            const index = toolCalls.push(tool) - 1;
+            if (onToolArg) emitToolArg(tool.name, tool.arguments, { index, id: tool.id, nameDelta: tool.name });
+          }
+        }
       } catch (err) {
-        // 外部中止 → AbortTurnError（区别于超时/网络错误）
+        if (filteredTerminal) throw new ProviderContentFilteredError();
+        // 仅未过滤的外部中止允许调用方保留部分正文。
         if (signal?.aborted) throw new AbortTurnError();
+        // Native fetch can reject the body read with AbortError instead of its
+        // timeout reason. Preserve the internal deadline classification, and
+        // never replay a response after any stream data may have been consumed.
+        if (timeoutSignal.aborted) { reportTimeout(); throw timeoutSignal.reason; }
+        if (err instanceof Error && err.message === 'stream-read-failed'
+          && emitted === 0 && attempt < maxAttempts - 1) {
+          lastErr = err;
+          await sleep(600 * (attempt + 1), signal);
+          continue;
+        }
         throw err;
       }
 
@@ -718,6 +967,8 @@ export class OpenAICompatibleClient {
         toolCalls: toolCalls.filter((t) => t.name),
         finishReason,
         usage,
+        streamDiagnostics: { sseEvents, reasoningChars,
+          ...(unknownDeltaKeys.size ? { unknownDeltaKeys: [...unknownDeltaKeys] } : {}) },
         raw: { streamed: true },
       };
       // 200 空响应（无正文无工具）且本次未派发任何增量 → 静默失败，重试一次
@@ -727,6 +978,10 @@ export class OpenAICompatibleClient {
         continue;
       }
       return result;
+      } finally {
+        clearTimeout(idleTimer);
+        clearTimeout(firstDeltaTimer);
+      }
     }
     throw lastErr ?? new OpenAICompatibleError('stream 请求失败（重试耗尽）');
   }
@@ -745,29 +1000,47 @@ export function toolLoopMessages(messages: ChatMessage[], tc: ToolCall, toolResu
   ];
 }
 
+function resolveStreamToolCallIndex(
+  toolCalls: ToolCall[],
+  explicitIndex: unknown,
+  rawId: unknown,
+  pos: number,
+): unknown {
+  if (explicitIndex !== undefined) return explicitIndex;
+  if (typeof rawId === 'string' && rawId.length > 0) {
+    const existing = toolCalls.findIndex((t) => t?.id === rawId);
+    if (existing >= 0) return existing;
+    if (pos < toolCalls.length && toolCalls[pos] && (toolCalls[pos].id || toolCalls[pos].name)) {
+      return toolCalls.length;
+    }
+  }
+  return pos;
+}
+
+function withEphemeralLastBlock(items: unknown): unknown {
+  if (!Array.isArray(items) || items.length === 0) return items;
+  const last = items[items.length - 1] as Record<string, unknown> | undefined;
+  if (!last || typeof last !== 'object' || last['cache_control']) return items;
+  return [...items.slice(0, -1), { ...last, cache_control: { type: 'ephemeral' } }];
+}
+
 /** 缓存注入（审查 ADR 4：provider 自适应）
  *  - openai 兼容：不发 cache_control（隐式前缀缓存，靠稳定前缀 ≥1024 tok + 易变内容排尾部）
  *  - anthropic：在 system 末尾 / tools 末尾 / 最后可缓存消息末尾注入 cache_control: ephemeral（≤4 断点）
  */
 export function injectCacheControl(body: Record<string, unknown>, kind: 'openai' | 'anthropic'): Record<string, unknown> {
   if (kind !== 'anthropic') return body;
+  const next: Record<string, unknown> = { ...body };
   const system = body['system'];
   if (typeof system === 'string') {
-    body['system'] = [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }];
+    next['system'] = [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }];
   } else if (Array.isArray(system) && system.length > 0) {
-    const last = system[system.length - 1] as Record<string, unknown>;
-    if (last && typeof last === 'object' && !last['cache_control']) {
-      last['cache_control'] = { type: 'ephemeral' };
-    }
+    next['system'] = withEphemeralLastBlock(system);
   }
-  const tools = body['tools'] as Record<string, unknown>[] | undefined;
-  if (Array.isArray(tools) && tools.length > 0) {
-    const lastTool = tools[tools.length - 1] as Record<string, unknown>;
-    if (lastTool && typeof lastTool === 'object' && !lastTool['cache_control']) {
-      lastTool['cache_control'] = { type: 'ephemeral' };
-    }
+  if (Array.isArray(body['tools']) && body['tools'].length > 0) {
+    next['tools'] = withEphemeralLastBlock(body['tools']);
   }
-  return body;
+  return next;
 }
 
 function usageInteger(value: unknown, field: string): number {
@@ -798,10 +1071,21 @@ function parseChatUsage(value: unknown): ChatUsage | null {
   }
   const prompt = promptDetails as Record<string, unknown> | undefined;
   const completion = completionDetails as Record<string, unknown> | undefined;
-  const cached = optionalUsageInteger(
-    row.cached_input_tokens ?? prompt?.cached_tokens,
-    'cached_input_tokens',
-  );
+  const promptTokens = usageInteger(row.prompt_tokens, 'prompt_tokens');
+  // Cache metadata is advisory: a malformed or contradictory breakdown must not
+  // discard a paid, otherwise valid model response. Preserve it as unknown.
+  const rawCache = [row.cached_input_tokens, prompt?.cached_tokens, row.prompt_cache_hit_tokens, row.prompt_cache_miss_tokens];
+  const malformedCache = rawCache.some(value => value != null && (!Number.isSafeInteger(value) || Number(value) < 0));
+  const cacheCandidates = rawCache.slice(0, 3).filter((value): value is number => typeof value === 'number');
+  let cached: number | undefined = cacheCandidates[0];
+  let uncached = typeof rawCache[3] === 'number' ? rawCache[3] : undefined;
+  if (malformedCache || cacheCandidates.some(value => value !== cached)
+    || (cached !== undefined && cached > promptTokens)
+    || (uncached !== undefined && uncached > promptTokens)
+    || (cached !== undefined && uncached !== undefined && cached + uncached !== promptTokens)) {
+    cached = undefined;
+    uncached = undefined;
+  }
   const cacheWrite = optionalUsageInteger(
     row.cache_write_tokens ?? prompt?.cache_write_tokens,
     'cache_write_tokens',
@@ -811,10 +1095,11 @@ function parseChatUsage(value: unknown): ChatUsage | null {
     'reasoning_tokens',
   );
   return {
-    prompt_tokens: usageInteger(row.prompt_tokens, 'prompt_tokens'),
+    prompt_tokens: promptTokens,
     completion_tokens: usageInteger(row.completion_tokens, 'completion_tokens'),
     total_tokens: usageInteger(row.total_tokens, 'total_tokens'),
     ...(cached === undefined ? {} : { cached_input_tokens: cached }),
+    ...(uncached === undefined ? {} : { uncached_input_tokens: uncached }),
     ...(cacheWrite === undefined ? {} : { cache_write_tokens: cacheWrite }),
     ...(reasoning === undefined ? {} : { reasoning_tokens: reasoning }),
   };
@@ -826,6 +1111,10 @@ function parseChatResponse(json: unknown): ChatResponse {
     usage?: unknown;
   };
   const choice = raw.choices?.[0];
+  if (hasFilteredChoice(raw.choices)) {
+    // 过滤响应不解析工具，避免畸形工具被误判为可重试的 JSON 错误。
+    return { content: null, toolCalls: [], finishReason: 'content_filter', usage: parseChatUsage(raw.usage), raw };
+  }
   const toolCalls: ToolCall[] = (choice?.message?.tool_calls ?? []).map((tc) => ({
     id: tc.id ?? '',
     name: tc.function?.name ?? '',

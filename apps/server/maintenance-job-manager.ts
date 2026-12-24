@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { types as nodeTypes } from 'node:util';
@@ -17,20 +17,6 @@ import {
   type MaintenanceMemoryDirectPreparation, type MaintenanceMemoryDirectProposalRecord,
 } from './maintenance-memory-direct-proposal.ts';
 import type { MaintenanceCommitRequest } from './maintenance-proposal-committer.ts';
-import {
-  assertMaintenanceAgentLoopShadowSource, createMaintenanceAgentLoopShadowProposalPreparation,
-  normalizeMaintenanceAgentLoopShadowProposal, parseMaintenanceAgentLoopShadowProposalPreparation,
-  createMaintenanceAgentLoopShadowPublicationReceipt, normalizeMaintenanceAgentLoopShadowPublicationInput,
-  parseMaintenanceAgentLoopShadowPublicationReceipt,
-  type MaintenanceAgentLoopShadowProposalRecord, type MaintenanceAgentLoopShadowProposalPreparation,
-  type MaintenanceAgentLoopShadowPublicationInput, type MaintenanceAgentLoopShadowPublicationReceipt,
-} from './maintenance-agent-loop-shadow-proposal.ts';
-import {
-  MAINTENANCE_AGENT_LOOP_SUMMARY_APPLY_COMPLETION_NAMESPACE,
-  normalizeMaintenanceAgentLoopSummaryApplyCompletionInput, createMaintenanceAgentLoopSummaryApplyCompletionReceipt,
-  parseMaintenanceAgentLoopSummaryApplyCompletionReceipt,
-  type MaintenanceAgentLoopSummaryApplyCompletionInput, type MaintenanceAgentLoopSummaryApplyCompletionReceipt,
-} from './maintenance-agent-loop-summary-apply-completion.ts';
 import {
   createMaintenanceSummarySkillProposalRecord, inspectMaintenanceSummarySkillSourceSchema,
   MAINTENANCE_SUMMARY_SKILL_SOURCE_TABLE, MaintenanceSummarySkillSourceStore,
@@ -71,20 +57,8 @@ import {
   type PublicMaintenanceJob,
 } from './maintenance-types.ts';
 import {
-  MAINTENANCE_EXECUTION_CLAIM_VERSION,
   MAINTENANCE_JOB_SCHEMA_VERSION,
 } from './maintenance-job-contract.ts';
-import {
-  AGENT_LOOP_MAINTENANCE_CANARY_COHORT_EPOCH_V2,
-  AGENT_LOOP_MAINTENANCE_CANARY_ROUTE_PLAN_V2_VERSION,
-  agentLoopMaintenanceCanaryRoutePlanV2JobDigest,
-} from './agent-loop-maintenance-canary-route-plan-v2.ts';
-import {
-  AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT,
-  AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT_DIGEST,
-  agentLoopMaintenanceProductionQueuedJobDigest,
-  matchesAgentLoopMaintenanceProductionRouteJob,
-} from './agent-loop-maintenance-production-route-contract.ts';
 
 export {
   MAINTENANCE_EXECUTION_CLAIM_VERSION,
@@ -121,18 +95,6 @@ export interface EnqueueMaintenanceInput {
   readonly mode?: MaintenanceMode;
 }
 
-export const MAINTENANCE_PRODUCTION_PROJECTION_RECOVERY_PAGE_SIZE = 64 as const;
-
-export interface MaintenanceProductionProjectionRecoveryCursor {
-  readonly createdAt: string;
-  readonly runId: string;
-}
-
-export interface MaintenanceProductionProjectionRecoveryPage {
-  readonly jobs: readonly PublicMaintenanceJob[];
-  readonly nextCursor: MaintenanceProductionProjectionRecoveryCursor | null;
-}
-
 export interface MaintenanceExecutionRecord {
   readonly job: PublicMaintenanceJob;
   readonly executorRoute: MaintenanceExecutorRoute;
@@ -141,144 +103,10 @@ export interface MaintenanceExecutionRecord {
   readonly cancelRequestedAt?: string;
 }
 
-/** Durable execution ownership, never inferred from a public job, mode, owner name or AL projection. */
+/** Historical database rows retain their original route. New claims always use the bounded harness. */
 export type MaintenanceExecutorRoute = 'legacy' | 'agent-loop';
-export interface MaintenanceAgentLoopClaim {
-  readonly executorRoute: 'agent-loop';
-  readonly runId: string;
-}
-/**
- * Synchronous queued-job routing only. Returning null leaves the candidate
- * untouched; the selected route is persisted with status/attempt/lease in the
- * same SQLite transaction before either executor can observe ownership.
- */
-export type MaintenanceQueuedRouteSelector = (
-  job: Readonly<PublicMaintenanceJob>,
-) => MaintenanceExecutorRoute | null;
-
-export const MAINTENANCE_PRODUCTION_DISPATCH_DECISION_VERSION =
-  'agent-loop-maintenance-production-dispatcher-v5' as const;
-
-/** Versioned selector output for the real p14 job / p13b execution split.
- * It remains a dispatch decision only and carries no claim authority itself. */
-export interface MaintenanceProductionQueuedRouteDecision {
-  readonly dispatcherVersion: typeof MAINTENANCE_PRODUCTION_DISPATCH_DECISION_VERSION;
-  /** Exact decision branch; fields that are meaningless for a branch must stay null. */
-  readonly routeBasis:
-    | 'ordinary-legacy'
-    | 'control-off-legacy'
-    | 'control-legacy'
-    | 'audited-plan'
-    | 'isolated-acceptance'
-    | 'audited-canary';
-  readonly executorRoute: MaintenanceExecutorRoute;
-  readonly routePlanVersion: typeof AGENT_LOOP_MAINTENANCE_CANARY_ROUTE_PLAN_V2_VERSION;
-  readonly routeContractVersion: typeof AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.version;
-  readonly routeContractDigest: string;
-  readonly jobDigest: string;
-  readonly admissionPolicyVersion:
-    typeof AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission.policyVersion;
-  readonly executionPolicyVersion:
-    typeof AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.execution.policyVersion;
-  /** Full pristine p14 header binding; null only for a direct Legacy-only scope. */
-  readonly queuedJobDigest: string | null;
-  /** Exact reader-issued proof used by this selector invocation; never reusable authority. */
-  readonly sourcePolicyProofDigest: string | null;
-  /** Recomputed v2 plan and the exact control window observed during selection. */
-  readonly routePlanDigest: string | null;
-  readonly routeControlGeneration: typeof AGENT_LOOP_MAINTENANCE_CANARY_COHORT_EPOCH_V2 | null;
-  readonly routeControlState:
-    'off' | 'canary-5' | 'canary-25' | 'canary-50' | 'on' | 'killed' | null;
-  readonly routeControlRevision: number | null;
-  /** Exact durable canary target/evidence locked by ControlStore at claim time. */
-  readonly routeControlTargetSessionId: string | null;
-  readonly routeControlEvidenceDigest: string | null;
-  readonly windowSequence: number | null;
-}
-
-/** Immutable per-run production claim receipt. It is intentionally separate
- * from PublicMaintenanceJob so no operational authority leaks into public DTOs. */
-export interface MaintenanceProductionRouteReceipt {
-  readonly version: typeof MAINTENANCE_PRODUCTION_ROUTE_RECEIPT_VERSION;
-  readonly runId: string;
-  readonly decision: Readonly<MaintenanceProductionQueuedRouteDecision>;
-  readonly claimedAt: string;
-  readonly receiptDigest: string;
-}
-export type MaintenanceProductionQueuedRouteSelector = (
-  job: Readonly<PublicMaintenanceJob>,
-) => MaintenanceProductionQueuedRouteDecision | null;
-
-/**
- * One-use Manager commit continuation. A production coordinator must invoke it
- * synchronously while every outer authority fence is still held. Returning or
- * throwing without invoking it leaves the queued job unchanged.
- */
-export type MaintenanceProductionClaimFinalize = (
-  decision: MaintenanceProductionQueuedRouteDecision | null,
-) => MaintenanceExecutionRecord | null;
-
-/**
- * Internal synchronous scope owned by the production dispatcher. It may add
- * cross-store writer reservations around the one-use Manager finalize, but it
- * cannot manufacture a claim by returning an execution record of its own.
- */
-export type MaintenanceProductionClaimCoordinator = (
-  job: Readonly<PublicMaintenanceJob>,
-  finalize: MaintenanceProductionClaimFinalize,
-) => MaintenanceExecutionRecord | null;
-
-// Internal capability seal for §13.88. The registration entrypoint remains
-// exported only because the dispatcher lives in a separate module; production
-// static tests require that module to be its sole caller. A structural callback
-// can no longer invoke the production-v2 claim primitive.
-const PRODUCTION_ROUTE_SELECTORS = new WeakMap<
-  MaintenanceProductionQueuedRouteSelector,
-  MaintenanceJobManager
->();
-const PRODUCTION_ROUTE_SELECTOR_BY_MANAGER = new WeakMap<
-  MaintenanceJobManager,
-  MaintenanceProductionQueuedRouteSelector
->();
-const PRODUCTION_CLAIM_COORDINATORS = new WeakMap<
-  MaintenanceProductionQueuedRouteSelector,
-  MaintenanceProductionClaimCoordinator
->();
-const PRODUCTION_CLAIM_COORDINATOR_MANAGERS = new WeakMap<
-  MaintenanceProductionClaimCoordinator,
-  MaintenanceJobManager
->();
 const MAINTENANCE_JOB_MANAGER_INSTANCES = new WeakSet<MaintenanceJobManager>();
 const OPEN_MAINTENANCE_JOB_MANAGER_INSTANCES = new WeakSet<MaintenanceJobManager>();
-const MAINTENANCE_JOB_MANAGER_DATABASE_IDENTITIES = new WeakMap<MaintenanceJobManager, string>();
-// Process-local and monotonic by design. Old binaries do not participate, so
-// deployments must drain-stop them before this fence can be relied upon.
-const PRODUCTION_ROUTE_DATABASE_IDENTITIES = new Set<string>();
-
-export type MaintenanceProductionQueuedJobReader = (runId: string) => unknown;
-interface MaintenanceProductionQueuedJobReaderState {
-  readonly resolveManager: () => unknown;
-  readonly observeRead: (() => void) | null;
-  boundManager: MaintenanceJobManager | null;
-}
-const PRODUCTION_QUEUED_JOB_READERS = new WeakMap<
-  MaintenanceProductionQueuedJobReader,
-  MaintenanceProductionQueuedJobReaderState
->();
-
-/**
- * Namespace reserved for the single production-v2 dispatcher. This is broader
- * than the pristine route matcher on purpose: malformed/legacy variants of the
- * same p14 post-turn Summary admission must not be stolen by an older default,
- * explicit or canary-v1 claimer before production-v2 can fail them closed.
- */
-function isMaintenanceProductionRouteNamespaceRow(row: SqlRow): boolean {
-  const admission = AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission;
-  return row.task_kind === admission.taskKind
-    && row.policy_version === admission.policyVersion
-    && row.trigger_kind === admission.trigger;
-}
-
 function exactMaintenanceJobManager(value: unknown): value is MaintenanceJobManager {
   return typeof value === 'object' && value !== null && !nodeTypes.isProxy(value)
     && value instanceof MaintenanceJobManager
@@ -301,99 +129,7 @@ export function isOpenMaintenanceJobManagerInstanceInternal(
     && OPEN_MAINTENANCE_JOB_MANAGER_INSTANCES.has(value);
 }
 
-function resolveProductionQueuedJobReaderManager(
-  state: MaintenanceProductionQueuedJobReaderState,
-): MaintenanceJobManager | null {
-  try {
-    const current = state.resolveManager();
-    if (!exactMaintenanceJobManager(current)) return null;
-    if (state.boundManager === null) state.boundManager = current;
-    return state.boundManager === current ? current : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Internal lazy Manager-bound read capability. The resolver permits the server
- * composition to be declared before its Manager is initialized; the first
- * exact resolution permanently binds the reader to that one Manager instance.
- */
-export function createMaintenanceProductionQueuedJobReaderInternal(
-  resolveManager: () => unknown,
-  observeRead?: () => void,
-): MaintenanceProductionQueuedJobReader {
-  if (typeof resolveManager !== 'function' || nodeTypes.isProxy(resolveManager)
-    || (observeRead !== undefined
-      && (typeof observeRead !== 'function' || nodeTypes.isProxy(observeRead)))) {
-    throw new Error('maintenance production queued job reader invalid');
-  }
-  const state: MaintenanceProductionQueuedJobReaderState = {
-    resolveManager,
-    observeRead: observeRead ?? null,
-    boundManager: null,
-  };
-  const reader: MaintenanceProductionQueuedJobReader = Object.freeze((runId: string) => {
-    const manager = resolveProductionQueuedJobReaderManager(state);
-    if (!manager) return null;
-    state.observeRead?.();
-    return manager.get(runId);
-  });
-  PRODUCTION_QUEUED_JOB_READERS.set(reader, state);
-  return reader;
-}
-
-export function isMaintenanceProductionQueuedJobReaderForManagerInternal(
-  reader: unknown,
-  manager: MaintenanceJobManager,
-): reader is MaintenanceProductionQueuedJobReader {
-  if (typeof reader !== 'function' || nodeTypes.isProxy(reader)
-    || !exactMaintenanceJobManager(manager)) return false;
-  const state = PRODUCTION_QUEUED_JOB_READERS.get(reader as MaintenanceProductionQueuedJobReader);
-  return state !== undefined && resolveProductionQueuedJobReaderManager(state) === manager;
-}
-
-export function registerMaintenanceProductionQueuedRouteSelectorInternal(
-  manager: MaintenanceJobManager,
-  selector: MaintenanceProductionQueuedRouteSelector,
-  coordinator: MaintenanceProductionClaimCoordinator,
-): void {
-  const databaseIdentity = MAINTENANCE_JOB_MANAGER_DATABASE_IDENTITIES.get(manager);
-  if (!exactMaintenanceJobManager(manager)
-    || typeof databaseIdentity !== 'string'
-    || typeof selector !== 'function'
-    || nodeTypes.isProxy(selector)
-    || typeof coordinator !== 'function'
-    || nodeTypes.isProxy(coordinator)
-    || PRODUCTION_ROUTE_SELECTORS.has(selector)
-    || PRODUCTION_CLAIM_COORDINATORS.has(selector)
-    || PRODUCTION_CLAIM_COORDINATOR_MANAGERS.has(coordinator)
-    || PRODUCTION_ROUTE_SELECTOR_BY_MANAGER.has(manager)) {
-    throw new Error('maintenance production route selector registration invalid');
-  }
-  PRODUCTION_ROUTE_SELECTORS.set(selector, manager);
-  PRODUCTION_ROUTE_SELECTOR_BY_MANAGER.set(manager, selector);
-  PRODUCTION_CLAIM_COORDINATORS.set(selector, coordinator);
-  PRODUCTION_CLAIM_COORDINATOR_MANAGERS.set(coordinator, manager);
-  // Activation is intentionally monotonic for the lifetime of this process:
-  // closing one Manager must never reopen an old claim path on another live
-  // connection to the same SQLite database.
-  PRODUCTION_ROUTE_DATABASE_IDENTITIES.add(databaseIdentity);
-}
-
-const PRODUCTION_ROUTE_DECISION_KEYS = Object.freeze([
-  'admissionPolicyVersion', 'dispatcherVersion', 'executionPolicyVersion', 'executorRoute',
-  'jobDigest', 'queuedJobDigest', 'routeContractDigest', 'routeContractVersion',
-  'routeBasis', 'routeControlEvidenceDigest', 'routeControlGeneration',
-  'routeControlRevision', 'routeControlState', 'routeControlTargetSessionId',
-  'routePlanDigest', 'routePlanVersion',
-  'sourcePolicyProofDigest', 'windowSequence',
-]);
 const PRODUCTION_ROUTE_HASH = /^sha256:[a-f0-9]{64}$/u;
-const PRODUCTION_ROUTE_SESSION_ID = /^session-[0-9]{6,24}$/u;
-const PRODUCTION_ROUTE_CONTROL_STATES = Object.freeze([
-  'off', 'canary-5', 'canary-25', 'canary-50', 'on', 'killed',
-] as const);
 const ROUTE_INTRINSIC_PROMISE = Promise;
 const ROUTE_INTRINSIC_PROMISE_THEN = Promise.prototype.then;
 const ROUTE_INTRINSIC_PROMISE_SPECIES =
@@ -463,150 +199,6 @@ function observeRejectedRoutePromise(value: unknown): void {
   }
 }
 
-function normalizeProductionQueuedRouteDecision(
-  value: unknown,
-  job: Readonly<PublicMaintenanceJob>,
-): Readonly<MaintenanceProductionQueuedRouteDecision> | null {
-  try {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)
-      || nodeTypes.isProxy(value)) return null;
-    const prototype = Object.getPrototypeOf(value);
-    if (prototype !== Object.prototype && prototype !== null) return null;
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    const keys = Reflect.ownKeys(descriptors);
-    if (keys.length !== PRODUCTION_ROUTE_DECISION_KEYS.length
-      || keys.some((key) => typeof key !== 'string'
-        || !PRODUCTION_ROUTE_DECISION_KEYS.includes(key))) return null;
-    const decision: Record<string, unknown> = {};
-    for (const key of PRODUCTION_ROUTE_DECISION_KEYS) {
-      const descriptor = descriptors[key];
-      if (!descriptor?.enumerable || !Object.hasOwn(descriptor, 'value')
-        || descriptor.get !== undefined || descriptor.set !== undefined) return null;
-      decision[key] = descriptor.value;
-    }
-    const expectedJobDigest = agentLoopMaintenanceCanaryRoutePlanV2JobDigest(job);
-    const expectedQueuedJobDigest =
-      agentLoopMaintenanceProductionQueuedJobDigest(job);
-    if (expectedJobDigest === null || typeof decision.jobDigest !== 'string') return null;
-    const nullableHash = (input: unknown): input is string | null => (
-      input === null || (typeof input === 'string' && PRODUCTION_ROUTE_HASH.test(input))
-    );
-    const emptyControlBinding = decision.routeControlGeneration === null
-      && decision.routeControlRevision === null
-      && decision.routeControlState === null
-      && decision.routeControlTargetSessionId === null
-      && decision.routeControlEvidenceDigest === null
-      && decision.windowSequence === null
-      && decision.routePlanDigest === null;
-    const emptyAuditBinding = decision.queuedJobDigest === null
-      && decision.sourcePolicyProofDigest === null
-      && emptyControlBinding;
-    const exactControlCoordinates =
-      decision.routeControlGeneration === AGENT_LOOP_MAINTENANCE_CANARY_COHORT_EPOCH_V2
-      && Number.isSafeInteger(decision.routeControlRevision)
-      && (decision.routeControlRevision as number) >= 0
-      && typeof decision.routeControlState === 'string'
-      && PRODUCTION_ROUTE_CONTROL_STATES.includes(
-        decision.routeControlState as (typeof PRODUCTION_ROUTE_CONTROL_STATES)[number],
-      );
-    const exactLockedRouteBinding = exactControlCoordinates
-      && (decision.routeControlState === 'canary-5'
-        ? typeof decision.routeControlTargetSessionId === 'string'
-          && PRODUCTION_ROUTE_SESSION_ID.test(decision.routeControlTargetSessionId)
-          && typeof decision.routeControlEvidenceDigest === 'string'
-          && PRODUCTION_ROUTE_HASH.test(decision.routeControlEvidenceDigest)
-        : decision.routeControlTargetSessionId === null
-          && decision.routeControlEvidenceDigest === null);
-    const exactPlanBinding = exactControlCoordinates
-      && exactLockedRouteBinding
-      && Number.isSafeInteger(decision.windowSequence)
-      && (decision.windowSequence as number) >= 0
-      && typeof decision.routePlanDigest === 'string'
-      && PRODUCTION_ROUTE_HASH.test(decision.routePlanDigest);
-    const exactClosedLegacyBinding = exactControlCoordinates
-      && decision.routeControlState === 'off'
-      && exactLockedRouteBinding
-      && decision.windowSequence === null
-      && decision.routePlanDigest === null;
-    // `canary-5` may also produce Control Legacy for a non-target session.
-    // The branded coordinator rechecks that target mismatch inside the exact
-    // ControlStore writer fence before this structural decision is finalized.
-    const exactDynamicControlLegacyBinding = exactControlCoordinates
-      && exactLockedRouteBinding
-      && Number.isSafeInteger(decision.windowSequence)
-      && (decision.windowSequence as number) >= 0
-      && decision.routePlanDigest === null
-      && (decision.routeControlState !== 'canary-5'
-        || decision.routeControlTargetSessionId !== job.sessionId);
-    const exactDecisionBranch = (
-      decision.routeBasis === 'ordinary-legacy'
-        ? expectedQueuedJobDigest === null
-          && decision.executorRoute === 'legacy'
-          && emptyAuditBinding
-        : decision.routeBasis === 'control-off-legacy'
-          ? expectedQueuedJobDigest !== null
-            && decision.executorRoute === 'legacy'
-            && decision.queuedJobDigest === expectedQueuedJobDigest
-            && decision.sourcePolicyProofDigest === null
-            && exactClosedLegacyBinding
-          : decision.routeBasis === 'control-legacy'
-            ? expectedQueuedJobDigest !== null
-              && decision.executorRoute === 'legacy'
-              && decision.queuedJobDigest === expectedQueuedJobDigest
-              && decision.sourcePolicyProofDigest === null
-              && exactDynamicControlLegacyBinding
-            : decision.routeBasis === 'audited-plan'
-              ? expectedQueuedJobDigest !== null
-                && decision.executorRoute === 'legacy'
-                && decision.queuedJobDigest === expectedQueuedJobDigest
-                && decision.sourcePolicyProofDigest !== null
-                && exactPlanBinding
-              : decision.routeBasis === 'isolated-acceptance'
-                ? expectedQueuedJobDigest !== null
-                  && decision.executorRoute === 'agent-loop'
-                  && decision.queuedJobDigest === expectedQueuedJobDigest
-                  && decision.sourcePolicyProofDigest !== null
-                  && exactPlanBinding
-                  && matchesAgentLoopMaintenanceProductionRouteJob(job)
-                : decision.routeBasis === 'audited-canary'
-                  ? expectedQueuedJobDigest !== null
-                    && decision.executorRoute === 'agent-loop'
-                    && decision.queuedJobDigest === expectedQueuedJobDigest
-                    && decision.sourcePolicyProofDigest !== null
-                    && exactPlanBinding
-                    && decision.routeControlState === 'canary-5'
-                    && decision.routeControlTargetSessionId === job.sessionId
-                    && typeof decision.routeControlEvidenceDigest === 'string'
-                    && PRODUCTION_ROUTE_HASH.test(decision.routeControlEvidenceDigest)
-                    && matchesAgentLoopMaintenanceProductionRouteJob(job)
-                  : false
-    );
-    if ((decision.executorRoute !== 'legacy' && decision.executorRoute !== 'agent-loop')
-      || decision.dispatcherVersion !== MAINTENANCE_PRODUCTION_DISPATCH_DECISION_VERSION
-      || decision.routePlanVersion !== AGENT_LOOP_MAINTENANCE_CANARY_ROUTE_PLAN_V2_VERSION
-      || decision.routeContractVersion !== AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.version
-      || decision.routeContractDigest !== AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT_DIGEST
-      || decision.jobDigest !== expectedJobDigest
-      || !nullableHash(decision.queuedJobDigest)
-      || !nullableHash(decision.sourcePolicyProofDigest)
-      || !nullableHash(decision.routePlanDigest)
-      || !nullableHash(decision.routeControlEvidenceDigest)
-      || (decision.routeControlState !== null
-        && (typeof decision.routeControlState !== 'string'
-          || !PRODUCTION_ROUTE_CONTROL_STATES.includes(
-            decision.routeControlState as (typeof PRODUCTION_ROUTE_CONTROL_STATES)[number],
-          )))
-      || decision.admissionPolicyVersion
-        !== AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission.policyVersion
-      || decision.executionPolicyVersion
-        !== AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.execution.policyVersion
-      || !exactDecisionBranch) return null;
-    return Object.freeze({ ...decision }) as unknown as Readonly<MaintenanceProductionQueuedRouteDecision>;
-  } catch {
-    return null;
-  }
-}
-
 const PRODUCTION_ROUTE_RECEIPT_KEYS = Object.freeze([
   'claimedAt', 'decision', 'receiptDigest', 'runId', 'version',
 ]);
@@ -643,49 +235,14 @@ function canonicalProductionRouteReceiptJson(value: unknown): string {
 function productionRouteReceiptDigest(value: Readonly<{
   version: typeof MAINTENANCE_PRODUCTION_ROUTE_RECEIPT_VERSION;
   runId: string;
-  decision: Readonly<MaintenanceProductionQueuedRouteDecision>;
+  decision: unknown;
   claimedAt: string;
 }>): string {
   return `sha256:${createHash('sha256')
     .update(canonicalProductionRouteReceiptJson(value), 'utf8').digest('hex')}`;
 }
 
-function createProductionRouteReceipt(
-  runId: string,
-  decision: Readonly<MaintenanceProductionQueuedRouteDecision>,
-  claimedAt: string,
-): Readonly<MaintenanceProductionRouteReceipt> {
-  const unsigned = Object.freeze({
-    version: MAINTENANCE_PRODUCTION_ROUTE_RECEIPT_VERSION,
-    runId,
-    decision,
-    claimedAt,
-  });
-  return Object.freeze({
-    ...unsigned,
-    receiptDigest: productionRouteReceiptDigest(unsigned),
-  });
-}
-
-function productionRouteReceiptQueuedJob(row: SqlRow): Readonly<PublicMaintenanceJob> {
-  const current = parseJob(row);
-  return Object.freeze({
-    runId: current.runId,
-    sessionId: current.sessionId,
-    taskKind: current.taskKind,
-    sourceRevision: current.sourceRevision,
-    policyVersion: current.policyVersion,
-    ...(current.parentRunId === undefined ? {} : { parentRunId: current.parentRunId }),
-    trigger: current.trigger,
-    mode: current.mode,
-    status: 'queued' as const,
-    attempt: 0,
-    createdAt: current.createdAt,
-    updatedAt: current.createdAt,
-  });
-}
-
-function parseProductionRouteReceiptRow(row: SqlRow): Readonly<MaintenanceProductionRouteReceipt> {
+function parseProductionRouteReceiptRow(row: SqlRow): void {
   try {
     if (typeof row.production_receipt_json !== 'string'
       || Buffer.byteLength(row.production_receipt_json, 'utf8')
@@ -712,13 +269,12 @@ function parseProductionRouteReceiptRow(row: SqlRow): Readonly<MaintenanceProduc
       }
       receipt[key] = descriptor.value;
     }
-    const queuedJob = productionRouteReceiptQueuedJob(row);
     const runId = requireOpaque(receipt.runId, 'production receipt runId');
     const claimedAt = typeof receipt.claimedAt === 'string'
       ? canonicalTimestamp(receipt.claimedAt) : (() => { throw new Error('receipt-claimed-at-invalid'); })();
-    const decision = normalizeProductionQueuedRouteDecision(receipt.decision, queuedJob);
+    const decision = receipt.decision as Record<string, unknown>;
     if (!decision || receipt.version !== MAINTENANCE_PRODUCTION_ROUTE_RECEIPT_VERSION
-      || runId !== queuedJob.runId
+      || runId !== row.run_id
       || row.production_receipt_claimed_at !== claimedAt
       || row.production_receipt_digest !== receipt.receiptDigest
       || row.started_at !== claimedAt
@@ -735,13 +291,6 @@ function parseProductionRouteReceiptRow(row: SqlRow): Readonly<MaintenanceProduc
       claimedAt,
     }));
     if (receipt.receiptDigest !== expectedDigest) throw new Error('receipt-digest-invalid');
-    return Object.freeze({
-      version: MAINTENANCE_PRODUCTION_ROUTE_RECEIPT_VERSION,
-      runId,
-      decision,
-      claimedAt,
-      receiptDigest: expectedDigest,
-    });
   } catch {
     throw new Error('maintenance production route receipt corrupt');
   }
@@ -777,18 +326,6 @@ export interface MaintenancePendingProposalRecord extends MaintenancePendingProp
   readonly context: MaintenanceStrictProposalContext;
   readonly receipt?: Readonly<Record<string, unknown>>;
   readonly rollbackAnchor?: Readonly<Record<string, unknown>>;
-}
-
-/** Private-server history; a durable receipt is not a live execution or publication grant. */
-export interface MaintenanceAgentLoopShadowPublicationRecord {
-  readonly job: PublicMaintenanceJob; readonly proposal: MaintenancePendingProposalRecord;
-  readonly preparation: MaintenanceAgentLoopShadowProposalPreparation;
-  readonly publication: MaintenanceAgentLoopShadowPublicationReceipt;
-}
-/** Historical business success only; this record cannot authorize AL execution. */
-export interface MaintenanceAgentLoopSummaryApplyCompletionRecord {
-  readonly job: PublicMaintenanceJob;
-  readonly completion: MaintenanceAgentLoopSummaryApplyCompletionReceipt;
 }
 
 export interface MaintenanceJobManagerOptions {
@@ -1520,21 +1057,6 @@ function parseBudget(value: unknown): BudgetSnapshot | undefined {
   return parsed;
 }
 
-function summaryApplyCompletionFromRow(row: SqlRow, job: PublicMaintenanceJob): MaintenanceAgentLoopSummaryApplyCompletionReceipt | null {
-  if (row.diff_json === null) return null;
-  const diff = requireJsonObject(JSON.parse(String(row.diff_json)), 'diff_json', MAX_DIFF_BYTES);
-  if (!Object.hasOwn(diff, MAINTENANCE_AGENT_LOOP_SUMMARY_APPLY_COMPLETION_NAMESPACE)) return null;
-  const completion = parseMaintenanceAgentLoopSummaryApplyCompletionReceipt(diff[MAINTENANCE_AGENT_LOOP_SUMMARY_APPLY_COMPLETION_NAMESPACE], job);
-  if (Object.keys(diff).length !== 1 || row.executor_route !== 'agent-loop' || row.task_kind !== 'rolling_summary'
-    || row.mode !== 'apply' || row.status !== 'succeeded' || row.cancel_requested_at !== null || row.error_code !== null
-    || row.lease_owner_instance_id !== null || row.lease_expires_at !== null
-    || row.proposal_disposition !== 'committed' || row.proposal_digest !== completion.proposalDigest.slice(7)
-    || row.diff_json !== JSON.stringify({ [MAINTENANCE_AGENT_LOOP_SUMMARY_APPLY_COMPLETION_NAMESPACE]: completion })) {
-    throw new Error('maintenance-agent-loop-summary-apply-completion-storage-invalid');
-  }
-  return completion;
-}
-
 function parseJob(row: SqlRow): PublicMaintenanceJob {
   if (!isMaintenanceTaskKind(row.task_kind) || !isMaintenanceTrigger(row.trigger_kind)
     || !isMaintenanceMode(row.mode)) throw new Error('maintenance enum row invalid');
@@ -1573,44 +1095,10 @@ function parseJob(row: SqlRow): PublicMaintenanceJob {
   // Only this exact durable AL/apply namespace is private. Legacy/shadow diffs
   // retain their original public representation; no receipt IDs leak via get/list.
   if (row.executor_route === 'agent-loop' && row.mode === 'apply' && row.status === 'succeeded'
-    && diff && Object.hasOwn(diff, MAINTENANCE_AGENT_LOOP_SUMMARY_APPLY_COMPLETION_NAMESPACE)) {
-    summaryApplyCompletionFromRow(row, job);
+    && diff && Object.hasOwn(diff, 'agentLoopSummaryApplyCompletion')) {
     return { ...job, proposal: { ...job.proposal!, diff: {} } };
   }
   return job;
-}
-
-const PRODUCTION_ROUTE_RECEIPT_READ_SELECT = `SELECT
-    r.receipt_json AS production_receipt_json,
-    r.claimed_at AS production_receipt_claimed_at,
-    r.receipt_digest AS production_receipt_digest,
-    j.*
-  FROM ${MAINTENANCE_PRODUCTION_ROUTE_RECEIPT_TABLE} r
-  JOIN maintenance_job j ON j.run_id=r.run_id`;
-
-/** Strict read-only receipt lookup usable with an already-open read-only SQLite handle. */
-export function readMaintenanceProductionRouteReceipt(
-  db: DatabaseSync,
-  runIdValue: string,
-): Readonly<MaintenanceProductionRouteReceipt> | null {
-  const runId = requireOpaque(runIdValue, 'runId');
-  const row = db.prepare(`${PRODUCTION_ROUTE_RECEIPT_READ_SELECT}
-    WHERE r.run_id=?`).get(runId) as SqlRow | undefined;
-  return row ? parseProductionRouteReceiptRow(row) : null;
-}
-
-/** Strict newest-first read-only receipt scan for one session. */
-export function listMaintenanceProductionRouteReceipts(
-  db: DatabaseSync,
-  sessionIdValue: string,
-  limit = 50,
-): readonly Readonly<MaintenanceProductionRouteReceipt>[] {
-  const sessionId = requireOpaque(sessionIdValue, 'sessionId');
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('limit invalid');
-  const rows = db.prepare(`${PRODUCTION_ROUTE_RECEIPT_READ_SELECT}
-    WHERE j.session_id=? ORDER BY r.claimed_at DESC,r.run_id DESC LIMIT ?`)
-    .all(sessionId, limit) as SqlRow[];
-  return Object.freeze(rows.map(parseProductionRouteReceiptRow));
 }
 
 export class MaintenanceJobManager {
@@ -1642,24 +1130,6 @@ export class MaintenanceJobManager {
       initializeSchema(this.#db);
       this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
       try { chmodSync(path, 0o600); } catch { /* Windows ACL handled by dataDir policy. */ }
-    } catch (error) {
-      this.#db.close();
-      throw error;
-    }
-    try {
-      const canonicalPath = realpathSync.native(path);
-      // Stat the canonical target rather than a possible symlink inode so every
-      // alias of one SQLite file enters the same process-local production fence.
-      const databaseStats = lstatSync(canonicalPath, { bigint: true });
-      const normalizedPath = process.platform === 'win32'
-        ? canonicalPath.toLowerCase()
-        : canonicalPath;
-      // dev/ino/birth time unifies path aliases and hard links while avoiding a
-      // stale fence if a deleted test database is recreated at the same path.
-      const databaseIdentity = databaseStats.ino !== 0n
-        ? `file:${databaseStats.dev}:${databaseStats.ino}:${databaseStats.birthtimeNs}`
-        : `path:${normalizedPath}`;
-      MAINTENANCE_JOB_MANAGER_DATABASE_IDENTITIES.set(this, databaseIdentity);
     } catch (error) {
       this.#db.close();
       throw error;
@@ -1770,81 +1240,17 @@ export class MaintenanceJobManager {
     ownerValue: string,
     leaseMs = 30_000,
     canClaim: (sessionId: string, taskKind: MaintenanceTaskKind) => boolean = () => true,
-    routeClaim?: MaintenanceAgentLoopClaim,
   ): MaintenanceExecutionRecord | null {
     this.#assertOpen();
     const owner = requireOpaque(ownerValue, 'owner');
     if (!Number.isInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 300_000) throw new Error('leaseMs invalid');
-    let route: MaintenanceExecutorRoute = 'legacy', targetRunId: string | null = null;
-    if (routeClaim !== undefined) {
-      if (!routeClaim || typeof routeClaim !== 'object' || Array.isArray(routeClaim)
-        || (Object.getPrototypeOf(routeClaim) !== Object.prototype && Object.getPrototypeOf(routeClaim) !== null)
-        || Object.keys(routeClaim).length !== 2 || !Object.hasOwn(routeClaim, 'executorRoute')
-        || !Object.hasOwn(routeClaim, 'runId') || routeClaim.executorRoute !== 'agent-loop') {
-        throw new Error('maintenance executor claim invalid');
-      }
-      targetRunId = requireOpaque(routeClaim.runId, 'runId'); route = 'agent-loop';
-    }
-    return this.#claimNextWithRouting(owner, leaseMs, canClaim, targetRunId, () => route, 'explicit');
+    if (arguments.length > 3) throw new Error('maintenance executor route invalid');
+    return this.#claimAvailable(owner, leaseMs, canClaim);
   }
-
-  /**
-   * Selects exactly one queued executor inside the Manager writer transaction.
-   * This is a dispatch primitive, not an AL admission grant: callers must still
-   * supply all lane/capability/source/bundle/publication gates.
-   */
-  claimNextRouted(
-    ownerValue: string,
-    leaseMs = 30_000,
-    canClaim: (sessionId: string, taskKind: MaintenanceTaskKind) => boolean = () => true,
-    selectRoute: MaintenanceQueuedRouteSelector,
-  ): MaintenanceExecutionRecord | null {
-    this.#assertOpen();
-    const owner = requireOpaque(ownerValue, 'owner');
-    if (!Number.isInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 300_000) throw new Error('leaseMs invalid');
-    if (typeof selectRoute !== 'function') throw new Error('maintenance route selector invalid');
-    return this.#claimNextWithRouting(owner, leaseMs, canClaim, null, selectRoute, 'canary-v1');
-  }
-
-  /**
-   * Versioned p14/post-turn selector. Its structured decision distinguishes the
-   * persisted admission policy from the p13b AL execution contract. Like the
-   * v1 primitive, this method grants nothing until the same SQLite transaction
-   * persists the winning executor route.
-   */
-  claimNextProductionRouted(
-    ownerValue: string,
-    leaseMs = 30_000,
-    canClaim: (sessionId: string, taskKind: MaintenanceTaskKind) => boolean = () => true,
-    selectRoute: MaintenanceProductionQueuedRouteSelector,
-  ): MaintenanceExecutionRecord | null {
-    this.#assertOpen();
-    const owner = requireOpaque(ownerValue, 'owner');
-    if (!Number.isInteger(leaseMs) || leaseMs < 1_000 || leaseMs > 300_000) throw new Error('leaseMs invalid');
-    const coordinator = PRODUCTION_CLAIM_COORDINATORS.get(selectRoute);
-    if (typeof selectRoute !== 'function' || nodeTypes.isProxy(selectRoute)
-      || PRODUCTION_ROUTE_SELECTORS.get(selectRoute) !== this
-      || !coordinator
-      || PRODUCTION_CLAIM_COORDINATOR_MANAGERS.get(coordinator) !== this) {
-      throw new Error('maintenance production route selector invalid');
-    }
-    return this.#claimNextWithRouting(
-      owner,
-      leaseMs,
-      canClaim,
-      null,
-      selectRoute,
-      'production-v2',
-      coordinator,
-    );
-  }
-
   #commitClaim(
     row: SqlRow,
-    route: MaintenanceExecutorRoute,
     owner: string,
     leaseMs: number,
-    productionDecision: Readonly<MaintenanceProductionQueuedRouteDecision> | null = null,
   ): MaintenanceExecutionRecord {
     // No awaited readback or public DTO may choose a route after this claim.
     const claimedAt = canonicalTimestamp(this.#now());
@@ -1853,44 +1259,12 @@ export class MaintenanceJobManager {
       UPDATE maintenance_job SET status='running', attempt=attempt+1, started_at=COALESCE(started_at,?),
         updated_at=?, lease_owner_instance_id=?, lease_expires_at=?, executor_route=?
       WHERE run_id=? AND status='queued' AND executor_route='legacy' AND cancel_requested_at IS NULL
-    `).run(claimedAt, claimedAt, owner, expires, route, String(row.run_id));
+    `).run(claimedAt, claimedAt, owner, expires, 'legacy', String(row.run_id));
     if (result.changes !== 1) throw new Error('maintenance claim conflict');
     const outbox = this.#db.prepare(
       'UPDATE maintenance_outbox SET claimed_at=? WHERE job_run_id=?',
     ).run(claimedAt, String(row.run_id));
     if (outbox.changes !== 1) throw new Error('maintenance claim outbox conflict');
-    let expectedReceipt: Readonly<MaintenanceProductionRouteReceipt> | null = null;
-    if (productionDecision) {
-      const queuedJob = Object.freeze({ ...parseJob(row) });
-      const normalizedDecision = normalizeProductionQueuedRouteDecision(
-        productionDecision,
-        queuedJob,
-      );
-      if (!normalizedDecision || normalizedDecision.executorRoute !== route) {
-        throw new Error('maintenance production route receipt decision invalid');
-      }
-      const receipt = createProductionRouteReceipt(
-        requireOpaque(row.run_id, 'run_id'),
-        normalizedDecision,
-        claimedAt,
-      );
-      const receiptJson = JSON.stringify(receipt);
-      if (Buffer.byteLength(receiptJson, 'utf8') > MAX_PRODUCTION_ROUTE_RECEIPT_BYTES) {
-        throw new Error('maintenance production route receipt too large');
-      }
-      const inserted = this.#db.prepare(`INSERT INTO ${MAINTENANCE_PRODUCTION_ROUTE_RECEIPT_TABLE}(
-        run_id,claimed_at,receipt_digest,receipt_json
-      ) VALUES(?,?,?,?)`).run(
-        receipt.runId,
-        receipt.claimedAt,
-        receipt.receiptDigest,
-        receiptJson,
-      );
-      if (inserted.changes !== 1) {
-        throw new Error('maintenance production route receipt insert conflict');
-      }
-      expectedReceipt = receipt;
-    }
     const claimed = this.#getRow(String(row.run_id));
     if (!claimed) throw new Error('maintenance claimed job missing');
     const execution: MaintenanceExecutionRecord = {
@@ -1902,34 +1276,11 @@ export class MaintenanceJobManager {
         cancelRequestedAt: canonicalTimestamp(String(claimed.cancel_requested_at)),
       }),
     };
-    if (expectedReceipt) {
-      const storedReceipt = readMaintenanceProductionRouteReceipt(
-        this.#db,
-        expectedReceipt.runId,
-      );
-      if (!storedReceipt || storedReceipt.receiptDigest !== expectedReceipt.receiptDigest
-        || canonicalProductionRouteReceiptJson(storedReceipt)
-          !== canonicalProductionRouteReceiptJson(expectedReceipt)) {
-        throw new Error('maintenance production route receipt readback conflict');
-      }
-    }
     this.#db.exec('COMMIT;');
     return execution;
   }
 
-  #claimNextWithRouting(
-    owner: string,
-    leaseMs: number,
-    canClaim: (sessionId: string, taskKind: MaintenanceTaskKind) => boolean,
-    targetRunId: string | null,
-    selectRoute: (job: Readonly<PublicMaintenanceJob>) => unknown,
-    routeContract: 'explicit' | 'canary-v1' | 'production-v2',
-    productionCoordinator: MaintenanceProductionClaimCoordinator | null = null,
-  ): MaintenanceExecutionRecord | null {
-    const databaseIdentity = MAINTENANCE_JOB_MANAGER_DATABASE_IDENTITIES.get(this);
-    const reserveProductionNamespace = routeContract !== 'production-v2'
-      && typeof databaseIdentity === 'string'
-      && PRODUCTION_ROUTE_DATABASE_IDENTITIES.has(databaseIdentity);
+  #claimAvailable(owner: string, leaseMs: number, canClaim: (sessionId: string, taskKind: MaintenanceTaskKind) => boolean): MaintenanceExecutionRecord | null {
     this.#db.exec('BEGIN IMMEDIATE;');
     try {
       const now = canonicalTimestamp(this.#now());
@@ -1938,10 +1289,6 @@ export class MaintenanceJobManager {
         JOIN maintenance_outbox o ON o.job_run_id=j.run_id
         WHERE j.status='queued' AND j.executor_route='legacy' AND j.cancel_requested_at IS NULL
           AND o.delivered_at IS NULL AND o.available_at<=?
-          AND (?=0 OR NOT (
-            j.task_kind=? AND j.policy_version=? AND j.trigger_kind=?
-          ))
-          AND (? IS NULL OR j.run_id=?)
           AND NOT EXISTS (
             SELECT 1 FROM maintenance_job active
             WHERE active.session_id=j.session_id AND active.status='running'
@@ -1952,110 +1299,27 @@ export class MaintenanceJobManager {
       let cursorCreatedAt: string | null = null;
       let cursorRunId: string | null = null;
       let row: SqlRow | undefined;
-      let route: MaintenanceExecutorRoute | undefined;
-      let productionDecision: Readonly<MaintenanceProductionQueuedRouteDecision> | null = null;
       for (;;) {
         const candidates = candidatePage.all(
           now,
-          reserveProductionNamespace ? 1 : 0,
-          AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission.taskKind,
-          AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission.policyVersion,
-          AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission.trigger,
-          targetRunId, targetRunId,
           cursorCreatedAt,
           cursorCreatedAt,
           cursorCreatedAt,
           cursorRunId,
         ) as SqlRow[];
         for (const candidate of candidates) {
-          let productionCoordinatorEntered = false;
           try {
             if (!isMaintenanceTaskKind(candidate.task_kind)) continue;
-            if (reserveProductionNamespace
-              && isMaintenanceProductionRouteNamespaceRow(candidate)) continue;
             const allowed: unknown = canClaim(requireOpaque(candidate.session_id, 'session_id'), candidate.task_kind);
             if (nodeTypes.isPromise(allowed)) {
               observeRejectedRoutePromise(allowed);
               continue;
             }
             if (allowed !== true) continue;
-            const job = Object.freeze({ ...parseJob(candidate) });
-            if (routeContract === 'production-v2'
-              && isMaintenanceProductionRouteNamespaceRow(candidate)) {
-              productionCoordinatorEntered = true;
-              if (!productionCoordinator) {
-                throw new Error('maintenance production claim coordinator invalid');
-              }
-              let active = true;
-              let finalized = false;
-              let committedExecution: MaintenanceExecutionRecord | null = null;
-              const finalize: MaintenanceProductionClaimFinalize = decision => {
-                if (!active || finalized) {
-                  throw new Error('maintenance production claim finalize invalid');
-                }
-                finalized = true;
-                const normalizedDecision = normalizeProductionQueuedRouteDecision(decision, job);
-                if (!normalizedDecision) return null;
-                committedExecution = this.#commitClaim(
-                  candidate,
-                  normalizedDecision.executorRoute,
-                  owner,
-                  leaseMs,
-                  normalizedDecision,
-                );
-                return committedExecution;
-              };
-              try {
-                const coordinated: unknown = productionCoordinator(job, finalize);
-                if (nodeTypes.isPromise(coordinated)) {
-                  observeRejectedRoutePromise(coordinated);
-                }
-              } catch (error) {
-                // Once COMMIT succeeded, no outer fence cleanup error may hide
-                // that durable fact or cause this invocation to scan/claim again.
-                if (committedExecution) return committedExecution;
-                throw error;
-              } finally {
-                active = false;
-              }
-              if (committedExecution) return committedExecution;
-              // The reserved production candidate is exclusive. A coordinator
-              // that declines or never invokes finalize grants no fallback for
-              // this job, but must not starve later ordinary Legacy work.
-              continue;
-            }
-            const selected: unknown = selectRoute(job);
-            if (nodeTypes.isPromise(selected)) {
-              observeRejectedRoutePromise(selected);
-              continue;
-            }
-            const normalizedDecision = routeContract === 'production-v2'
-              ? normalizeProductionQueuedRouteDecision(selected, job)
-              : null;
-            const selectedRoute = routeContract === 'production-v2'
-              ? normalizedDecision?.executorRoute
-              : selected;
-            if (selectedRoute !== 'legacy' && selectedRoute !== 'agent-loop') continue;
-            if (selectedRoute === 'agent-loop' && (job.taskKind !== 'rolling_summary'
-              || (routeContract === 'explicit'
-                && job.policyVersion
-                  === AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission.policyVersion
-                && job.trigger
-                  === AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission.trigger)
-              || (routeContract === 'canary-v1'
-                && (job.mode !== 'shadow' || job.policyVersion !== MAINTENANCE_POLICY_VERSION))
-              || (routeContract === 'production-v2'
-                && !matchesAgentLoopMaintenanceProductionRouteJob(job)))) continue;
+            parseJob(candidate);
             row = candidate;
-            route = selectedRoute;
-            productionDecision = normalizedDecision;
             break;
-          } catch (error) {
-            // A scoped finalize may have performed part of the Manager write
-            // before storage failed. Abort the outer transaction instead of
-            // swallowing that error and committing it with a later candidate.
-            if (productionCoordinatorEntered) throw error;
-            /* An ordinary selector/candidate failure grants no claim. */
+          } catch { /* Invalid candidates grant no claim. */
           }
         }
         if (row || candidates.length < 100) break;
@@ -2063,11 +1327,8 @@ export class MaintenanceJobManager {
         cursorCreatedAt = canonicalTimestamp(String(last.created_at));
         cursorRunId = requireOpaque(last.run_id, 'run_id');
       }
-      if (!row || !route) { this.#db.exec('COMMIT;'); return null; }
-      if (reserveProductionNamespace && isMaintenanceProductionRouteNamespaceRow(row)) {
-        throw new Error('maintenance production namespace claim conflict');
-      }
-      return this.#commitClaim(row, route, owner, leaseMs, productionDecision);
+      if (!row) { this.#db.exec('COMMIT;'); return null; }
+      return this.#commitClaim(row, owner, leaseMs);
     } catch (error) {
       try { this.#db.exec('ROLLBACK;'); } catch { /* preserve */ }
       throw error;
@@ -2128,8 +1389,7 @@ export class MaintenanceJobManager {
       throw new Error('maintenance completion conflict');
     }
     if (route === 'agent-loop' && input.status === 'succeeded') {
-      // No existing AL completion exit binds canonical artifacts/Verify to this
-      // business lifecycle. A matching owner or proposed body is not that grant.
+      // Never grant successful completion to a historical claim owned by the retired executor.
       throw new Error('maintenance-agent-loop-completion-unbound');
     }
     if (route !== 'legacy' && (input.skillProposalProof !== undefined || input.summarySkillProof !== undefined
@@ -2415,30 +1675,6 @@ export class MaintenanceJobManager {
     });
   }
 
-  /** Retained Summary apply source identity only; never a live claim or execution grant. */
-  readAgentLoopSummaryApplyOutcomeJob(runIdValue: string): PublicMaintenanceJob | null {
-    this.#assertOpen();
-    if (this.#db.isTransaction !== false) throw new Error('maintenance-agent-loop-summary-apply-outcome-storage-invalid');
-    const row = this.#getRow(requireOpaque(runIdValue, 'runId'));
-    if (!row || row.task_kind !== 'rolling_summary' || row.mode !== 'apply' || row.executor_route !== 'agent-loop') return null;
-    return Object.freeze(parseJob(row));
-  }
-
-  readProductionRouteReceipt(
-    runIdValue: string,
-  ): Readonly<MaintenanceProductionRouteReceipt> | null {
-    this.#assertOpen();
-    return readMaintenanceProductionRouteReceipt(this.#db, runIdValue);
-  }
-
-  listProductionRouteReceipts(
-    sessionIdValue: string,
-    limit = 50,
-  ): readonly Readonly<MaintenanceProductionRouteReceipt>[] {
-    this.#assertOpen();
-    return listMaintenanceProductionRouteReceipts(this.#db, sessionIdValue, limit);
-  }
-
   list(sessionIdValue: string, limit = 50): PublicMaintenanceJob[] {
     this.#assertOpen();
     const sessionId = requireOpaque(sessionIdValue, 'sessionId');
@@ -2475,79 +1711,6 @@ export class MaintenanceJobManager {
     return (this.#db.prepare(
       "SELECT * FROM maintenance_job WHERE session_id=? AND status IN ('queued','running') ORDER BY created_at,run_id",
     ).all(sessionId) as SqlRow[]).map(parseJob);
-  }
-
-  /**
-   * Host startup repair only: scan the exact pristine p14 namespace in fixed
-   * keyset pages. This grants no claim or route and deliberately ignores
-   * availability time so a durable future job also receives its projection.
-   */
-  scanAgentLoopProductionProjectionRecovery(
-    cursor: MaintenanceProductionProjectionRecoveryCursor | null = null,
-  ): MaintenanceProductionProjectionRecoveryPage {
-    this.#assertOpen();
-    let cursorCreatedAt: string | null = null;
-    let cursorRunId: string | null = null;
-    if (cursor !== null) {
-      if (typeof cursor !== 'object' || nodeTypes.isProxy(cursor)
-        || Object.getPrototypeOf(cursor) !== Object.prototype) {
-        throw new Error('maintenance production projection recovery cursor invalid');
-      }
-      const descriptors = Object.getOwnPropertyDescriptors(cursor);
-      if (Reflect.ownKeys(descriptors).length !== 2
-        || !Object.hasOwn(descriptors.createdAt ?? {}, 'value')
-        || !Object.hasOwn(descriptors.runId ?? {}, 'value')) {
-        throw new Error('maintenance production projection recovery cursor invalid');
-      }
-      cursorCreatedAt = canonicalTimestamp(String(descriptors.createdAt!.value));
-      cursorRunId = requireOpaque(descriptors.runId!.value, 'runId');
-    }
-    const admission = AGENT_LOOP_MAINTENANCE_PRODUCTION_ROUTE_CONTRACT.jobAdmission;
-    const rows = this.#db.prepare(`
-      SELECT * FROM maintenance_job
-      WHERE status='queued' AND attempt=0 AND executor_route='legacy'
-        AND cancel_requested_at IS NULL
-        AND task_kind=? AND policy_version=? AND trigger_kind=? AND mode=?
-        AND parent_run_id IS NOT NULL
-        AND started_at IS NULL AND finished_at IS NULL AND error_code IS NULL
-        AND budget_json IS NULL AND proposal_digest IS NULL
-        AND proposal_disposition IS NULL AND diff_json IS NULL
-        AND created_at=updated_at
-        AND (? IS NULL OR created_at>? OR (created_at=? AND run_id>?))
-      ORDER BY created_at,run_id LIMIT ?
-    `).all(
-      admission.taskKind,
-      admission.policyVersion,
-      admission.trigger,
-      admission.mode,
-      cursorCreatedAt,
-      cursorCreatedAt,
-      cursorCreatedAt,
-      cursorRunId,
-      MAINTENANCE_PRODUCTION_PROJECTION_RECOVERY_PAGE_SIZE + 1,
-    ) as SqlRow[];
-    const pageRows = rows.slice(0, MAINTENANCE_PRODUCTION_PROJECTION_RECOVERY_PAGE_SIZE);
-    const jobs: PublicMaintenanceJob[] = [];
-    for (const row of pageRows) {
-      try {
-        const job = parseJob(row);
-        if (matchesAgentLoopMaintenanceProductionRouteJob(job)) jobs.push(Object.freeze(job));
-      } catch {
-        // Advance past malformed reserved rows; the production dispatcher owns
-        // their fail-closed handling and startup repair must not get stuck.
-      }
-    }
-    const last = pageRows.at(-1);
-    const nextCursor = rows.length > MAINTENANCE_PRODUCTION_PROJECTION_RECOVERY_PAGE_SIZE && last
-      ? Object.freeze({
-          createdAt: canonicalTimestamp(String(last.created_at)),
-          runId: requireOpaque(last.run_id, 'run_id'),
-        })
-      : null;
-    return Object.freeze({
-      jobs: Object.freeze(jobs),
-      nextCursor,
-    });
   }
 
   deleteSession(sessionIdValue: string): void {
@@ -2828,408 +1991,6 @@ export class MaintenanceJobManager {
       const job = this.get(proposal.jobRunId);
       return job ? Object.freeze({ proposal, job }) : null;
     } finally { if (this.#db.isTransaction) this.#db.exec('ROLLBACK;'); }
-  }
-
-  /** Host-only storage primitive. The callback must assert the real source under
-   * this original Manager writer lock. This is not an AL Action/proof producer. */
-  stageAgentLoopShadowProposal(input: {
-    runId: string; owner: string; expectedAttempt: number; proposal: MaintenanceProposal;
-    proposalContext: MaintenanceStrictProposalContext;
-  }, authorizeCommit: () => void): MaintenanceAgentLoopShadowProposalRecord {
-    this.#assertOpen();
-    let selected: { runId: string; owner: string; expectedAttempt: number;
-      body: ReturnType<typeof normalizeMaintenanceAgentLoopShadowProposal> };
-    try {
-      if (!input || typeof input !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) throw new Error();
-      const keys = Reflect.ownKeys(input), expected = ['runId', 'owner', 'expectedAttempt', 'proposal', 'proposalContext'];
-      if (keys.length !== expected.length || keys.some(key => typeof key !== 'string' || !expected.includes(key)
-        || !Object.hasOwn(Object.getOwnPropertyDescriptor(input, key) ?? {}, 'value'))
-        || !Number.isSafeInteger(input.expectedAttempt) || input.expectedAttempt < 1) throw new Error();
-      selected = { runId: requireOpaque(input.runId, 'runId'), owner: requireOpaque(input.owner, 'owner'),
-        expectedAttempt: input.expectedAttempt,
-        body: normalizeMaintenanceAgentLoopShadowProposal({ proposal: input.proposal, proposalContext: input.proposalContext }) };
-    } catch { throw new Error('maintenance-agent-loop-shadow-proposal-input-invalid'); }
-    if (typeof authorizeCommit !== 'function') throw new Error('maintenance-agent-loop-shadow-proposal-authorization-invalid');
-    if (this.#db.isTransaction !== false) throw new Error('maintenance-agent-loop-shadow-proposal-storage-invalid');
-    const { runId, owner, expectedAttempt, body } = selected;
-    this.#db.exec('BEGIN IMMEDIATE;');
-    try {
-      const initial = this.#requireAgentLoopShadowClaim(runId, owner, expectedAttempt);
-      if (body.context.sessionId !== initial.execution.job.sessionId
-        || body.context.sourceRevision !== initial.execution.job.sourceRevision) {
-        throw new Error('maintenance-agent-loop-shadow-proposal-input-invalid');
-      }
-      assertMaintenanceAgentLoopShadowSource(authorizeCommit);
-      const fresh = this.#requireAgentLoopShadowClaim(runId, owner, expectedAttempt);
-      if (fresh.now < initial.now || JSON.stringify(fresh.execution.job) !== JSON.stringify(initial.execution.job)) {
-        throw new Error('maintenance-agent-loop-shadow-proposal-claim-invalid');
-      }
-      const existing = this.#db.prepare('SELECT * FROM maintenance_pending_proposal WHERE job_run_id=?').get(runId) as SqlRow | undefined;
-      let result: MaintenanceAgentLoopShadowProposalRecord;
-      if (existing) {
-        const prior = this.#readAgentLoopShadowProposal(runId);
-        if (!prior || prior.preparation.ownerInstanceId !== owner || prior.preparation.attempt !== expectedAttempt
-          || prior.proposalDigest !== body.proposalDigest || prior.preparation.proposalContextDigest !== body.proposalContextDigest
-          || JSON.stringify(prior.proposal) !== JSON.stringify(body.proposal)
-          || JSON.stringify(prior.context) !== JSON.stringify(body.context)) {
-          throw new Error('maintenance-agent-loop-shadow-proposal-conflict');
-        }
-        result = prior;
-      } else {
-        const preparation = createMaintenanceAgentLoopShadowProposalPreparation({ job: fresh.execution.job,
-          ownerInstanceId: owner, createdAt: fresh.now, proposalDigest: body.proposalDigest,
-          proposalContextDigest: body.proposalContextDigest });
-        this.#db.prepare(`INSERT INTO maintenance_pending_proposal(
-          proposal_id,job_run_id,session_id,task_kind,source_revision,proposal_digest,proposal_json,context_json,
-          diff_json,status,revision,created_at,updated_at,agent_loop_preparation_json
-        ) VALUES(?,?,?,'rolling_summary',?,?,?,?,?,'prepared',1,?,?,?)`).run(
-          `mprop_${runId.slice(5)}`, runId, fresh.execution.job.sessionId, fresh.execution.job.sourceRevision,
-          body.proposalDigest, JSON.stringify(body.proposal), JSON.stringify(body.context), JSON.stringify(body.diff),
-          fresh.now, fresh.now, JSON.stringify(preparation));
-        const inserted = this.#readAgentLoopShadowProposal(runId);
-        if (!inserted) throw new Error('maintenance-agent-loop-shadow-proposal-storage-invalid');
-        result = inserted;
-      }
-      // A second read-only assertion covers the actual prepared insert/readback,
-      // not just an earlier intention to store it. Any failure rolls it back.
-      assertMaintenanceAgentLoopShadowSource(authorizeCommit);
-      const committedClaim = this.#requireAgentLoopShadowClaim(runId, owner, expectedAttempt);
-      if (committedClaim.now < fresh.now
-        || JSON.stringify(committedClaim.execution.job) !== JSON.stringify(initial.execution.job)) {
-        throw new Error('maintenance-agent-loop-shadow-proposal-claim-invalid');
-      }
-      this.#db.exec('COMMIT;');
-      return result;
-    } catch (error) {
-      try { this.#db.exec('ROLLBACK;'); } catch { /* preserve the original storage failure */ }
-      throw error;
-    }
-  }
-
-  /** Private-server canonical prepared body readback. Storage origin is never
-   * AL Action provenance or an execution/completion authorization. */
-  readAgentLoopShadowProposal(runIdValue: string): MaintenanceAgentLoopShadowProposalRecord | null {
-    this.#assertOpen();
-    if (this.#db.isTransaction !== false) throw new Error('maintenance-agent-loop-shadow-proposal-storage-invalid');
-    return this.#readAgentLoopShadowProposal(requireOpaque(runIdValue, 'runId'));
-  }
-
-  #readAgentLoopShadowProposal(runId: string): MaintenanceAgentLoopShadowProposalRecord | null {
-    const row = this.#db.prepare("SELECT * FROM maintenance_pending_proposal WHERE job_run_id=? AND status='prepared'")
-      .get(runId) as SqlRow | undefined;
-    if (!row) return null;
-    try {
-      const jobRow = this.#getRow(runId);
-      if (!jobRow || jobRow.executor_route !== 'agent-loop'
-        || typeof row.proposal_json !== 'string' || Buffer.byteLength(row.proposal_json, 'utf8') > MAX_PROPOSAL_BYTES
-        || typeof row.context_json !== 'string' || Buffer.byteLength(row.context_json, 'utf8') > MAX_CONTEXT_BYTES
-        || row.agent_loop_publication_json !== null || typeof row.agent_loop_preparation_json !== 'string'
-        || Buffer.byteLength(row.agent_loop_preparation_json, 'utf8') > 8192) throw new Error();
-      const job = parseJob(jobRow);
-      const body = normalizeMaintenanceAgentLoopShadowProposal({ proposal: JSON.parse(row.proposal_json),
-        proposalContext: JSON.parse(row.context_json) });
-      const createdAt = canonicalTimestamp(String(row.created_at));
-      const preparation = parseMaintenanceAgentLoopShadowProposalPreparation(JSON.parse(row.agent_loop_preparation_json),
-        { job, createdAt, proposalDigest: body.proposalDigest, proposalContextDigest: body.proposalContextDigest });
-      if (row.proposal_id !== `mprop_${runId.slice(5)}` || row.job_run_id !== runId || row.session_id !== job.sessionId
-        || row.task_kind !== 'rolling_summary' || row.source_revision !== job.sourceRevision || row.revision !== 1
-        || row.updated_at !== createdAt || row.decided_at !== null || row.decision_reason !== null
-        || row.receipt_json !== null || row.rollback_anchor_json !== null || row.proposal_digest !== body.proposalDigest
-        || body.context.sessionId !== job.sessionId || body.context.sourceRevision !== job.sourceRevision
-        || row.proposal_json !== JSON.stringify(body.proposal) || row.context_json !== JSON.stringify(body.context)
-        || row.diff_json !== JSON.stringify(body.diff) || row.agent_loop_preparation_json !== JSON.stringify(preparation)) throw new Error();
-      return Object.freeze({ proposalId: String(row.proposal_id), jobRunId: runId, sessionId: job.sessionId,
-        taskKind: 'rolling_summary', sourceRevision: job.sourceRevision, proposalDigest: body.proposalDigest,
-        proposal: body.proposal, context: body.context, diff: body.diff, status: 'prepared', revision: 1,
-        createdAt, updatedAt: createdAt, preparation });
-    } catch { throw new Error('maintenance-agent-loop-shadow-proposal-storage-invalid'); }
-  }
-
-  /** Mechanical trusted host port, not an input-DTO capability issuer. Both
-   * synchronous read-only assertions must keep the original live source valid;
-   * they must not execute SQL writes or transaction control on this connection. */
-  completeAgentLoopSummaryApply(input: {
-    runId: string; owner: string; expectedAttempt: number; completion: MaintenanceAgentLoopSummaryApplyCompletionInput;
-  }, authorizeCommit: () => void): MaintenanceAgentLoopSummaryApplyCompletionRecord {
-    this.#assertOpen();
-    let selected: { runId: string; owner: string; expectedAttempt: number; completion: MaintenanceAgentLoopSummaryApplyCompletionInput };
-    try {
-      if (!input || typeof input !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) throw new Error();
-      const keys = Reflect.ownKeys(input), expected = ['runId', 'owner', 'expectedAttempt', 'completion'];
-      if (keys.length !== expected.length || keys.some(key => typeof key !== 'string' || !expected.includes(key)
-        || !Object.hasOwn(Object.getOwnPropertyDescriptor(input, key) ?? {}, 'value')
-        || !Object.getOwnPropertyDescriptor(input, key)?.enumerable)
-        || !Number.isSafeInteger(input.expectedAttempt) || input.expectedAttempt < 1) throw new Error();
-      selected = { runId: requireOpaque(input.runId, 'runId'), owner: requireOpaque(input.owner, 'owner'),
-        expectedAttempt: input.expectedAttempt, completion: normalizeMaintenanceAgentLoopSummaryApplyCompletionInput(input.completion) };
-      if (selected.completion.runId !== selected.runId || selected.completion.ownerId !== selected.owner) throw new Error();
-    } catch { throw new Error('maintenance-agent-loop-summary-apply-completion-input-invalid'); }
-    if (typeof authorizeCommit !== 'function') throw new Error('maintenance-agent-loop-summary-apply-completion-authorization-invalid');
-    if (this.#db.isTransaction !== false) throw new Error('maintenance-agent-loop-summary-apply-completion-storage-invalid');
-    const { runId, owner, expectedAttempt, completion } = selected;
-    const assertSource = () => {
-      try { assertMaintenanceAgentLoopShadowSource(authorizeCommit); }
-      catch { throw new Error('maintenance-agent-loop-summary-apply-completion-authorization-invalid'); }
-    };
-    this.#db.exec('BEGIN IMMEDIATE;');
-    try {
-      const initial = this.#requireAgentLoopSummaryApplyClaim(runId, owner, expectedAttempt);
-      const initialJobRow = this.#getRow(runId)!;
-      const initialOutbox = this.#db.prepare('SELECT * FROM maintenance_outbox WHERE job_run_id=?').get(runId) as SqlRow | undefined;
-      if (!initialOutbox || initialOutbox.claimed_at === null || initialOutbox.delivered_at !== null
-        || initialJobRow.proposal_digest !== null || initialJobRow.proposal_disposition !== null || initialJobRow.diff_json !== null
-        || this.#db.prepare('SELECT 1 FROM maintenance_pending_proposal WHERE job_run_id=?').get(runId)) {
-        throw new Error('maintenance-agent-loop-summary-apply-completion-conflict');
-      }
-      // Validate the actual immutable claim before calling any host assertion.
-      createMaintenanceAgentLoopSummaryApplyCompletionReceipt({ completion, job: initial.execution.job, completedAt: initial.now });
-      const unchanged = () => {
-        if (JSON.stringify(this.#getRow(runId)) !== JSON.stringify(initialJobRow)
-          || JSON.stringify(this.#db.prepare('SELECT * FROM maintenance_outbox WHERE job_run_id=?').get(runId)) !== JSON.stringify(initialOutbox)
-          || this.#db.prepare('SELECT 1 FROM maintenance_pending_proposal WHERE job_run_id=?').get(runId)) {
-          throw new Error('maintenance-agent-loop-summary-apply-completion-conflict');
-        }
-      };
-      assertSource();
-      const beforeWrite = this.#requireAgentLoopSummaryApplyClaim(runId, owner, expectedAttempt);
-      if (beforeWrite.now < initial.now || JSON.stringify(beforeWrite.execution) !== JSON.stringify(initial.execution)) {
-        throw new Error('maintenance-agent-loop-summary-apply-completion-conflict');
-      }
-      unchanged();
-      assertSource();
-      const finalClaim = this.#requireAgentLoopSummaryApplyClaim(runId, owner, expectedAttempt);
-      if (finalClaim.now < beforeWrite.now || JSON.stringify(finalClaim.execution) !== JSON.stringify(initial.execution)) {
-        throw new Error('maintenance-agent-loop-summary-apply-completion-conflict');
-      }
-      unchanged();
-      const receipt = createMaintenanceAgentLoopSummaryApplyCompletionReceipt({ completion, job: initial.execution.job, completedAt: finalClaim.now });
-      const diffJson = JSON.stringify({ [MAINTENANCE_AGENT_LOOP_SUMMARY_APPLY_COMPLETION_NAMESPACE]: receipt });
-      if (Buffer.byteLength(diffJson, 'utf8') > MAX_DIFF_BYTES) throw new Error('maintenance-agent-loop-summary-apply-completion-storage-invalid');
-      // No host callback or await after the final live-claim/source fence.
-      const updated = this.#db.prepare(`UPDATE maintenance_job
-        SET status='succeeded',updated_at=?,finished_at=?,error_code=NULL,proposal_digest=?,proposal_disposition='committed',diff_json=?,
-          lease_owner_instance_id=NULL,lease_expires_at=NULL
-        WHERE run_id=? AND status='running' AND executor_route='agent-loop' AND mode='apply' AND task_kind='rolling_summary'
-          AND lease_owner_instance_id=? AND attempt=? AND cancel_requested_at IS NULL AND lease_expires_at>?`)
-        .run(receipt.completedAt, receipt.completedAt, receipt.proposalDigest.slice(7), diffJson, runId, owner, expectedAttempt, finalClaim.now);
-      if (updated.changes !== 1) throw new Error('maintenance-agent-loop-summary-apply-completion-conflict');
-      const delivered = this.#db.prepare(`UPDATE maintenance_outbox SET delivered_at=? WHERE job_run_id=? AND delivered_at IS NULL`)
-        .run(receipt.completedAt, runId);
-      if (delivered.changes !== 1) throw new Error('maintenance-agent-loop-summary-apply-completion-storage-invalid');
-      const result = this.#readAgentLoopSummaryApplyCompletion(runId), now = canonicalTimestamp(this.#now());
-      const expectedJob = { ...initialJobRow, status: 'succeeded', updated_at: receipt.completedAt, finished_at: receipt.completedAt,
-        error_code: null, proposal_digest: receipt.proposalDigest.slice(7), proposal_disposition: 'committed', diff_json: diffJson,
-        lease_owner_instance_id: null, lease_expires_at: null };
-      if (!result || JSON.stringify(result.completion) !== JSON.stringify(receipt) || now < finalClaim.now
-        || now >= initial.execution.leaseExpiresAt || !this.settings(initial.execution.job.sessionId).effectiveEnabled
-        || JSON.stringify(this.#getRow(runId)) !== JSON.stringify(expectedJob)
-        || JSON.stringify(this.#db.prepare('SELECT * FROM maintenance_outbox WHERE job_run_id=?').get(runId))
-          !== JSON.stringify({ ...initialOutbox, delivered_at: receipt.completedAt })
-        || this.#db.prepare('SELECT 1 FROM maintenance_pending_proposal WHERE job_run_id=?').get(runId)) {
-        throw new Error('maintenance-agent-loop-summary-apply-completion-storage-invalid');
-      }
-      this.#db.exec('COMMIT;');
-      return result;
-    } catch (error) {
-      try { this.#db.exec('ROLLBACK;'); } catch { /* success receipt, job and outbox always roll back together */ }
-      throw error;
-    }
-  }
-
-  /** Strict history only. Missing legacy history is not repaired or promoted. */
-  readAgentLoopSummaryApplyCompletion(runIdValue: string): MaintenanceAgentLoopSummaryApplyCompletionRecord | null {
-    this.#assertOpen();
-    if (this.#db.isTransaction !== false) throw new Error('maintenance-agent-loop-summary-apply-completion-storage-invalid');
-    return this.#readAgentLoopSummaryApplyCompletion(requireOpaque(runIdValue, 'runId'));
-  }
-
-  #readAgentLoopSummaryApplyCompletion(runId: string): MaintenanceAgentLoopSummaryApplyCompletionRecord | null {
-    const row = this.#getRow(runId);
-    if (!row) return null;
-    try {
-      const job = parseJob(row), completion = summaryApplyCompletionFromRow(row, job);
-      if (!completion) return null;
-      const outbox = this.#db.prepare('SELECT * FROM maintenance_outbox WHERE job_run_id=?').get(runId) as SqlRow | undefined;
-      if (!outbox || outbox.claimed_at === null || outbox.delivered_at !== completion.completedAt
-        || canonicalTimestamp(String(outbox.claimed_at)) > completion.actionUpdatedAt
-        || this.#db.prepare('SELECT 1 FROM maintenance_pending_proposal WHERE job_run_id=?').get(runId)) throw new Error();
-      return Object.freeze({ job: Object.freeze(job), completion });
-    } catch { throw new Error('maintenance-agent-loop-summary-apply-completion-storage-invalid'); }
-  }
-
-  #requireAgentLoopSummaryApplyClaim(runId: string, owner: string, expectedAttempt: number): {
-    execution: MaintenanceExecutionRecord; now: string;
-  } {
-    const now = canonicalTimestamp(this.#now()), execution = this.readExecution(runId);
-    if (!execution || execution.executorRoute !== 'agent-loop' || execution.job.taskKind !== 'rolling_summary'
-      || execution.job.mode !== 'apply' || execution.job.status !== 'running' || execution.leaseOwnerInstanceId !== owner
-      || execution.job.attempt !== expectedAttempt || execution.cancelRequestedAt !== undefined || execution.leaseExpiresAt <= now
-      || execution.job.finishedAt !== undefined || execution.job.errorCode !== undefined || !execution.job.startedAt
-      || execution.job.startedAt > now || execution.job.createdAt > execution.job.startedAt
-      || !this.settings(execution.job.sessionId).effectiveEnabled) {
-      throw new Error('maintenance-agent-loop-summary-apply-completion-claim-invalid');
-    }
-    return { execution, now };
-  }
-
-  /** Host-only business publication primitive. Opaque verifier authorization is
-   * supplied by the host, never reconstructed from this input DTO or disk origin.
-   * Both source assertions run while the original Manager claim is still live. */
-  publishAgentLoopShadowProposal(input: {
-    runId: string; owner: string; expectedAttempt: number; publication: MaintenanceAgentLoopShadowPublicationInput;
-  }, authorizeCommit: (prepared: MaintenanceAgentLoopShadowProposalRecord) => void): MaintenanceAgentLoopShadowPublicationRecord {
-    this.#assertOpen();
-    let selected: { runId: string; owner: string; expectedAttempt: number; publication: MaintenanceAgentLoopShadowPublicationInput };
-    try {
-      if (!input || typeof input !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) throw new Error();
-      const keys = Reflect.ownKeys(input), expected = ['runId', 'owner', 'expectedAttempt', 'publication'];
-      if (keys.length !== expected.length || keys.some(key => typeof key !== 'string' || !expected.includes(key)
-        || !Object.hasOwn(Object.getOwnPropertyDescriptor(input, key) ?? {}, 'value'))
-        || !Number.isSafeInteger(input.expectedAttempt) || input.expectedAttempt < 1) throw new Error();
-      selected = { runId: requireOpaque(input.runId, 'runId'), owner: requireOpaque(input.owner, 'owner'),
-        expectedAttempt: input.expectedAttempt, publication: normalizeMaintenanceAgentLoopShadowPublicationInput(input.publication) };
-      if (selected.publication.runId !== selected.runId) throw new Error();
-    } catch { throw new Error('maintenance-agent-loop-shadow-publication-input-invalid'); }
-    if (typeof authorizeCommit !== 'function') throw new Error('maintenance-agent-loop-shadow-publication-authorization-invalid');
-    if (this.#db.isTransaction !== false) throw new Error('maintenance-agent-loop-shadow-publication-storage-invalid');
-    const { runId, owner, expectedAttempt } = selected;
-    const assertSource = (prepared: MaintenanceAgentLoopShadowProposalRecord) => {
-      try { assertMaintenanceAgentLoopShadowSource(() => authorizeCommit(prepared)); }
-      catch { throw new Error('maintenance-agent-loop-shadow-publication-authorization-invalid'); }
-    };
-    this.#db.exec('BEGIN IMMEDIATE;');
-    try {
-      const initial = this.#requireAgentLoopShadowClaim(runId, owner, expectedAttempt);
-      const initialJobRow = this.#getRow(runId)!;
-      const prepared = this.#readAgentLoopShadowProposal(runId);
-      if (!prepared || prepared.preparation.ownerInstanceId !== owner || prepared.preparation.attempt !== expectedAttempt) {
-        throw new Error('maintenance-agent-loop-shadow-publication-conflict');
-      }
-      const outbox = this.#db.prepare('SELECT * FROM maintenance_outbox WHERE job_run_id=?').get(runId) as SqlRow | undefined;
-      if (!outbox || outbox.claimed_at === null || outbox.delivered_at !== null) {
-        throw new Error('maintenance-agent-loop-shadow-publication-storage-invalid');
-      }
-      assertSource(prepared);
-      const beforeWrite = this.#requireAgentLoopShadowClaim(runId, owner, expectedAttempt);
-      if (beforeWrite.now < initial.now || JSON.stringify(beforeWrite.execution) !== JSON.stringify(initial.execution)
-        || JSON.stringify(this.#readAgentLoopShadowProposal(runId)) !== JSON.stringify(prepared)) {
-        throw new Error('maintenance-agent-loop-shadow-publication-conflict');
-      }
-      const publication = createMaintenanceAgentLoopShadowPublicationReceipt({ publication: selected.publication,
-        preparation: prepared.preparation, publishedAt: beforeWrite.now });
-      const changed = this.#db.prepare(`UPDATE maintenance_pending_proposal
-        SET status='pending',revision=2,updated_at=?,agent_loop_publication_json=?
-        WHERE job_run_id=? AND status='prepared' AND revision=1 AND agent_loop_publication_json IS NULL`)
-        .run(publication.publishedAt, JSON.stringify(publication), runId);
-      if (changed.changes !== 1) throw new Error('maintenance-agent-loop-shadow-publication-conflict');
-      // The queue row is not externally visible until COMMIT. Revalidate its
-      // actual body/origin/receipt before the last live source assertion.
-      const staged = this.#readAgentLoopShadowPublication(runId, false);
-      if (!staged || JSON.stringify(staged.preparation) !== JSON.stringify(prepared.preparation)
-        || JSON.stringify(staged.proposal.proposal) !== JSON.stringify(prepared.proposal)
-        || JSON.stringify(staged.proposal.context) !== JSON.stringify(prepared.context)
-        || JSON.stringify(staged.publication) !== JSON.stringify(publication)) {
-        throw new Error('maintenance-agent-loop-shadow-publication-storage-invalid');
-      }
-      assertSource(prepared);
-      const finalClaim = this.#requireAgentLoopShadowClaim(runId, owner, expectedAttempt);
-      if (finalClaim.now < beforeWrite.now || JSON.stringify(finalClaim.execution) !== JSON.stringify(initial.execution)
-        || JSON.stringify(this.#readAgentLoopShadowPublication(runId, false)) !== JSON.stringify(staged)) {
-        throw new Error('maintenance-agent-loop-shadow-publication-conflict');
-      }
-      // There are no host callbacks or awaited work after this live-claim fence.
-      const updated = this.#db.prepare(`UPDATE maintenance_job
-        SET status='succeeded',updated_at=?,finished_at=?,error_code=NULL,
-          proposal_digest=?,proposal_disposition='shadow',diff_json=?,
-          lease_owner_instance_id=NULL,lease_expires_at=NULL
-        WHERE run_id=? AND status='running' AND executor_route='agent-loop'
-          AND lease_owner_instance_id=? AND attempt=? AND cancel_requested_at IS NULL AND lease_expires_at>?`)
-        .run(publication.publishedAt, publication.publishedAt, prepared.proposalDigest.slice('sha256:'.length),
-          JSON.stringify(prepared.diff), runId, owner, expectedAttempt, finalClaim.now);
-      if (updated.changes !== 1) throw new Error('maintenance-agent-loop-shadow-publication-conflict');
-      const delivered = this.#db.prepare(`UPDATE maintenance_outbox SET delivered_at=?
-        WHERE job_run_id=? AND delivered_at IS NULL`).run(publication.publishedAt, runId);
-      if (delivered.changes !== 1) throw new Error('maintenance-agent-loop-shadow-publication-storage-invalid');
-      const result = this.#readAgentLoopShadowPublication(runId, true);
-      const now = canonicalTimestamp(this.#now());
-      const expectedJobRow = { ...initialJobRow, status: 'succeeded', updated_at: publication.publishedAt,
-        finished_at: publication.publishedAt, error_code: null, proposal_digest: prepared.proposalDigest.slice('sha256:'.length),
-        proposal_disposition: 'shadow', diff_json: JSON.stringify(prepared.diff), lease_owner_instance_id: null, lease_expires_at: null };
-      const expectedOutbox = { ...outbox, delivered_at: publication.publishedAt };
-      if (!result || JSON.stringify(result.publication) !== JSON.stringify(publication)
-        || now < finalClaim.now || now >= initial.execution.leaseExpiresAt
-        || !this.settings(initial.execution.job.sessionId).effectiveEnabled
-        || JSON.stringify(this.#getRow(runId)) !== JSON.stringify(expectedJobRow)
-        || JSON.stringify(this.#db.prepare('SELECT * FROM maintenance_outbox WHERE job_run_id=?').get(runId)) !== JSON.stringify(expectedOutbox)) {
-        throw new Error('maintenance-agent-loop-shadow-publication-storage-invalid');
-      }
-      this.#db.exec('COMMIT;');
-      return result;
-    } catch (error) {
-      try { this.#db.exec('ROLLBACK;'); } catch { /* publication/job/outbox always roll back together */ }
-      throw error;
-    }
-  }
-
-  /** Private historical reader. It never revives a Manager claim or AL Action. */
-  readAgentLoopShadowPublication(runIdValue: string): MaintenanceAgentLoopShadowPublicationRecord | null {
-    this.#assertOpen();
-    if (this.#db.isTransaction !== false) throw new Error('maintenance-agent-loop-shadow-publication-storage-invalid');
-    return this.#readAgentLoopShadowPublication(requireOpaque(runIdValue, 'runId'), true);
-  }
-
-  #readAgentLoopShadowPublication(runId: string, requireSucceeded: boolean): MaintenanceAgentLoopShadowPublicationRecord | null {
-    const row = this.#db.prepare(`SELECT * FROM maintenance_pending_proposal
-      WHERE job_run_id=? AND status<>'prepared' AND agent_loop_publication_json IS NOT NULL`).get(runId) as SqlRow | undefined;
-    if (!row) return null;
-    try {
-      const jobRow = this.#getRow(runId);
-      if (!jobRow || jobRow.executor_route !== 'agent-loop'
-        || typeof row.proposal_json !== 'string' || Buffer.byteLength(row.proposal_json, 'utf8') > MAX_PROPOSAL_BYTES
-        || typeof row.context_json !== 'string' || Buffer.byteLength(row.context_json, 'utf8') > MAX_CONTEXT_BYTES
-        || typeof row.agent_loop_preparation_json !== 'string' || Buffer.byteLength(row.agent_loop_preparation_json, 'utf8') > 8192
-        || typeof row.agent_loop_publication_json !== 'string' || Buffer.byteLength(row.agent_loop_publication_json, 'utf8') > 8192) throw new Error();
-      const job = parseJob(jobRow), body = normalizeMaintenanceAgentLoopShadowProposal({
-        proposal: JSON.parse(row.proposal_json), proposalContext: JSON.parse(row.context_json) });
-      const createdAt = canonicalTimestamp(String(row.created_at));
-      const preparation = parseMaintenanceAgentLoopShadowProposalPreparation(JSON.parse(row.agent_loop_preparation_json),
-        { job, createdAt, proposalDigest: body.proposalDigest, proposalContextDigest: body.proposalContextDigest });
-      const publication = parseMaintenanceAgentLoopShadowPublicationReceipt(JSON.parse(row.agent_loop_publication_json), preparation);
-      const proposal = parseProposalRow(row);
-      if (row.proposal_id !== `mprop_${runId.slice(5)}` || row.job_run_id !== runId || row.session_id !== job.sessionId
-        || row.task_kind !== 'rolling_summary' || row.source_revision !== job.sourceRevision
-        || !Number.isSafeInteger(row.revision) || (row.revision as number) < 2
-        || proposal.updatedAt < publication.publishedAt || publication.publishedAt < createdAt
-        || row.proposal_digest !== body.proposalDigest || body.context.sessionId !== job.sessionId
-        || body.context.sourceRevision !== job.sourceRevision || row.proposal_json !== JSON.stringify(body.proposal)
-        || row.context_json !== JSON.stringify(body.context) || row.diff_json !== JSON.stringify(body.diff)
-        || row.agent_loop_preparation_json !== JSON.stringify(preparation)
-        || row.agent_loop_publication_json !== JSON.stringify(publication)
-        || proposal.status === 'pending' && (proposal.revision !== 2 || proposal.updatedAt !== publication.publishedAt
-          || row.decided_at !== null || row.decision_reason !== null || row.receipt_json !== null || row.rollback_anchor_json !== null)
-        || proposal.status !== 'pending' && proposal.revision < 3) throw new Error();
-      if (requireSucceeded && (job.status !== 'succeeded' || jobRow.cancel_requested_at !== null
-        || jobRow.lease_owner_instance_id !== null || jobRow.lease_expires_at !== null || jobRow.error_code !== null
-        || job.finishedAt !== publication.publishedAt || job.updatedAt !== publication.publishedAt
-        || jobRow.proposal_digest !== body.proposalDigest.slice('sha256:'.length)
-        || jobRow.proposal_disposition !== 'shadow' || jobRow.diff_json !== JSON.stringify(body.diff))) throw new Error();
-      return Object.freeze({ job: Object.freeze(job), proposal, preparation, publication });
-    } catch { throw new Error('maintenance-agent-loop-shadow-publication-storage-invalid'); }
-  }
-
-  #requireAgentLoopShadowClaim(runId: string, owner: string, expectedAttempt: number): {
-    execution: MaintenanceExecutionRecord; now: string;
-  } {
-    const now = canonicalTimestamp(this.#now()), execution = this.readExecution(runId);
-    if (!execution || execution.executorRoute !== 'agent-loop' || execution.job.taskKind !== 'rolling_summary'
-      || execution.job.mode !== 'shadow' || execution.job.status !== 'running'
-      || execution.leaseOwnerInstanceId !== owner || execution.job.attempt !== expectedAttempt
-      || execution.cancelRequestedAt !== undefined || execution.leaseExpiresAt <= now
-      || !execution.job.startedAt || execution.job.startedAt > now || execution.job.createdAt > execution.job.startedAt
-      || !this.settings(execution.job.sessionId).effectiveEnabled) {
-      throw new Error('maintenance-agent-loop-shadow-proposal-claim-invalid');
-    }
-    return { execution, now };
   }
 
   /** Optional evaluation preparation never grants a write or creates an operator approval. */

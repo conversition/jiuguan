@@ -4,15 +4,23 @@ import { DatabaseSync } from 'node:sqlite';
 import type { ChatUsage, ModelCallLane } from '../../packages/proxy/src/client.ts';
 
 export const MODEL_USAGE_DB_FILE = 'model-usage.sqlite';
-export const MODEL_USAGE_SCHEMA_VERSION = 1;
+export const MODEL_USAGE_SCHEMA_VERSION = 3;
 export const MODEL_USAGE_APPLICATION_ID = 0x4a474d55; // JGMU
 
 export const MODEL_CALL_LANES = Object.freeze([
   'turn_final',
   'interactive_prelude',
   'context_compiler',
+  'worldbook_preparation',
   'variable_compile',
   'rolling_summary',
+  'director_storyboard',
+  'permissive_writer',
+  'worldbook_digest',
+  'post_turn_extract',
+  'plain_turn_repair',
+  'director_cue',
+  'worldbook_refinement',
   'story_index',
   'aql_replan',
   'quiet_generate',
@@ -29,6 +37,8 @@ export const MODEL_CALL_LANES = Object.freeze([
   'npc',
   'critic',
   'rp_child_analysis',
+  'character_learning',
+  'voice_director',
   'unclassified',
 ] as const satisfies readonly ModelCallLane[]);
 
@@ -53,6 +63,9 @@ export interface ModelUsageRecord {
   readonly rateCardId?: string;
   readonly finishReason?: string;
   readonly errorCode?: string;
+  /** Bounded adapter-reported status; may also represent local validation. */
+  readonly upstreamStatus?: number;
+  readonly failureStage?: 'invocation' | 'status-reported' | 'cancelled';
   readonly startedAt: string;
   readonly finishedAt: string;
   readonly elapsedMs: number;
@@ -86,6 +99,21 @@ function initialize(db: DatabaseSync): void {
   const version = pragma(db, 'user_version');
   const appId = pragma(db, 'application_id');
   if (version > MODEL_USAGE_SCHEMA_VERSION) throw new Error('model-usage-too-new');
+  if ((version === 1 || version === 2) && appId === MODEL_USAGE_APPLICATION_ID) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      // Another process may have migrated while this connection waited for the lock.
+      if (pragma(db, 'user_version') === MODEL_USAGE_SCHEMA_VERSION) { db.exec('COMMIT;'); return; }
+      const current = pragma(db, 'user_version');
+      if ((current !== 1 && current !== 2) || pragma(db, 'application_id') !== MODEL_USAGE_APPLICATION_ID)
+        throw new Error('model-usage-metadata-mismatch');
+      if (current === 1) db.exec(`ALTER TABLE model_call_usage ADD COLUMN upstream_status INTEGER CHECK(upstream_status IS NULL OR upstream_status BETWEEN 400 AND 599);
+        ALTER TABLE model_call_usage ADD COLUMN failure_stage TEXT CHECK(failure_stage IS NULL OR failure_stage IN ('invocation','status-reported','cancelled'));`);
+      db.exec(`ALTER TABLE model_call_usage ADD COLUMN uncached_input_tokens INTEGER CHECK(uncached_input_tokens IS NULL OR uncached_input_tokens >= 0);
+        PRAGMA user_version = ${MODEL_USAGE_SCHEMA_VERSION}; COMMIT;`);
+    } catch (error) { try { db.exec('ROLLBACK;'); } catch {} throw error; }
+    return;
+  }
   if (version !== 0) {
     if (version !== MODEL_USAGE_SCHEMA_VERSION || appId !== MODEL_USAGE_APPLICATION_ID) {
       throw new Error('model-usage-metadata-mismatch');
@@ -123,6 +151,9 @@ function initialize(db: DatabaseSync): void {
         started_at TEXT NOT NULL,
         finished_at TEXT NOT NULL,
         elapsed_ms INTEGER NOT NULL CHECK(elapsed_ms >= 0),
+        upstream_status INTEGER CHECK(upstream_status IS NULL OR upstream_status BETWEEN 400 AND 599),
+        failure_stage TEXT CHECK(failure_stage IS NULL OR failure_stage IN ('invocation','status-reported','cancelled')),
+        uncached_input_tokens INTEGER CHECK(uncached_input_tokens IS NULL OR uncached_input_tokens >= 0),
         CHECK(
           (usage_source='unavailable' AND prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL)
           OR
@@ -180,21 +211,28 @@ function usageValues(value: ChatUsage | null | undefined): {
   completion: number | null;
   total: number | null;
   cached: number | null;
+  uncached: number | null;
   cacheWrite: number | null;
   reasoning: number | null;
 } {
   if (value === undefined || value === null) {
     return {
       source: 'unavailable', prompt: null, completion: null, total: null,
-      cached: null, cacheWrite: null, reasoning: null,
+      cached: null, uncached: null, cacheWrite: null, reasoning: null,
     };
   }
+  const prompt = nonNegative(value.prompt_tokens, 'promptTokens');
+  const cached = optionalNonNegative(value.cached_input_tokens, 'cachedInputTokens');
+  const uncached = optionalNonNegative(value.uncached_input_tokens, 'uncachedInputTokens');
+  if ((cached !== null && cached > prompt) || (uncached !== null && uncached > prompt)
+    || (cached !== null && uncached !== null && cached + uncached !== prompt)) throw new Error('cache-token-counts-invalid');
   return {
     source: 'provider',
-    prompt: nonNegative(value.prompt_tokens, 'promptTokens'),
+    prompt,
     completion: nonNegative(value.completion_tokens, 'completionTokens'),
     total: nonNegative(value.total_tokens, 'totalTokens'),
-    cached: optionalNonNegative(value.cached_input_tokens, 'cachedInputTokens'),
+    cached,
+    uncached,
     cacheWrite: optionalNonNegative(value.cache_write_tokens, 'cacheWriteTokens'),
     reasoning: optionalNonNegative(value.reasoning_tokens, 'reasoningTokens'),
   };
@@ -208,6 +246,7 @@ function parseRow(row: Row): ModelUsageRow {
     completion_tokens: nonNegative(Number(row.completion_tokens), 'completionTokens'),
     total_tokens: nonNegative(Number(row.total_tokens), 'totalTokens'),
     ...(row.cached_input_tokens === null ? {} : { cached_input_tokens: nonNegative(Number(row.cached_input_tokens), 'cachedInputTokens') }),
+    ...(row.uncached_input_tokens == null ? {} : { uncached_input_tokens: nonNegative(Number(row.uncached_input_tokens), 'uncachedInputTokens') }),
     ...(row.cache_write_tokens === null ? {} : { cache_write_tokens: nonNegative(Number(row.cache_write_tokens), 'cacheWriteTokens') }),
     ...(row.reasoning_tokens === null ? {} : { reasoning_tokens: nonNegative(Number(row.reasoning_tokens), 'reasoningTokens') }),
   } : null;
@@ -217,6 +256,10 @@ function parseRow(row: Row): ModelUsageRow {
   if (outcome !== 'completed' && outcome !== 'transport_error' && outcome !== 'cancelled') {
     throw new Error('outcome-invalid');
   }
+  if (row.failure_stage != null && !['invocation', 'status-reported', 'cancelled'].includes(String(row.failure_stage)))
+    throw new Error('failureStage-invalid');
+  if (row.upstream_status != null && (!Number.isSafeInteger(row.upstream_status) || Number(row.upstream_status) < 400 || Number(row.upstream_status) > 599))
+    throw new Error('upstreamStatus-invalid');
   return {
     callId: safeToken(String(row.call_id), 'callId'),
     ...(row.run_id === null ? {} : { runId: safeToken(String(row.run_id), 'runId') }),
@@ -235,6 +278,8 @@ function parseRow(row: Row): ModelUsageRow {
     ...(row.rate_card_id === null ? {} : { rateCardId: safeToken(String(row.rate_card_id), 'rateCardId') }),
     ...(row.finish_reason === null ? {} : { finishReason: safeToken(String(row.finish_reason), 'finishReason') }),
     ...(row.error_code === null ? {} : { errorCode: safeToken(String(row.error_code), 'errorCode') }),
+    ...(row.upstream_status == null ? {} : { upstreamStatus: nonNegative(Number(row.upstream_status), 'upstreamStatus') }),
+    ...(row.failure_stage == null ? {} : { failureStage: row.failure_stage as ModelUsageRecord['failureStage'] }),
     startedAt: timestamp(String(row.started_at), 'startedAt'),
     finishedAt: timestamp(String(row.finished_at), 'finishedAt'),
     elapsedMs: nonNegative(Number(row.elapsed_ms), 'elapsedMs'),
@@ -276,13 +321,37 @@ export function readModelUsageFile(file: string, filters: ModelUsageListFilters 
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     if (pragma(db, 'application_id') !== MODEL_USAGE_APPLICATION_ID
-      || pragma(db, 'user_version') !== MODEL_USAGE_SCHEMA_VERSION) {
+      || ![1, 2, MODEL_USAGE_SCHEMA_VERSION].includes(pragma(db, 'user_version'))) {
       throw new Error('model-usage-metadata-mismatch');
     }
     return listRows(db, filters);
   } finally {
     db.close();
   }
+}
+
+// Current schemas use unrestricted TEXT. Widen only legacy explicit lane lists.
+function upgradeLaneCheck(db: DatabaseSync): void {
+  const ddl = () => String(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='model_call_usage'").get()?.sql);
+  const check = /(\bCHECK\s*\(\s*["`\[]?lane["`\]]?\s+IN\s*\()([^()]*)(\)\s*\))/i;
+  if (!check.test(ddl())) return;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const original = ddl();
+    const widened = original.replace(check, (whole, start, list, end) => {
+      const missing = MODEL_CALL_LANES.filter(lane => !list.includes("'" + lane + "'"));
+      return missing.length ? start + list + missing.map(lane => ",'" + lane + "'").join('') + end : whole;
+    });
+    if (original !== widened) {
+      const objects = db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='model_call_usage' AND type IN ('index','trigger') AND sql IS NOT NULL").all();
+      db.exec(widened.replace(/model_call_usage/i, 'model_call_usage_upgrade'));
+      db.exec(`INSERT INTO model_call_usage_upgrade SELECT * FROM model_call_usage;
+        DROP TABLE model_call_usage;
+        ALTER TABLE model_call_usage_upgrade RENAME TO model_call_usage;`);
+      for (const object of objects) db.exec(String(object.sql));
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
 }
 
 export class ModelUsageLedger {
@@ -303,6 +372,7 @@ export class ModelUsageLedger {
     try {
       this.#db.exec(`PRAGMA busy_timeout=${options.busyTimeoutMs ?? 5_000};`);
       initialize(this.#db);
+      upgradeLaneCheck(this.#db);
       this.#db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
       try { chmodSync(path, 0o600); } catch { /* Windows ACL handled by parent directory. */ }
     } catch (error) {
@@ -317,13 +387,15 @@ export class ModelUsageLedger {
     const cost = optionalNonNegative(entry.costMicrousd, 'costMicrousd');
     const rateCard = optionalToken(entry.rateCardId, 'rateCardId');
     if ((cost === null) !== (rateCard === null)) throw new Error('cost-rate-card-mismatch');
+    if (entry.upstreamStatus !== undefined && (!Number.isSafeInteger(entry.upstreamStatus) || entry.upstreamStatus < 400 || entry.upstreamStatus > 599)) throw new Error('upstreamStatus-invalid');
+    if (entry.failureStage !== undefined && !['invocation', 'status-reported', 'cancelled'].includes(entry.failureStage)) throw new Error('failureStage-invalid');
     this.#db.prepare(`
       INSERT INTO model_call_usage(
         call_id,run_id,parent_run_id,session_id,round,lane,call_index,provider_id,model,
         transport,outcome,usage_source,prompt_tokens,completion_tokens,total_tokens,
-        cached_input_tokens,cache_write_tokens,reasoning_tokens,cost_microusd,rate_card_id,
-        finish_reason,error_code,started_at,finished_at,elapsed_ms
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        cached_input_tokens,uncached_input_tokens,cache_write_tokens,reasoning_tokens,cost_microusd,rate_card_id,
+        finish_reason,error_code,started_at,finished_at,elapsed_ms,upstream_status,failure_stage
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     `).run(
       safeToken(entry.callId, 'callId'),
       optionalToken(entry.runId, 'runId'),
@@ -341,6 +413,7 @@ export class ModelUsageLedger {
       usage.completion,
       usage.total,
       usage.cached,
+      usage.uncached,
       usage.cacheWrite,
       usage.reasoning,
       cost,
@@ -350,6 +423,8 @@ export class ModelUsageLedger {
       timestamp(entry.startedAt, 'startedAt'),
       timestamp(entry.finishedAt, 'finishedAt'),
       nonNegative(entry.elapsedMs, 'elapsedMs'),
+      entry.upstreamStatus ?? null,
+      entry.failureStage ?? null,
     );
   }
 

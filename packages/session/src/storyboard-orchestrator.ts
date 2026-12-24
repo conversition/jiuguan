@@ -9,7 +9,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ChatCompletionClient, ChatProviderCall } from '../../proxy/src/client.ts';
-import { RetrievalEngine } from '../../memory/src/retrieval.ts';
+import { RetrievalEngine, renderRecallBlock, type RecallHit } from '../../memory/src/retrieval.ts';
 import { LorebookScanner } from '../../core/src/scanner.ts';
 import { VariableManager } from '../../variable/src/vms.ts';
 import { matchSkills, readSkillBody } from '../../core/src/skills.ts';
@@ -108,6 +108,8 @@ export class StoryboardRegistry {
 
 // ── 编排器 ──
 export interface StoryboardDeps {
+  guard?: (text: string) => boolean;
+  blockedRecallHit?: (hit: RecallHit) => boolean;
   client: ChatCompletionClient;
   /** 仅供宿主 usage 观测；不进入提示词或 Provider 请求体。 */
   modelCall?: Pick<ChatProviderCall, 'runId' | 'parentRunId' | 'sessionId'>;
@@ -119,6 +121,8 @@ export interface StoryboardDeps {
   round: number;
   /** 调用方生命周期；客户端断开、会话注销或设备撤销时中止所有上游模型请求。 */
   signal?: AbortSignal;
+  /** 由会话宿主校验固定来源版本；失效时必须终止。 */
+  assertCurrentSource?: () => void;
 }
 
 export interface StoryboardRunOptions {
@@ -130,8 +134,20 @@ export interface StoryboardRunOptions {
   recallQuery?: string;
   /** 额外上下文（导演模式：选中文本所在消息+前后邻近消息；注入各阶段 sys，对齐"L6 选中文本上下文"） */
   extraContext?: string;
+  /** 动态重算额外上下文，避免阶段切换期间暗线状态变更导致旧消息泄漏。 */
+  buildExtraContext?: () => string;
   /** PG 命名空间（导演模式：= 会话 DB 基名，与回合检索同命名空间隔离，缺省空=默认库） */
   namespace?: string;
+  /** 已完成阶段的快照；由宿主负责持久化，不包含进行中的模型响应。 */
+  onProgress?: (partial: StoryboardPartial) => void;
+}
+
+export interface StoryboardPartial {
+  directorsRead: DirectorsRead | null;
+  panels: Panel[];
+  sequence: Sequence | null;
+  humanized: Humanize | null;
+  validation: { stage: string; errors: string[]; warnings: string[] }[];
 }
 
 export interface StoryboardResult {
@@ -169,9 +185,17 @@ export class StoryboardOrchestrator {
       Promise.resolve(this.deps.scanner.scan({ text: sceneInput, seed: this.deps.round, budgetTokens: 1200 })),
       Promise.resolve(matchSkills(sceneInput)),
     ]);
+    // Never reuse pre-rendered aggregates after removing protected entries; rebuild per stage so mid-run status changes apply immediately.
+    const guard = this.deps.guard;
+    const buildRecallBlock = () => {
+      const filteredHits = recall.hits.filter(hit => !(this.deps.blockedRecallHit?.(hit) ?? guard?.(hit.content)));
+      return renderRecallBlock(filteredHits);
+    };
+    const buildWorldbookBlock = () => scan.activated
+      .filter(entry => !guard?.([entry.comment, entry.content, entry.projectedContent].join('\n')))
+      .map(entry => `[${entry.constant ? '恒定' : entry.matchType}] ${entry.comment}: ${entry.projectedContent ?? entry.content}`)
+      .join('\n');
     const skillBlock = renderMatches(skillMatches);
-    const anchors = this.anchorBlock();
-    const ctxBlock = opts.extraContext ? `【选中文本上下文】\n${opts.extraContext}\n` : '';
 
     // ② 逐阶段执行
     let validation: { stage: string; errors: string[]; warnings: string[] }[] = [];
@@ -179,6 +203,7 @@ export class StoryboardOrchestrator {
     let panels: Panel[] = [];
     let sequence: Sequence | null = null;
     let humanized: Humanize | null = null;
+    const progress = () => { this.deps.assertCurrentSource?.(); opts.onProgress?.({ directorsRead, panels: [...panels], sequence, humanized, validation: [...validation] }); };
 
     for (const stage of wf.stages) {
       this.throwIfAborted();
@@ -186,15 +211,21 @@ export class StoryboardOrchestrator {
         // Stage 3 校验：代码内联（VP0~VP4），不调模型
         onStage?.(stage.label);
         validation = this.runValidation(directorsRead, panels, sequence);
+        progress();
         continue;
       }
+      const anchors = this.anchorBlock();
+      const recallBlock = buildRecallBlock();
+      const worldbookBlock = buildWorldbookBlock();
+      const rawExtraContext = opts.buildExtraContext ? opts.buildExtraContext() : opts.extraContext;
+      const ctxBlock = rawExtraContext ? `【选中文本上下文】\n${rawExtraContext}\n` : '';
       const skillBody = stage.skill ? readSkillBody(stage.skill) : '';
       if (stage.key === 'read') {
         onStage?.(stage.label);
-        directorsRead = await this.genDirectorsRead(sceneInput, recall.injectedBlock, scan.injectedBlock, skillBlock, skillBody, opts.voice ?? '', anchors, ctxBlock);
+        directorsRead = await this.genDirectorsRead(sceneInput, recallBlock, worldbookBlock, skillBlock, skillBody, opts.voice ?? '', anchors, ctxBlock);
       } else if (stage.key === 'shots') {
         onStage?.(stage.label, `${opts.mode === 'shot' ? '单镜接力' : `批量 ${opts.shotCount} 镜`}`);
-        panels = await this.genPanels(sceneInput, opts, directorsRead, recall.injectedBlock, scan.injectedBlock, anchors, skillBlock, skillBody, ctxBlock);
+        panels = await this.genPanels(sceneInput, opts, directorsRead, recallBlock, worldbookBlock, anchors, skillBlock, skillBody, ctxBlock);
       } else if (stage.key === 'link') {
         onStage?.(stage.label);
         if (panels.length > 0) sequence = await this.genSequence(panels, directorsRead, anchors, skillBlock, skillBody, ctxBlock);
@@ -202,6 +233,7 @@ export class StoryboardOrchestrator {
         onStage?.(stage.label);
         if (directorsRead && sequence) humanized = await this.genHumanize(directorsRead, sequence, skillBody, ctxBlock);
       }
+      progress();
     }
 
     const errors = [...validation.flatMap((v) => v.errors), ...this.modelFailures];
@@ -210,6 +242,8 @@ export class StoryboardOrchestrator {
     onStage?.('完成', `${panels.length} 镜 | VP ${passed ? 'PASS' : 'FAIL'} (${errors.length} errors, ${warnings.length} warns)`);
 
     const result: StoryboardResult = { directorsRead, panels, sequence, humanized, validation, passed, errors, warnings };
+    this.throwIfAborted();
+    this.deps.assertCurrentSource?.();
     this.persist(result);
     return result;
   }
@@ -231,8 +265,19 @@ export class StoryboardOrchestrator {
     recallBlock: string, worldbookBlock: string, anchors: string, skillBlock: string, skillBody: string, ctxBlock: string,
   ): Promise<Panel[]> {
     if (opts.mode === 'shot') {
-      const p = await this.genPanelsRange(sceneInput, directorsRead, recallBlock, worldbookBlock, anchors, skillBlock, skillBody, ctxBlock, opts.shotCount, opts.shotCount, opts.shotCount);
-      return p.length ? [p[p.length - 1]] : [];
+      const panels: Panel[] = [];
+      for (let shot = 1; shot <= opts.shotCount; shot++) {
+        this.throwIfAborted();
+        const previous = panels.length ? `\n【前序已完成镜头，保持连续】\n${JSON.stringify(panels)}\n` : '';
+        const result = await this.genPanelsRange(sceneInput, directorsRead, recallBlock, worldbookBlock, anchors, skillBlock, skillBody,
+          `${ctxBlock}${previous}`, shot, shot, opts.shotCount);
+        const panel = result.find(item => item.panel === shot);
+        if (!panel) { this.modelFailures.push(`第 ${shot} 镜未生成，已停止后续镜头`); break; }
+        panels.push(panel);
+        this.deps.assertCurrentSource?.();
+        opts.onProgress?.({ directorsRead, panels: [...panels], sequence: null, humanized: null, validation: [] });
+      }
+      return panels;
     }
     const batchCount = Math.ceil(opts.shotCount / MAX_PANELS_PER_CALL);
     const batches = Array.from({ length: batchCount }, (_, i) => {
@@ -310,6 +355,8 @@ export class StoryboardOrchestrator {
    *        分镜阶段不需要流式增量（只要最终工具参数），改走非流式 complete()，大 sys 亦正常出 tool_calls（已实测）。
    *        另加兜底：模型直接返回 JSON 文本而非工具调用时，把 content 当作结构化结果交给上层 safeParseStage 容错解析。 */
   private async callTool(toolName: string, system: string, user: string): Promise<string | null> {
+    this.deps.assertCurrentSource?.();
+    if (this.deps.guard?.(system) || this.deps.guard?.(user)) throw new Error('backstage-secret-cross-source-conflict');
     try {
       // 工具注册表键为 stage0/1/2/4，此处按 function.name 解析（storyboard_read 等）
       const tool = Object.values(this.tools).find((t) => (t as { function?: { name?: string } }).function?.name === toolName);
@@ -318,6 +365,10 @@ export class StoryboardOrchestrator {
         console.warn(`[分镜] 未找到工具定义: ${toolName}`);
         return null;
       }
+      const assertSafeDispatch = () => {
+        this.deps.assertCurrentSource?.();
+        if (this.deps.guard?.(system) || this.deps.guard?.(user)) throw new Error('backstage-secret-cross-source-conflict');
+      };
       const res = await this.deps.client.complete(
         { messages: [{ role: 'system', content: system }, { role: 'user', content: user }], tools: [tool], tool_choice: 'auto', temperature: 0.9 },
         this.deps.signal,
@@ -326,6 +377,8 @@ export class StoryboardOrchestrator {
           round: this.deps.round,
           lane: 'storyboard',
           callIndex: this.modelCallIndex++,
+          beforeDispatch: assertSafeDispatch,
+          beforeAdapterDispatch: assertSafeDispatch,
         },
       );
       const tc = res.toolCalls.find((t) => t.name === toolName);
@@ -333,16 +386,22 @@ export class StoryboardOrchestrator {
         // 模型直接返回 JSON 文本而非工具调用 → 视作结构化结果（上层 safeParseStage 容错），不静默归零
         if (res.content) return res.content;
         // 既无工具调用也无正文 → 必须让用户看见（finish=stop/length 多为额度/模型行为）
-        this.modelFailures.push(`模型未调用工具 ${toolName}（finish=${res.finishReason}${res.content ? '，返回了文字而非工具结果' : '，无内容'}）`);
+        const finish = ['stop', 'length', 'tool_calls', 'content_filter'].includes(res.finishReason ?? '') ? res.finishReason : 'unknown';
+        this.modelFailures.push(`模型未调用工具 ${toolName}（finish=${finish}${res.content ? '，返回了文字而非工具结果' : '，无内容'}）`);
         return null;
       }
       return tc.arguments ?? null;
     } catch (e) {
       if (this.deps.signal?.aborted) throw e;
-      const msg = (e as Error).message.slice(0, 200);
+      this.deps.assertCurrentSource?.();
+      const code = (e as { code?: unknown; diagnosticCode?: unknown })?.code;
+      const diagnostic = (e as { diagnosticCode?: unknown })?.diagnosticCode;
+      if (['provider-rate-limited', 'provider-authentication-failed', 'provider-timeout', 'provider-upstream-unavailable'].includes(String(diagnostic))
+        || ['storyboard-input-budget-exceeded', 'storyboard-output-budget-exceeded', 'deepseek-rmb-budget-exhausted', 'deepseek-rmb-reconciliation-required'].includes(String(code))
+        || e instanceof Error && ['storyboard-input-budget-exceeded', 'storyboard-output-budget-exceeded', 'deepseek-rmb-budget-exhausted', 'deepseek-rmb-reconciliation-required'].includes(e.message)) throw e;
       // 关键：API 失败（429 额度/超时/网络）不得静默吞掉 → 并入 errors 浮到前端
-      this.modelFailures.push(`模型调用失败 ${toolName}: ${msg}`);
-      console.warn(`[分镜] ${toolName} 调用失败: ${msg.slice(0, 120)}`);
+      this.modelFailures.push(`模型调用失败 ${toolName}: 模型服务调用失败`);
+      console.warn(`[分镜] ${toolName} 调用失败 detail=redacted`);
       return null;
     }
   }
@@ -353,7 +412,8 @@ export class StoryboardOrchestrator {
 
   /** 跨镜锚点块：VMS session 级变量（跨会话记忆），渲染为常量表 */
   private anchorBlock(): string {
-    const vars = this.deps.vms.list().filter((d) => d.scope === 'session');
+    const vars = this.deps.vms.list().filter(d => d.scope === 'session'
+      && !this.deps.guard?.([d.name, d.value].join('\n')));
     if (vars.length === 0) return '（无跨会话锚点，按场景描述自适应锁定）';
     const lines = vars.map((d) => `${d.name} = ${String(d.value ?? '')}`).sort();
     return lines.join('\n');

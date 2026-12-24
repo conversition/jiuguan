@@ -100,6 +100,24 @@ function qualityStopDetail(capability: PublicAgentSubcapability): string {
   }
 }
 
+/** Shared lane information only; these counts contain no prompt or response data. */
+export function laneRecoveryGuidance(capability: PublicAgentSubcapability): string | null {
+  const source = resolveCapabilityStopSource(capability);
+  if (source === 'none' || source.startsWith('capability-')) return null;
+  const progress = capability.verification;
+  const window = progress
+    ? `当前授权窗口：已结算尝试 ${progress.consumedProviderCalls}/${progress.maxProviderCalls} 次，进行中 ${progress.reservedProviderCalls} 次。`
+    : '当前授权窗口计数不可用。';
+  const reasons = [capability.killReason, ...capability.recentReasonCodes];
+  if (source === 'policy-quality' && reasons.includes('provider-error-rate-exceeded')) {
+    return `${window}模型服务错误率触发质量暂停。请检查实际失败请求的状态和模型配置；连通性测试成功不能证明回合请求成功。修复后可在下方审慎使用强制解锁，开启新验证窗口。可选增强可以跳过；必需修复或编译仍可能阻止提交。`;
+  }
+  if (source === 'policy-quality') return `${window}请先检查暂停原因及相关模型服务，再使用下方控制恢复验证。必需能力不可用时回合可能无法提交。`;
+  if (source === 'policy-safety') return `${window}安全保护已触发，请先检查违规或来源变化；质量覆盖不能解除安全停用。`;
+  if (source === 'lane-operator') return `${window}此通道由管理员停用；确认原因后可通过下方控制解除。`;
+  return `${window}此通道受运行环境限制，请检查服务器配置。`;
+}
+
 /**
  * Converts deployment controls into the answer operators actually need:
  * whether this session can use the capability now. Rollout percentages remain

@@ -15,7 +15,14 @@
  *  片段走 Shadow DOM（宿主同源）→ 仍剥离 script / 事件处理器 / javascript: 链接，防 XSS
  */
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { sanitizeHtml, looksLikeFullDoc, buildFullDocSrcDoc, type ViewTarget } from './htmlCore.ts';
+import {
+  buildFullDocSrcDoc,
+  isSafeShadowUrl,
+  looksLikeFullDoc,
+  sanitizeHtml,
+  sanitizeShadowCss,
+  type ViewTarget,
+} from './htmlCore.ts';
 import { planResourceRewrite } from './compat/resourceLoader.ts';
 import { buildFramePost, createFrameToken, isJgFrameMessage, registerFrame } from './gal/bridge.ts';
 import { getSharedBundle, subscribeSharedBundle } from './compat/bundleStore.ts';
@@ -85,7 +92,7 @@ function FullDocFrame({ html, bundle, target }: { html: string; bundle: SharedSc
       unregister?.();
       window.removeEventListener('message', onMsg);
     };
-  }, [html, token]);
+  }, [html, token, assets]);
   if (!assets) return <div className="html-msg">正在准备安全资源…</div>;
   return (
     <FrameViewport title='卡片前端' reportedWidth={size.width} reportedHeight={size.height}>
@@ -139,7 +146,35 @@ function ShadowFragment({ html }: { html: string }) {
     const rewritten = planResourceRewrite(html, assets.mode === 'secured'
       ? { assetUrls: assets.urls, failClosed: true }
       : {}).html;
-    body.innerHTML = sanitizeHtml(rewritten);
+    const tpl = document.createElement('template');
+    tpl.innerHTML = sanitizeHtml(rewritten);
+    const prune = (parent: ParentNode): void => {
+      for (const child of [...parent.childNodes]) {
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        const el = child as Element;
+        const tag = el.tagName.toLowerCase();
+        if (tag === 'script' || tag === 'iframe' || tag === 'object' || tag === 'embed'
+          || tag === 'form' || tag === 'svg' || tag === 'math' || tag === 'base'
+          || tag === 'meta' || tag === 'link' || tag === 'template') {
+          el.remove();
+          continue;
+        }
+        for (const attr of [...el.attributes]) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
+            el.removeAttribute(attr.name);
+          } else if ((name === 'href' || name === 'src') && !isSafeShadowUrl(attr.value)) {
+            el.removeAttribute(attr.name);
+          } else if (name === 'style') {
+            el.setAttribute('style', sanitizeShadowCss(attr.value));
+          }
+        }
+        if (tag === 'style') el.textContent = sanitizeShadowCss(el.textContent ?? '');
+        prune(el);
+      }
+    };
+    prune(tpl.content);
+    body.replaceChildren(tpl.content);
   }, [html, assets]);
   if (!assets) return <div className="html-msg">正在准备安全资源…</div>;
   return <div ref={hostRef} className="html-msg" />;

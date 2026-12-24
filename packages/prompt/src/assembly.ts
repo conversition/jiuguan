@@ -6,6 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import { gameTurnTool } from './turn.ts';
+import type { ContextModelProfile } from './context-plan.ts';
 import {
   contextModelProfileFromRuntime,
   resolveModelRuntimeProfile,
@@ -18,10 +19,33 @@ export interface Message {
 }
 
 export interface AssembleInput {
+  /** Ordered ST projection supplied by the host. No dependency on the asset parser. */
+  presetLayout?: {
+    hasMarkers: boolean;
+    wiFormat?: string;
+    scenarioFormat?: string;
+    personalityFormat?: string;
+    disabledMarkers?: readonly string[];
+    items: readonly {
+      identifier: string;
+      marker: boolean;
+      content?: string;
+      role?: Message['role'];
+      injectionPosition?: 0 | 1;
+      injectionDepth?: number;
+      injectionOrder?: number;
+    }[];
+  };
+  worldInfoBefore?: string;
+  worldInfoAfter?: string;
+  cardSlots?: { persona?: string; description?: string; personality?: string; scenario?: string; examples?: string };
+  depthInjections?: readonly (Message & { depth: number; order: number })[];
   /** L0 系统核心（稳定前缀，逐字不变） */
   systemCore: string;
   /** L1 静态设定（角色卡描述 + 激活世界书条目，平台注入） */
   staticSettings?: string;
+  /** Per-turn worldbook and archive data, placed after stable style/preset blocks. */
+  worldbookBlock?: string;
   /** L2 动态状态（表0-5 紧凑表格 + 推进槽 + 平行事件） */
   dynamicState?: string;
   /** L3 记忆召回块（<记忆召回> 注入块，来自记忆服务） */
@@ -62,6 +86,8 @@ export interface AssembleInput {
   variableValues?: Record<string, string | number | boolean>;
   /** UP-07: one final prompt budget across system, context, history, tools and user input. */
   maxPromptTokens?: number;
+  /** Reject an over-budget request without trimming any selected source. */
+  preserveSelectedContent?: boolean;
 }
 
 export interface PromptBudgetTrace {
@@ -148,7 +174,13 @@ export function resolveSafePromptInputBudget(
     modelId: env.JG_MODEL ?? 'unregistered-model',
     env,
   });
-  const contextProfile = contextModelProfileFromRuntime(profile, env);
+  return promptInputBudgetFromContextProfile(contextModelProfileFromRuntime(profile, env), env);
+}
+
+export function promptInputBudgetFromContextProfile(
+  contextProfile: ContextModelProfile,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { modelContextTokens: number; reservedOutputTokens: number; inputBudgetTokens: number } {
   const modelContextTokens = contextProfile.modelContextTokens;
   const reservedOutputTokens = contextProfile.outputReserveTokens;
   const safeMaximum = modelContextTokens - reservedOutputTokens;
@@ -220,7 +252,7 @@ export function estimateTurnToolSchemaTokens(useTools = true): number {
  * 键放宽：支持中文与点路径（引擎变量如 {{var:主角.核心状态.魔力值.当前}}），见 v1.1 引擎桥接 */
 export function expandVariables(text: string, values: Record<string, string | number | boolean>): string {
   const lookup = (key: string): string | number | boolean | undefined => {
-    if (key in values) return values[key];
+    if (Object.hasOwn(values, key)) return values[key];
     const short = key.split(':').pop() ?? key;
     for (const [k, v] of Object.entries(values)) {
       if (k === short || k.endsWith(`:${short}`)) return v;
@@ -332,21 +364,79 @@ function shrinkInlineBlock(text: string, budget: number): string {
   return head + marker + tail;
 }
 
+function renderLayout(input: AssembleInput, layout: NonNullable<AssembleInput['presetLayout']>) {
+  const format = (value?: string, template?: string) => {
+    if (!value) return '';
+    if (!template) return value;
+    // A prefix without a placeholder must not swallow the source.
+    return /\{0\}|\{\{(?:scenario|personality)\}\}/i.test(template)
+      ? template.replace(/\{0\}|\{\{(?:scenario|personality)\}\}/gi, () => value)
+      : template + value;
+  };
+  const card = input.cardSlots;
+  const slots = new Map([
+    ['personaDescription', card?.persona],
+    ['worldInfoBefore', format(input.worldInfoBefore, layout.wiFormat)],
+    ['charDescription', card?.description],
+    ['charPersonality', format(card?.personality, layout.personalityFormat)],
+    ['scenario', format(card?.scenario, layout.scenarioFormat)],
+    ['worldInfoAfter', format(input.worldInfoAfter, layout.wiFormat)],
+    ['dialogueExamples', card?.examples],
+  ]);
+  const before: Message[] = [], after: Message[] = [];
+  const injections = [...(input.depthInjections ?? [])];
+  let target = before;
+  const append = (out: Message[], content?: string, role: Message['role'] = 'system') => {
+    if (!content) return;
+    const last = out.at(-1);
+    if (role === 'system' && last?.role === 'system') last.content += '\n' + content;
+    else out.push({ role, content });
+  };
+  for (const item of layout.items) {
+    if (item.marker) {
+      if (item.identifier === 'chatHistory') target = after;
+      else {
+        append(target, slots.get(item.identifier));
+        slots.delete(item.identifier);
+      }
+    } else if (item.injectionPosition === 1 && item.content) {
+      injections.push({ role: item.role ?? 'system', content: item.content,
+        depth: item.injectionDepth ?? 4, order: item.injectionOrder ?? 100 });
+    } else append(target, item.content, item.role);
+  }
+  // Partial layouts may lack a slot. Keep selected context before history
+  // without restoring a slot the user explicitly switched off.
+  for (const [key, value] of slots) {
+    if (!layout.disabledMarkers?.includes(key)) append(before, value);
+  }
+  injections.sort((a, b) => b.depth - a.depth || a.order - b.order);
+  return { before, after, injections };
+}
+
 /** 组装本轮请求 */
 export function assembleTurn(input: AssembleInput): AssembleResult {
   const messages: Message[] = [];
   const threshold = input.prefixCacheThreshold ?? 1024;
   const protectedSkills = renderProtectedSkills(input.admittedSkills);
+  const layout = input.presetLayout?.hasMarkers && !input.preserveSelectedContent
+    ? renderLayout(input, input.presetLayout) : undefined;
+  const protectedMessages = new Set<Message>();
 
   // 1. L0 系统核心 + NSFW 分支 + 稳定静态层（全部进 system，稳定前缀）
   let system = input.systemCore;
   if (input.nsfwModule) system += `\n\n${input.nsfwModule}`;
   if (input.staticSettings) system += `\n\n<静态设定>\n${input.staticSettings}\n</静态设定>`;
-  if (input.presetBlocks && input.presetBlocks.length > 0) {
+  if (!layout && input.presetBlocks && input.presetBlocks.length > 0) {
     system += `\n\n<预设>\n${input.presetBlocks.join('\n\n')}\n</预设>`;
   }
   // 文风指令：稳定前缀稳定槽（底座 + 激活文风逐字不变；nsfw/世界书词条为可变尾巴）
   if (input.styleBlock) system += `\n\n<文风指令>\n${input.styleBlock}\n</文风指令>`;
+  if (!layout && input.worldbookBlock) system += `\n\n${input.worldbookBlock}`;
+  // Keep a continuous system-only layout ahead of changing state. For mixed
+  // roles, finish the host prefix first so wrappers span no unrelated text.
+  if (layout?.before.length === 1 && layout.before[0]?.role === 'system') {
+    system += '\n\n' + layout.before.shift()!.content;
+  }
   if (input.dynamicState) system += `\n\n<动态状态>\n${input.dynamicState}\n</动态状态>`;
   // 2. 前缀缓存填充：稳定前缀不足阈值时循环追加固定平台声明段（每段逐字不变，审查 §4.2 门槛）
   // 修复 §5.3：去掉硬上限（仅以防卫上限 256 防止异常阈值死循环，模运算循环段可无限扩展）
@@ -355,23 +445,41 @@ export function assembleTurn(input: AssembleInput): AssembleResult {
     system += `\n\n${PLATFORM_PADDING_SEGMENTS[guard % PLATFORM_PADDING_SEGMENTS.length]}`;
     guard++;
   }
+  if (layout?.before[0]?.role === 'system') system += '\n\n' + layout.before.shift()!.content;
   messages.push({ role: 'system', content: system });
+  const appendProtected = (message: Message) => {
+    messages.push(message);
+    protectedMessages.add(message);
+  };
+  layout?.before.forEach(appendProtected);
 
   // Skill 是独立的受保护 system 块：不伪装成用户输入，也不污染第一条稳定缓存前缀。
   if (protectedSkills.content) messages.push({ role: 'system', content: protectedSkills.content });
 
   // 2. 对话历史（user/assistant 交替）
-  if (input.chatHistory) messages.push(...input.chatHistory);
+  if (layout) {
+    const history = input.presetLayout?.disabledMarkers?.includes('chatHistory') ? [] : input.chatHistory ?? [];
+    let cursor = 0;
+    for (const { depth, role, content } of layout.injections) {
+      if (depth <= 0) continue;
+      const at = Math.max(0, history.length - depth);
+      messages.push(...history.slice(cursor, at));
+      cursor = at;
+      appendProtected({ role, content });
+    }
+    messages.push(...history.slice(cursor));
+    layout.after.forEach(appendProtected);
+    for (const { depth, role, content } of layout.injections) {
+      if (depth <= 0) appendProtected({ role, content });
+    }
+  } else if (input.chatHistory) messages.push(...input.chatHistory);
 
   // These labels describe provenance only; untrusted template text cannot acquire a system role.
-  const protectedMessages = new Set<Message>();
   for (const block of input.queryContextBlocks ?? []) {
     if (!block || typeof block.id !== 'string' || !block.id || typeof block.content !== 'string') {
       throw new TypeError('queryContextBlocks must contain identified data blocks');
     }
-    const message: Message = { role: 'user', content: block.content };
-    messages.push(message);
-    protectedMessages.add(message);
+    appendProtected({ role: 'user', content: block.content });
   }
 
   // 3. 用户输入（长期摘要 + 记忆块 + 上轮结果 + 输入，均为易变尾部）；宏展开（VMS 变量）
@@ -382,7 +490,8 @@ export function assembleTurn(input: AssembleInput): AssembleResult {
   if (input.characterBlock) userContent += `${input.characterBlock}\n\n`;
   if (input.memoryBlock) userContent += `${input.memoryBlock}\n\n`;
   if (input.lastTurn) userContent += `<上一轮编排>\n${input.lastTurn}\n</上一轮编排>\n\n`;
-  const inputExpanded = input.variableValues ? expandVariables(input.userInput, input.variableValues) : input.userInput;
+  const inputExpanded = input.variableValues && !input.preserveSelectedContent
+    ? expandVariables(input.userInput, input.variableValues) : input.userInput;
   if (input.useTools) {
     userContent += `${inputExpanded}\n\n请调用 game.turn 工具完成本轮回合。`;
   } else {
@@ -394,10 +503,22 @@ export function assembleTurn(input: AssembleInput): AssembleResult {
   const stablePrefixTokens = estimateTokens(system);
   const tools = input.useTools ? [gameTurnTool()] : undefined;
   const protectedIds = [
+    ...(layout ? ['预设槽位'] : []),
     ...(input.characterBlock ? ['人物事实'] : []),
     ...(protectedSkills.content ? ['Skill 指令'] : []),
     ...(input.queryContextBlocks ?? []).map((block) => `query-context:${block.id}`),
   ];
+  const effectiveBudget = input.maxPromptTokens ?? Number(process.env.JG_FINAL_PROMPT_BUDGET_TOKENS ?? 0);
+  if (input.preserveSelectedContent && effectiveBudget > 0) {
+    const actual = totalMessageTokens(messages, tools);
+    if (actual > effectiveBudget) {
+      throw Object.assign(new Error('full-context-window-insufficient'), {
+        code: 'full-context-window-insufficient',
+        requiredTokens: actual, availableTokens: effectiveBudget,
+        excessTokens: actual - effectiveBudget,
+      });
+    }
+  }
   const budgetTrace = applyFinalPromptBudget(messages, tools, input.maxPromptTokens, protectedIds, protectedMessages);
   const skillConflict = budgetTrace.conflicts.find((conflict) => conflict.id === 'Skill 指令');
   if (skillConflict) throw new SkillContextConflictError(skillConflict.overBy);
@@ -461,6 +582,7 @@ const PLATFORM_PADDING_SEGMENTS: string[] = [
 
 ## 输出边界
 - 顶层字段顺序固定为 plan → memory_delta → story_index_seed → prose；prose 必须是最后一个字段
+- Keep thought, next_plan, and delta_summary concise (one or two sentences each); leave unchanged arrays empty and do not repeat prose or expand reasoning before prose.
 - delta_summary 只能复述最终正文已经向玩家揭示的变化，禁止写内部 plan、尚未发生的结果或 NPC 私有知识
 - story_index_seed.branches 只能写玩家基于当前输入与最终正文可立即采取的动作；禁止替玩家决定结果，禁止泄露内部 plan、未来事实或 NPC 私有知识
 - plan.roadmap.unresolved_hooks 只能写玩家已知且尚未解决的线索；active_foreshadowing 中的幕后规划不得直接泄露给玩家

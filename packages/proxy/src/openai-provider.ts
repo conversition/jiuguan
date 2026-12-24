@@ -89,10 +89,10 @@ export function createOpenAIProviderController(
 
     async complete(request, ctx) {
       const activeClient = client;
-      return activeClient.complete(request, ctx.signal, ctx.maxTransportAttempts === undefined && ctx.runId === undefined
+      return activeClient.complete(request, ctx.signal, ctx.maxTransportAttempts === undefined && ctx.runId === undefined && ctx.transportTimeoutMs === undefined
         ? undefined
         : { ...(ctx.maxTransportAttempts === undefined ? {} : { maxTransportAttempts: ctx.maxTransportAttempts }),
-            ...(ctx.runId === undefined ? {} : { runId: ctx.runId }) });
+            ...(ctx.runId === undefined ? {} : { runId: ctx.runId }), ...(ctx.transportTimeoutMs === undefined ? {} : { transportTimeoutMs: ctx.transportTimeoutMs }) });
     },
 
     async stream(request, sink, ctx) {
@@ -117,10 +117,11 @@ export function createOpenAIProviderController(
           });
         },
         ctx.signal,
-        ctx.maxTransportAttempts === undefined && ctx.runId === undefined
+        ctx.maxTransportAttempts === undefined && ctx.runId === undefined && ctx.transportTimeoutMs === undefined
           ? undefined
           : { ...(ctx.maxTransportAttempts === undefined ? {} : { maxTransportAttempts: ctx.maxTransportAttempts }),
-              ...(ctx.runId === undefined ? {} : { runId: ctx.runId }) },
+              ...(ctx.runId === undefined ? {} : { runId: ctx.runId }),
+              ...(ctx.transportTimeoutMs === undefined ? {} : { transportTimeoutMs: ctx.transportTimeoutMs }) },
       );
     },
 

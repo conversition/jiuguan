@@ -1,0 +1,37 @@
+.sh-dialog[open] {
+  display:flex;flex-direction:column;width:min(950px,95vw);max-width:95vw;
+  max-height:90dvh;margin:auto;background:var(--bg-card);color:var(--ink-1);
+  padding:0;border:1px solid var(--border);border-radius:12px;overflow:hidden;
+  box-shadow:0 18px 64px #0004;text-align:left;box-sizing:border-box;
+}
+.sh-dialog::backdrop {background:#10152288;}
+.sh-dialog :is(header,footer) {display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:space-between;padding:14px 20px;}
+.sh-dialog header {border-bottom:1px solid var(--border);}
+.sh-dialog h2 {margin:4px 0 0;font-size:1.13rem;}
+.sh-dialog footer {border-top:1px solid var(--border);}
+.sh-body {min-height:0;overflow:auto;overflow-wrap:anywhere;padding:14px 20px;scrollbar-width:thin;}
+.sh-body p,.sh-body pre,.sh-body blockquote {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:14px;margin:5px 0 12px;}
+.sh-body blockquote {max-height:130px;overflow:auto;border-left:3px solid var(--accent);background:var(--bg-elev);padding:8px 12px;}
+.sh-body small,.sh-dialog footer small {color:var(--ink-2);}
+.sh-columns {display:grid;grid-template-columns:minmax(160px,30%) minmax(0,1fr);gap:18px;align-items:start;}
+.sh-list {max-height:46vh;overflow:auto;scrollbar-width:thin;border:1px solid var(--border);border-radius:8px;}
+.sh-list>div {padding-left:8px;display:flex;align-items:center;border-bottom:1px solid var(--border);}
+.sh-list>div:last-child {border:0;}
+.sh-list>div[data-selected=true] {background:color-mix(in srgb,var(--accent) 12%,transparent);}
+.sh-list button {display:block;flex:1;text-align:left;white-space:normal;min-width:0;border:none;background:transparent;padding:10px;}
+.sh-list button small {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.sh-list input[type=checkbox] {flex:none;width:16px;height:16px;accent-color:var(--accent);}
+.sh-source {min-width:0;}
+.sh-range {display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:10px 0;}
+.sh-range label,.sh-range select {display:block;min-width:0;width:100%;box-sizing:border-box;}
+.sh-range select {margin-top:4px;}
+.sh-alert {padding:10px;border-left:3px solid var(--accent);background:color-mix(in srgb,var(--accent) 9%,transparent);}
+.sh-line {padding:10px 0;border-top:1px solid var(--border);}
+.sh-line small {font-variant-numeric:tabular-nums;}
+@media(max-width:680px) {
+  .sh-dialog :is(header,footer),.sh-body {padding:10px 12px;}
+  .sh-columns {grid-template-columns:minmax(0,1fr);gap:10px;}
+  .sh-list {max-height:23vh;}
+  .sh-dialog footer small {display:none;}
+}
+.sh-dialog .sh-mapping {display:block;min-width:0;width:auto;margin:0;padding:0;border:0;}

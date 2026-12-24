@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { types as nodeTypes } from 'node:util';
 import { SCHEMA_VERSION } from './schema.ts';
+import { VOICE_INTENT_OUTBOX_SQL } from './voice-intent-outbox.ts';
 import {
   SESSION_CLAIM_AUTHORITY_COLUMNS,
 } from './session-snapshot.ts';
@@ -9,6 +10,8 @@ import {
   SESSION_DIRECTOR_STORAGE_REQUIRED_COLUMNS,
   SESSION_STORAGE_PREDECESSOR_VERSION,
   SESSION_V16_STORAGE_REQUIRED_COLUMNS,
+  SESSION_V17_PREDECESSOR_VERSION,
+  SESSION_VOICE_INTENT_COLUMNS,
 } from './session-storage-contract.ts';
 
 export const SESSION_AUTHORITY_TABLE = 'session_authority';
@@ -133,6 +136,7 @@ export function inspectSessionPredecessorV16Storage(db: DatabaseSync): void {
   if (persistentSchemaObject(db, SESSION_AUTHORITY_TABLE)) {
     throw new Error('session-predecessor-authority-object-invalid');
   }
+  if (persistentSchemaObject(db, 'voice_intent_outbox')) throw new Error('session-predecessor-voice-object-invalid');
   const authorityTrigger = db.prepare(
     `SELECT 1 AS ok FROM sqlite_master
      WHERE type='trigger'
@@ -171,7 +175,35 @@ function trackedTables(
     requireTrackedColumns(db, table, columns);
     output.push(Object.freeze([table, columns] as const));
   }
+  const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+  if (version >= 18 || tableExists(db, 'voice_intent_outbox')) {
+    if (!tableExists(db, 'voice_intent_outbox')) throw new Error('session-authority-source-table-missing:voice_intent_outbox');
+    requireTrackedColumns(db, 'voice_intent_outbox', SESSION_VOICE_INTENT_COLUMNS);
+    const table = persistentSchemaObject(db, 'voice_intent_outbox');
+    const index = persistentSchemaObject(db, 'idx_voice_intent_owner_position');
+    const [tableSql, indexSql] = VOICE_INTENT_OUTBOX_SQL.split(';').map(sql => normalizeSql(sql)).filter(Boolean);
+    if (!table || table.type !== 'table' || normalizeSql(table.sql) !== tableSql
+      || !index || index.type !== 'index' || normalizeSql(index.sql) !== indexSql)
+      throw new Error('session-authority-voice-schema-invalid');
+    output.push(Object.freeze(['voice_intent_outbox', SESSION_VOICE_INTENT_COLUMNS] as const));
+  }
   return Object.freeze(output);
+}
+
+/** v17 is authoritative: validate before any baseline DDL and reject a
+ * pre-existing v18 table rather than accepting an incomplete migration. */
+export function inspectSessionPredecessorV17Storage(db: DatabaseSync): void {
+  if (Number(db.prepare('PRAGMA user_version').get()?.user_version) !== SESSION_V17_PREDECESSOR_VERSION)
+    throw new Error('session-predecessor-schema-version-invalid');
+  if (persistentSchemaObject(db, 'voice_intent_outbox')) throw new Error('session-predecessor-voice-object-invalid');
+  inspectSessionAuthoritySchema(db);
+}
+
+/** Called only within the Session owner's schema migration transaction. */
+export function installVoiceIntentAuthority(db: DatabaseSync): void {
+  if (!db.isTransaction || !tableExists(db, 'voice_intent_outbox')) throw new Error('voice-intent-migration-invalid');
+  rebuildSessionAuthorityTriggers(db);
+  inspectSessionAuthoritySchema(db);
 }
 
 function triggerName(table: string, operation: AuthorityOperation): string {

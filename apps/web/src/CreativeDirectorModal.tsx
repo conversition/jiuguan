@@ -1,5 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
+import './director-review.css';
 import { authFetch } from './authClient.ts';
+import { DirectorRequestError, readDirectorResponse } from './directorRequest.ts';
+import { createPendingCommandKeys, screenplayOriginFor, verifiedScreenplayLink, type ScreenplayLink } from './background-creation-client.ts';
 import type { TextSelection } from './hooks/useTextSelectionDirector.ts';
 import { renderDirectorGraphic } from '../../../packages/core/public/director-board-render.ts';
 
@@ -18,12 +21,25 @@ type Board = { schemaVersion: 'director-visual-board-v1'; planId: string; planDi
   sourceSnapshotRef: string; adaptationBranchId: string; shots: Shot[] };
 type Artifact = { id: string; kind: string; digest: string; state: string; payload: unknown };
 type Creative = { session: { id: string; revision: number; activeRevision: number; status: string; adaptationBranchId: string };
+  screenplayLink?: ScreenplayLink | null;
   continuityStatus: 'current' | 'needs-review'; continuityContexts: { parentSessionId: string; parentRevision: number; accepted: { intent: string } }[];
   version: { source: { sourceSnapshotRef: string; firstRound: number; lastRound: number; messages: { ref: string; content: string }[] };
     continuity?: { parentSessionId: string; parentRevision: number; accepted: { intent: string } };
     material: { boundary: string; boundaryReason: string; assertions: { statement: string; epistemicStatus: string; evidenceRefs: string[] }[];
       protectedRefs: string[]; unknowns: string[] } }; artifacts: Artifact[] };
 const key = () => `web-${crypto.randomUUID()}`;
+const creativeBackgroundKeys = createPendingCommandKeys();
+
+// Only an open editor with unsaved work may ask before leaving the page.
+function useGuardedReturn(dirty:boolean,onClose:()=>void) {
+  useEffect(()=>{
+    if(!dirty)return;
+    const beforeUnload=(event:BeforeUnloadEvent)=>{event.preventDefault();event.returnValue=true;};
+    window.addEventListener('beforeunload',beforeUnload);
+    return ()=>window.removeEventListener('beforeunload',beforeUnload);
+  },[dirty]);
+  return ()=>{if(!dirty||window.confirm('还有未保存的修改。放弃这些修改并返回吗？'))onClose();};
+}
 
 function SceneGraphic({ shot, progress, blind = false }: { shot: Pick<Shot, 'geometry' | 'figures'>; progress: number; blind?: boolean }) {
   return <div role="img" aria-label={blind ? '候选片段画面' : '空间、人物位置和运动方向'}
@@ -42,6 +58,7 @@ function BoardReview({ collection, creativeId, boardId, onClose, onDone }: {
   const [intentExposure, setIntentExposure] = useState<'none' | 'seen' | 'unknown'>('unknown');
   const [blindId, setBlindId] = useState(''), [note, setNote] = useState(''), [error, setError] = useState('');
   const [time, setTime] = useState(0), [playing, setPlaying] = useState(false), [busy, setBusy] = useState(false);
+  const leave = useGuardedReturn(!!note.trim(),onClose);
   const generation = useRef(0);
   const item = `${collection}/${encodeURIComponent(creativeId)}`;
   async function loadBoard(): Promise<BlindBoard> {
@@ -128,7 +145,7 @@ function BoardReview({ collection, creativeId, boardId, onClose, onDone }: {
   }
   const plan = comparison?.artifacts.find(item => item.kind === 'plan' && item.state === 'current')?.payload as Plan | undefined;
   return <div className="director-modal" role="dialog" aria-modal="true" aria-label="画板观察"><div className="director-panel creative-director-panel">
-    <div className="director-head"><h2>{blindId ? '对照材料与意图' : '先观察画板'}</h2><button onClick={onClose} disabled={busy}>返回</button></div>
+    <div className="director-head"><h2>{blindId ? '对照材料与意图' : '先观察画板'}</h2><button onClick={leave} disabled={busy}>返回</button></div>
     <p>身份、事前接触和观看均由观察者自报；独立性与盲法尚未核验。无音频，时长为估算。</p>
     {error && <p className="director-error" role="alert">{error}</p>}
     <label>观察者署名 <input value={observer} disabled={!!blindId || busy} onChange={e => setObserver(e.target.value)} /></label>
@@ -156,6 +173,7 @@ function BlindComparison({ plan, busy, error, onClose, onRecorded, onSubmit }: {
     && t.comparisonSamples.some(s => s.axis === d.axis && s.sourceRef === d.sourceRef))).slice(0, 2);
   const [axis, setAxis] = useState(0), [slot, setSlot] = useState(0), [time, setTime] = useState(0), [playing, setPlaying] = useState(false);
   const [observer, setObserver] = useState(''), [notes, setNotes] = useState<Record<string, string>>({});
+  const leave = useGuardedReturn(Object.values(notes).some(value=>!!value.trim()),onClose);
   const samples = plan.treatments[order[slot]!]!.comparisonSamples;
   const sample = Array.isArray(samples) ? samples.find(item => item.axis === axes[axis]?.axis && item.sourceRef === axes[axis]?.sourceRef) : undefined;
   useEffect(() => {
@@ -168,7 +186,7 @@ function BlindComparison({ plan, busy, error, onClose, onRecorded, onSubmit }: {
   }, [playing, sample]);
   if (!sample || axes.length !== 2) return <div className="director-modal"><div className="director-panel creative-director-panel"><p>缺少可比较片段</p><button onClick={onClose}>返回</button></div></div>;
   return <div className="director-modal" role="dialog" aria-modal="true" aria-label="候选片段盲看"><div className="director-panel creative-director-panel">
-    <div className="director-head"><h2>候选片段盲看</h2><button onClick={onClose} disabled={busy}>返回方案</button></div>
+    <div className="director-head"><h2>候选片段盲看</h2><button onClick={leave} disabled={busy}>返回方案</button></div>
     <p>先比较画面，记录你观察到的区别。方案说明暂时隐藏；观察者身份和独立性由本人填写，尚未核验。</p>
     {error && <p role="alert" className="director-error">{error}</p>}
     <div className="director-bar">{axes.map((item, index) => <button key={item.axis} onClick={() => { setPlaying(false); setTime(0); setAxis(index); }}>比较 {index + 1}</button>)}
@@ -193,11 +211,15 @@ function PlanEditor({ plan, busy, error, adviceSummary, feedbackSummary, compari
   const [knowledge, setKnowledge] = useState(() => plan.audienceKnowledge.join('\n'));
   const [transitions, setTransitions] = useState(() => plan.transitions.join('\n'));
   const [rules, setRules] = useState(() => plan.visualPerformanceRules.join('\n'));
+  const dirty = !!reason.trim() || space !== plan.space.join('\n') || knowledge !== plan.audienceKnowledge.join('\n')
+    || transitions !== plan.transitions.join('\n') || rules !== plan.visualPerformanceRules.join('\n')
+    || JSON.stringify(draft) !== JSON.stringify(plan);
+  const leave = useGuardedReturn(dirty,onClose);
   const change = (edit: (value: Plan) => void) => setDraft(previous => { const next = structuredClone(previous); edit(next); return next; });
   const lines = (value: string) => value.split('\n').map(line => line.trim()).filter(Boolean);
   return <div className="director-modal" role="dialog" aria-modal="true" aria-label="编辑创作计划"><div className="director-panel creative-director-panel creative-editor">
-    <div className="director-head"><h2>编辑创作计划</h2><button disabled={busy} onClick={onClose}>返回</button></div>
-    <p>保存会建立新版本，当前画板和观察记录将变为历史。</p>
+    <div className="director-head"><h2>编辑创作计划</h2><button disabled={busy} onClick={leave}>返回</button></div>
+    <p>{dirty&&<strong>尚未保存 · </strong>}保存会建立新版本，当前画板和观察记录将变为历史。</p>
     {adviceSummary && <p>待采纳建议：{adviceSummary}。请将希望采纳的内容写入计划。</p>}
     {feedbackSummary && <p>依据观察：{feedbackSummary}。请修改已选方案意图或选择另一方案。</p>}
     {comparing && <p>请根据比较结果改选另一方案并复核镜头；保存表示已复核镜头适配所选方案，比较记录保留在历史版本。</p>}
@@ -283,12 +305,29 @@ function PlanEditor({ plan, busy, error, adviceSummary, feedbackSummary, compari
   </div></div>;
 }
 
-export function CreativeDirectorModal({ sessionId, selection, onClose }: {
-  sessionId: string; selection: TextSelection; onClose(): void;
+export function CreativeDirectorModal({ sessionId, selection, onClose, initialCreativeId, onViewScreenplay }: {
+  sessionId: string; selection: TextSelection; onClose(): void; initialCreativeId?: string;
+  onViewScreenplay?: (link: ScreenplayLink) => void;
 }) {
-  const [creative, setCreative] = useState<Creative | null>(null);
+  const [creative, updateCreative] = useState<Creative | null>(null);
+  function setCreative(next: Creative | null, expectedId?: string) {
+    updateCreative(previous => {
+      if (expectedId && previous?.session.id !== expectedId) return previous;
+      // Command responses can omit the link. Only keep it for this exact
+      // project, never across opening another ID or creating a later scene.
+      if (next && previous?.session.id === next.session.id && next.screenplayLink === undefined) {
+        return { ...next, screenplayLink: previous.screenplayLink };
+      }
+      return next;
+    });
+  }
+  const screenplayLink = creative && verifiedScreenplayLink(creative.screenplayLink, creative.session.id);
+  const [unlinkedId, setUnlinkedId] = useState<string>();
+  const fromSelection = !!selection.text.trim();
+  const firstRound = fromSelection ? selection.round : creative?.version.source.firstRound ?? 0;
+  const lastRound = fromSelection ? selection.round : creative?.version.source.lastRound ?? 0;
   const [resumeId, setResumeId] = useState('');
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(Boolean(initialCreativeId));
   const [error, setError] = useState('');
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -337,17 +376,43 @@ export function CreativeDirectorModal({ sessionId, selection, onClose }: {
     frame = requestAnimationFrame(tick);
     return () => { cancelAnimationFrame(frame); last.current = null; };
   }, [playing, duration]);
-  async function request(path: string, body?: unknown): Promise<Creative> {
-    const response = await authFetch(path, body === undefined ? undefined : { method: 'POST',
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    if (!response.ok) {
-      const body: unknown = await response.json().catch(() => null);
-      const code = body && typeof body === 'object' && 'error' in body && typeof body.error === 'string'
-        && /^director-[a-z-]+$/u.test(body.error) ? body.error : '';
-      throw new Error(`请求失败（${response.status}${code ? `，${code}` : ''}）`);
-    }
-    return await response.json() as Creative;
+  async function request(path: string, body?: unknown, signal?: AbortSignal): Promise<Creative> {
+    const init: RequestInit = body === undefined
+      ? (signal ? { signal } : {})
+      : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), ...(signal ? { signal } : {}) };
+    const response = await authFetch(path, init);
+    return readDirectorResponse<Creative>(response);
   }
+  useEffect(() => {
+    if (!initialCreativeId) return;
+    let active = true;
+    const controller = new AbortController();
+    void request(`${collection}/${encodeURIComponent(initialCreativeId)}`, undefined, controller.signal).then(value => {
+      if (active) { setCreative(value); setResumeId(value.session.id); }
+    }).catch(cause => {
+      if (active && (cause as { name?: string }).name !== 'AbortError') {
+        setError(cause instanceof Error ? cause.message : '无法读取该创作任务');
+      }
+    }).finally(() => { if (active) setBusy(false); });
+    return () => { active = false; controller.abort(); };
+  }, [collection, initialCreativeId]);
+  useEffect(() => {
+    if (!creative || creative.session.status !== 'running') return;
+    let active = true;
+    const controller = new AbortController();
+    const timer = window.setInterval(() => {
+      void request(`${collection}/${encodeURIComponent(creative.session.id)}`, undefined, controller.signal).then(value => {
+        if (active && value.session.id === creative.session.id) setCreative(value, creative.session.id);
+      }).catch(cause => {
+        if (!active || (cause as { name?: string }).name === 'AbortError') return;
+        setError(cause instanceof Error ? cause.message : '创作状态暂时不可用，请稍后刷新');
+        if (cause instanceof DirectorRequestError && cause.stopPolling) {
+          active = false; clearInterval(timer); setPlaying(false); setCreative(null, creative.session.id);
+        }
+      });
+    }, 1500);
+    return () => { active = false; controller.abort(); clearInterval(timer); };
+  }, [collection, creative?.session.id, creative?.session.status]);
   async function execute(work: () => Promise<Creative>, refreshOnFailure = false) {
     setBusy(true); setError(''); setPlaying(false);
     try { const next = await work();
@@ -356,7 +421,8 @@ export function CreativeDirectorModal({ sessionId, selection, onClose }: {
       }
       setCreative(next); setResumeId(next.session.id); setTime(0); return true; }
     catch (cause) {
-      if (refreshOnFailure && creative) {
+      // Do not remount an in-progress editor with a different server revision.
+      if (refreshOnFailure && creative && !editing && !blind) {
         try {
           const latest = await request(`${collection}/${encodeURIComponent(creative.session.id)}`);
           if (latest.session.id !== creative.session.id || latest.session.activeRevision !== creative.session.activeRevision) {
@@ -367,7 +433,8 @@ export function CreativeDirectorModal({ sessionId, selection, onClose }: {
           setCreative(null); setRevealed(false); setEditing(false); setBlind(false); setAdviceForEdit(null); setComparisonForEdit(null); setTime(0);
         }
       }
-      setError(cause instanceof Error ? cause.message : '请求失败'); return false;
+      const message = cause instanceof Error ? cause.message : '请求失败';
+      setError(editing||blind ? message+' 当前修改仍在，返回前请先保留需要的内容。' : message); return false;
     }
     finally { setBusy(false); }
   }
@@ -405,9 +472,18 @@ export function CreativeDirectorModal({ sessionId, selection, onClose }: {
     }, 2000);
     return () => { stopped = true; clearInterval(timer); };
   }, [playing, creative?.session.id, creative?.session.activeRevision, planArtifact?.digest, previewArtifact?.id]);
-  const command = (operation: string, extra: Record<string, unknown> = {}) => execute(() => request(`${collection}/${encodeURIComponent(creative!.session.id)}`, {
-    operation, expectedRevision: creative!.session.revision, operationKey: key(), ...extra,
-  }), true);
+  const command = (operation: string, extra: Record<string, unknown> = {}) => execute(async () => {
+    const current = creative!;
+    const path = `${collection}/${encodeURIComponent(current.session.id)}`;
+    const background = ['review-material', 'generate-plan', 'consult-plan', 'observe-board-model', 'observe-comparison-model'].includes(operation);
+    if (!background) return request(path, { ...extra, operation, expectedRevision: current.session.revision, operationKey: key() });
+    return creativeBackgroundKeys({ sessionId, creativeId: current.session.id, revision: current.session.revision, operation, payload: extra }, async operationKey => {
+      const value = await request(`${path}/background`, { ...extra, operation, expectedRevision: current.session.revision, operationKey });
+      if (value.session?.id !== current.session.id || !['running', 'paused'].includes(value.session.status))
+        throw new Error('创作任务响应无法确认');
+      return value;
+    });
+  }, true);
   const reviews = creative?.artifacts.filter(item => item.kind === 'review' && item.state === 'current') ?? [];
   const needsReview = creative?.continuityStatus === 'needs-review';
   const sceneAcceptance = reviews.find(item => { const value = item.payload as { schemaVersion?: string; planId?: string; boardId?: string };
@@ -480,15 +556,32 @@ export function CreativeDirectorModal({ sessionId, selection, onClose }: {
     onSubmit={(observer, order, observations) => execute(() => request(`${collection}/${encodeURIComponent(creative.session.id)}`, {
       operation: 'record-comparison', expectedRevision: creative.session.revision, operationKey: key(), observer, order, observations,
     }), true)} />;
+  const fromRound = creative?.version.source.firstRound ?? selection.round;
+  const toRound = creative?.version.source.lastRound ?? selection.round;
   return <div className="director-modal" role="dialog" aria-modal="true" aria-label="改编创作">
-    <div className="director-panel creative-director-panel">
-      <div className="director-head"><div><h2>改编创作</h2><p>已提交的第 {creative?.version.source.firstRound ?? selection.round}–{creative?.version.source.lastRound ?? selection.round} 轮 · 时间为估算值</p></div>
-        <button className="op-btn" onClick={onClose} disabled={busy} aria-label="关闭">✕</button></div>
+    <div className="director-panel creative-director-panel dr-creative">
+      <div className="director-head"><div><h2>改编创作</h2>
+        {(creative || fromSelection) && <p className="director-source">第 {fromRound}{fromRound!==toRound?'–'+toRound:''} 轮 · 时间为估算值</p>}
+        {creative && screenplayOriginFor(selection) && <p className="director-source" title={selection.text}>新建时读取第 {selection.round} 轮全文，按选区关联剧本 · {selection.text.slice(0, 40)}{selection.text.length > 40 ? '…' : ''}</p>}
+      </div>
+        <button className="op-btn" onClick={onClose} aria-label="最小化">—</button></div>
+      {fromSelection&&!creative&&<div className="dr-before">
+        <h3>新建改编 · 第 {selection.round} 轮</h3>
+        <blockquote>{selection.text}</blockquote>
+        <p>{screenplayOriginFor(selection)?'按整轮设计两种演法，核对走位和动作后可回填到原幕。':'此选段无法定位到已提交的正文，建立的改编不能直接回填。'}</p>
+      </div>}
       <div className="director-bar">
-        <button disabled={busy || selection.round < 1} onClick={() => void execute(() => request(collection, {
-          requestKey: key(), firstRound: selection.round, lastRound: selection.round,
-          policy: { allowL2: false, approvedL3Digests: [] },
-        }))}>新建创作</button>
+        <button className={creative?'':'dr-primary'} disabled={busy || firstRound < 1} onClick={() => void execute(async () => {
+          const screenplayOrigin = screenplayOriginFor(selection);
+          const created = await request(collection, {
+            requestKey: key(), firstRound, lastRound, screenplayOrigin,
+            policy: { allowL2: false, approvedL3Digests: [] },
+          });
+          const link = screenplayOrigin && verifiedScreenplayLink(created.screenplayLink, created.session.id, screenplayOrigin.messageId);
+          setUnlinkedId(screenplayOrigin && !link ? created.session.id : undefined);
+          return { ...created, screenplayLink: link };
+        })}>{fromSelection ? '新建创作' : '按当前轮次新建'}</button>
+        {!plan && screenplayLink && onViewScreenplay && <button disabled={busy} onClick={() => onViewScreenplay(screenplayLink)}>回剧本查看</button>}
         <input aria-label="创作会话 ID" placeholder="创作会话 ID" value={resumeId} onChange={e => setResumeId(e.target.value)} />
         <button disabled={busy || !resumeId.trim()} onClick={() => void execute(() => request(`${collection}/${encodeURIComponent(resumeId.trim())}`))}>打开</button>
         <button disabled={busy || !creative || needsReview || !!plan || creative.session.status !== 'paused'} onClick={() => void command('review-material')}>核对材料</button>
@@ -501,8 +594,19 @@ export function CreativeDirectorModal({ sessionId, selection, onClose }: {
         <button disabled={busy || !plan || !revealed || creative?.session.status !== 'paused'} onClick={() => { setPlaying(false); setAdviceForEdit(null); setFeedbackForEdit(null); setComparisonForEdit(null); setEditing(true); }}>编辑计划</button>
         <button disabled={busy || !creative} onClick={() => void execute(() => request(`${collection}/${encodeURIComponent(creative!.session.id)}`))}>刷新</button>
       </div>
+      {creative && !screenplayLink && (unlinkedId === creative.session.id || !!plan) && <p className="director-warn" role="status">此创作没有可用的原幕关联，无法直接回填。可从已提交的正文选段新建改编。</p>}
+      {creative && plan && screenplayLink && onViewScreenplay && <div className="director-bar dr-links">
+        <div>
+          <strong>第 {creative.version.source.firstRound} 幕 · 改编 v{creative.session.activeRevision}</strong>
+          <small>{plan.shots.length} 镜 · {plan.actionUnits.length} 个动作</small>
+        </div>
+        <button disabled={busy||needsReview||creative.session.status==='running'} className="dr-primary"
+          onClick={()=>onViewScreenplay(screenplayLink)}>回填走位与动作到剧本</button>
+        <small>{needsReview?'请先复核上游改编。':revealed?'在原幕核对段落与镜头，再确认是否采用。':'回填会显示选定方案。需要盲看时请先查看候选片段。'}</small>
+      </div>}
       {error && <p className="director-error" role="alert">{error}</p>}
-      {creative && <p>创作版本 {creative.session.activeRevision} · {creative.session.status}</p>}
+      {creative && <p role="status">创作版本 {creative.session.activeRevision} · {creative.session.status==='paused'?'可继续操作':
+        creative.session.status==='running'?'生成中':creative.session.status}</p>}
       {creative?.version.continuity && <section><h3>前场改编</h3>{creative.continuityContexts.map(item =>
         <p key={`${item.parentSessionId}-${item.parentRevision}`}>来自 {item.parentSessionId} 的版本 {item.parentRevision}；已采纳意图：{item.accepted.intent}。</p>)}
         {needsReview && <><p role="alert">上游已变更，本场产物待复核，生成和导出已停止。</p>

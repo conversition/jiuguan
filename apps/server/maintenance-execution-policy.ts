@@ -33,10 +33,12 @@ const POLICY: Readonly<Record<MaintenanceTaskKind, MaintenanceExecutionPolicy>> 
     maxEvidenceReads: 1, maxSteps: 3, maxModelCalls: 4, maxToolCalls: 3,
   }),
   npc_state: Object.freeze({
-    maxEvidenceReads: 2, maxSteps: 4, maxModelCalls: 5, maxToolCalls: 4,
+    // Two evidence reads, a terminal proposal, and two protocol corrections.
+    maxEvidenceReads: 2, maxSteps: 5, maxModelCalls: 6, maxToolCalls: 5,
   }),
   worldbook_repair: Object.freeze({
-    maxEvidenceReads: 2, maxSteps: 4, maxModelCalls: 5, maxToolCalls: 4,
+    // Two evidence reads, a terminal proposal and two bounded corrections.
+    maxEvidenceReads: 2, maxSteps: 5, maxModelCalls: 6, maxToolCalls: 5,
   }),
 });
 

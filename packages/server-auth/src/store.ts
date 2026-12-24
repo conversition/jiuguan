@@ -1518,7 +1518,7 @@ export class AuthStore {
         if (pairing.consumedAt !== null) {
           throw new AuthStorageError('pairing-unavailable', '配对已被兑换');
         }
-        if (pairing.expiresAt <= now) {
+        if (Date.parse(pairing.expiresAt) <= Date.parse(now)) {
           throw new AuthStorageError('pairing-unavailable', '配对已过期');
         }
         if (pairing.attemptsRemaining <= 0) {

@@ -12,12 +12,6 @@ import {
 } from '../../packages/harness/src/budget-profile-adapter.ts';
 import type { AgentBudgetProfileInput } from '../../packages/agent-policy/src/budget-profile.ts';
 import type { HarnessClock, HarnessModel, HarnessResult } from '../../packages/harness/src/types.ts';
-import { withProviderWorkSettlement } from '../../packages/proxy/public/provider-runtime.ts';
-import {
-  bindMaintenanceAgentLoopLifecycle, issueMaintenanceAgentLoopExecutionContext,
-  revokeMaintenanceAgentLoopExecutionContext, sameMaintenanceAgentLoopClaim,
-  type MaintenanceAgentLoopExecutionPort,
-} from './agent-loop-maintenance-lifecycle.ts';
 import {
   MaintenanceDisabledError,
   MaintenanceJobManager,
@@ -29,12 +23,6 @@ import { maintenanceProposalAutoApplyEligible } from './maintenance-auto-apply-p
 export { maintenanceProposalAutoApplyEligible } from './maintenance-auto-apply-policy.ts';
 import { MaintenanceToolRegistry } from './maintenance-tool-registry.ts';
 import { maintenanceExecutionPolicy } from './maintenance-execution-policy.ts';
-import {
-  agentLoopMaintenanceProductionDispatcherRequiresAgentLoopPort,
-  isAgentLoopMaintenanceProductionDispatcherForManager,
-  isAgentLoopMaintenanceProductionDispatcherForAgentLoopPort,
-  type AgentLoopMaintenanceProductionDispatcher,
-} from './agent-loop-maintenance-production-dispatcher.ts';
 import type { MaintenanceMemorySkillProposalProof } from './skill-hub/maintenance-memory-proposal-proof.ts';
 import type { MaintenanceSummarySkillProposalProof } from './skill-hub/maintenance-summary-proposal-proof.ts';
 import type { MaintenanceArcSkillProposalProof } from './skill-hub/maintenance-arc-proposal-proof.ts';
@@ -113,13 +101,6 @@ export interface MaintenanceRuntimeObservation {
 
 export interface MaintenanceHarnessServiceOptions {
   readonly manager: MaintenanceJobManager;
-  /**
-   * Exact same-Manager dispatcher used by the one production drain pump.
-   * Omission exists only for historical/internal harness fixtures.
-   */
-  readonly productionDispatcher?: AgentLoopMaintenanceProductionDispatcher;
-  /** Internal opt-in lifecycle seam only; production composition does not supply an AL driver yet. */
-  readonly agentLoop?: MaintenanceAgentLoopExecutionPort;
   readonly loadSnapshot: (
     sessionId: string,
     taskKind: MaintenanceTaskKind,
@@ -257,7 +238,7 @@ export function maintenanceSystemPrompt(taskKind: MaintenanceTaskKind): string {
     branch_index: '{"version":"arc-maintenance-proposal-v1","sessionId":"...","sourceRevision":"sha256:...","actions":[{"kind":"set_status","arcId":"arc:sha256:...","status":"open|closed|dormant","sourceRefs":["msg:1"]}]}',
     rolling_summary: '{"summary":"...","throughRound":0}',
     npc_state: '{"version":"npc-maintenance-proposal-v1","sessionId":"...","sourceRevision":"sha256:...","entries":[{"kind":"belief","characterId":"...","field":"...","value":"...","status":"pending","confidence":"medium","effectiveRound":1,"expectedEntityVersion":0,"sourceRefs":["msg:1"]}]}',
-    worldbook_repair: '{"version":"worldbook-repair-proposal-v1","sessionId":"...","file":"<逐字复制 evidence.worldbook.file>","expectedRevision":"<逐字复制 evidence.worldbook.expectedRevision>","evidenceSetDigest":"<逐字复制 evidence.worldbook.evidenceSetDigest>","changes":[{"entryUid":"<从 evidence.worldbook.entries 选一个 uid>","expectedEntryDigest":"<逐字复制该条目的 digest>","reasonCode":"resolve-conflict|clarify-scope|disable-stale-entry","patch":{"content":"新的条目正文","enabled":true,"name":"条目名","key":["触发词"]}}]}',
+    worldbook_repair: '{"version":"worldbook-repair-proposal-v1","sessionId":"...","file":"<从 evidence.worldbook 选择文件>","changes":[{"entryUid":"<从 evidence.worldbook.entries 选一个 uid>","reasonCode":"resolve-conflict|clarify-scope|disable-stale-entry","patch":{"content":"新的条目正文","enabled":true,"name":"条目名","key":["触发词"]}}]}',
   };
   const domainRules: Readonly<Record<MaintenanceTaskKind, readonly string[]>> = {
     memory_consolidation: [
@@ -294,11 +275,10 @@ export function maintenanceSystemPrompt(taskKind: MaintenanceTaskKind): string {
       'userMessage.evidence.npcContext.characterCandidates 只提供未促升候选的键、名字提示、轮次和缺少的字段名；它不是事实值，也不授权创建 characterId。只能在有直接消息证据时为已注册人物提交 identity_resolution，不能猜测绑定。',
       '补全知识边界时要区分 knowledge（已知）、belief（相信/猜测）和 secret（知道但隐瞒）；目标用 goal；人物关系用 relationship。所有条目仍要绑定当前 characterId、entityVersion 和允许的 msg:* 引用。',
       'field 必须写标准字段名：status（状态/处境）、location（位置）、action（当前行动）、condition（身体）、mental_state（心理与认知）、items（持有物）、goal（目标）、appearance（外观）；同一概念复用同一字段以覆盖更新，不得用同义写法新增字段（角色卡专属变量除外，按其原名书写）。',
-      '若逐条检查全部 npcCompletionTargets 后，完整可见消息仍没有任何可安全提交的事实，调用 complete_npc_state_noop；reasonCode 固定为 no-applicable-evidence，examinedCharacterIds 必须覆盖 proposalContext.completionTargetIds，evidenceSetDigest 必须逐字复制。该终止不会写人物业务状态。',
+      '若逐条检查全部 npcCompletionTargets 后，完整可见消息仍没有任何可安全提交的事实，调用 complete_npc_state_noop；reasonCode 固定为 no-applicable-evidence，examinedCharacterIds 必须覆盖 proposalContext.completionTargetIds。证据摘要由服务端绑定。该终止不会写人物业务状态。',
     ],
     worldbook_repair: [
-      '世界书修正专用：evidence.worldbook 是本轮唯一的可改目标文件与条目白名单，file / expectedRevision / evidenceSetDigest 必须逐字复制，不得自行编造。',
-      'entryUid 与 expectedEntryDigest 只能取自 evidence.worldbook.entries；条目不在列表里、或 digest 不一致的修改一律会被拒绝。',
+      '世界书修正专用：evidence.worldbook 是本轮可改目标文件与条目白名单，file 与 entryUid 必须从中选择；版本和摘要由服务端绑定并检查。',
       'patch 只允许改这四个字段：content（条目正文）、enabled（是否启用）、name（条目名）、key（触发词数组）；不得增删条目、不得改条目顺序、不得改其它字段。',
       'reasonCode 只能取 resolve-conflict（两处设定互相矛盾时统一）、clarify-scope（边界含糊时收紧）、disable-stale-entry（已过时的条目停用）。',
       '一次最多改 16 个条目，单条 content 不超过 16000 字。改动必须由 recentHistory 或 get_worldbook 的读取结果直接支持；没有确凿冲突就不要提。只在确有需要时提交，不做风格润色或措辞偏好式改写。',
@@ -371,7 +351,6 @@ type MaintenanceStopReason = 'cancelled' | 'foreground-preempted' | 'lease-lost'
 
 export class MaintenanceHarnessService {
   readonly #manager: MaintenanceJobManager;
-  readonly #productionDispatcher?: AgentLoopMaintenanceProductionDispatcher;
   readonly #owner: string;
   readonly #clock: HarnessClock;
   readonly #leaseMs: number;
@@ -387,39 +366,11 @@ export class MaintenanceHarnessService {
   readonly #inFlight = new Set<Promise<PublicMaintenanceJob | null>>();
   readonly #inFlightByRunId = new Map<string, Promise<PublicMaintenanceJob | null>>();
   readonly #inFlightSessionIds = new Map<string, string>();
-  readonly #agentLoop?: MaintenanceAgentLoopExecutionPort;
   #shuttingDown = false;
   #closePromise?: Promise<void>;
 
   constructor(private readonly options: MaintenanceHarnessServiceOptions) {
     this.#manager = options.manager;
-    if (options.productionDispatcher !== undefined) {
-      if (!isAgentLoopMaintenanceProductionDispatcherForManager(
-        options.productionDispatcher,
-        options.manager,
-      )) throw new Error('maintenance-production-dispatcher-invalid');
-    }
-    let agentLoop: MaintenanceAgentLoopExecutionPort | undefined;
-    if (options.agentLoop) {
-      if (typeof options.agentLoop.execute !== 'function' || !options.agentLoop.store
-        || (options.agentLoop.canClaim !== undefined && typeof options.agentLoop.canClaim !== 'function')) {
-        throw new Error('maintenance-agent-loop-port-invalid');
-      }
-      agentLoop = Object.freeze({ store: options.agentLoop.store, execute: options.agentLoop.execute,
-        ...(options.agentLoop.canClaim === undefined ? {} : { canClaim: options.agentLoop.canClaim }) });
-    }
-    if (options.productionDispatcher !== undefined
-      && agentLoopMaintenanceProductionDispatcherRequiresAgentLoopPort(options.productionDispatcher)) {
-      if (!options.agentLoop || !isAgentLoopMaintenanceProductionDispatcherForAgentLoopPort(
-        options.productionDispatcher,
-        options.agentLoop,
-      )) throw new Error('maintenance-production-dispatcher-agent-loop-port-invalid');
-      // The isolated Canary dispatcher is branded to this exact Runtime port.
-      // Retain that identity instead of replacing it with the historical seam copy.
-      agentLoop = options.agentLoop;
-    }
-    this.#productionDispatcher = options.productionDispatcher;
-    this.#agentLoop = agentLoop;
     this.#owner = options.ownerInstanceId ?? `maintenance_${randomUUID()}`;
     this.#clock = options.clock ?? { nowMs: () => Date.now() };
     this.#leaseMs = options.leaseMs ?? 30_000;
@@ -537,22 +488,6 @@ export class MaintenanceHarnessService {
     return this.#trackExecution((onClaim) => this.#drainOne(onClaim));
   }
 
-  /** Explicit host-only target. No route selector, automatic scan or second production executor. */
-  runAgentLoop(runId: string): Promise<PublicMaintenanceJob | null> {
-    // A dispatcher-bound exact port has one production entrance: drainOne()
-    // performs the routed Manager claim and hands that already-claimed record
-    // to the same port.  The historical targeted seam must not bypass its
-    // durable route state or ControlStore fences.
-    if (this.#shuttingDown || !this.#agentLoop
-      || (this.#productionDispatcher
-        && agentLoopMaintenanceProductionDispatcherRequiresAgentLoopPort(
-          this.#productionDispatcher,
-        ))
-      || this.options.admissionOpen?.() === false) return Promise.resolve(null);
-    const port = this.#agentLoop;
-    return this.#trackExecution((onClaim) => this.#runAgentLoop(runId, port, onClaim));
-  }
-
   #trackExecution(run: (onClaim: (runId: string, sessionId: string) => void) => Promise<PublicMaintenanceJob | null>): Promise<PublicMaintenanceJob | null> {
     let claimedRunId: string | null = null;
     let resolve!: (job: PublicMaintenanceJob | null) => void, reject!: (error: unknown) => void;
@@ -609,73 +544,6 @@ export class MaintenanceHarnessService {
     controller.abort();
   }
 
-  #agentLoopCanClaim(runId: string, port: MaintenanceAgentLoopExecutionPort,
-    candidate?: Readonly<{ sessionId: string; taskKind: MaintenanceTaskKind }>): boolean {
-    const job = this.#manager.get(runId);
-    if (!job || job.status !== 'queued' || job.taskKind !== 'rolling_summary'
-      || this.#manager.readExecution(runId) !== null
-      || (candidate && (job.sessionId !== candidate.sessionId || job.taskKind !== candidate.taskKind))) return false;
-    if (port.canClaim === undefined) return true;
-    try {
-      const allowed: unknown = port.canClaim(Object.freeze({ ...job }));
-      if (allowed !== null && typeof allowed === 'object') {
-        try { void Promise.prototype.then.call(allowed, () => {}, () => {}); }
-        catch { /* Refuse non-native thenables without invoking their code. */ }
-      }
-      return allowed === true;
-    } catch { return false; }
-  }
-
-  async #runAgentLoop(runId: string, port: MaintenanceAgentLoopExecutionPort,
-    onClaim: (runId: string, sessionId: string) => void): Promise<PublicMaintenanceJob | null> {
-    if (!this.#manager.globalEnabled() || !this.#agentLoopCanClaim(runId, port)) return null;
-    const claimed = this.#manager.claimNext(this.#owner, this.#leaseMs,
-      (sessionId, taskKind) => !this.options.foregroundActive(sessionId) && this.#postTurnGraceElapsed(sessionId)
-        && this.#executionAllowed(sessionId, taskKind) && this.#manager.settings(sessionId).effectiveEnabled
-        && this.#agentLoopCanClaim(runId, port, { sessionId, taskKind }),
-      { executorRoute: 'agent-loop', runId });
-    if (!claimed) return null;
-    return this.#runClaimedAgentLoop(claimed, port, onClaim);
-  }
-
-  async #runClaimedAgentLoop(claimed: MaintenanceExecutionRecord,
-    port: MaintenanceAgentLoopExecutionPort,
-    onClaim?: (runId: string, sessionId: string) => void): Promise<PublicMaintenanceJob | null> {
-    const execution = Object.freeze({ ...claimed, job: Object.freeze({ ...claimed.job }) });
-    const { job } = execution;
-    onClaim?.(job.runId, job.sessionId);
-    let binding: ReturnType<typeof bindMaintenanceAgentLoopLifecycle> | undefined;
-    const lifetime = this.#beginExecution(execution, () => binding?.renew(this.#leaseMs));
-    let errorCode = 'maintenance-agent-loop-binding-rejected';
-    try {
-      binding = bindMaintenanceAgentLoopLifecycle({ store: port.store, execution, ownerId: this.#owner,
-        nowMs: () => this.#clock.nowMs(), readExecution: () => this.#manager.readExecution(job.runId) });
-      if (!this.#executionAllowed(job.sessionId, job.taskKind)) throw new Error('execution-disabled');
-      errorCode = 'maintenance-agent-loop-execution-failed';
-      // Reuse the Registry's nested host physical-work scope. Logical abort must not let deletion
-      // or close race a late Provider/Observed tail; no second Provider scheduler is created.
-      const context = issueMaintenanceAgentLoopExecutionContext({ store: port.store, execution,
-        taskId: binding.taskId, ownerId: this.#owner, signal: lifetime.controller.signal, lifecycleBinding: binding });
-      try { await withProviderWorkSettlement(async () => { await port.execute(context); }); }
-      finally { revokeMaintenanceAgentLoopExecutionContext(context); }
-      // No Verify/completion gate is bound in this slice. A model final or callback return is not success.
-      errorCode = 'maintenance-agent-loop-completion-unbound';
-    } catch { /* Fixed diagnostics only; never expose host/Provider text or retry this claim. */ }
-    try {
-      const current = this.#manager.readExecution(job.runId);
-      if (!current || !sameMaintenanceAgentLoopClaim(execution, current)) return this.#manager.get(job.runId);
-      // Preserve actual usage and the durable reservation before revoking the AL projection.
-      // Expired/stolen/fenced AL records are never re-claimed just to manufacture cleanup authority.
-      try { binding?.fence(); } catch { /* Manager terminal state and actual host readbacks remain mandatory fences. */ }
-      const stop = current.cancelRequestedAt !== undefined ? 'cancelled' : this.#stopReasons.get(job.runId);
-      return this.#manager.complete({ runId: job.runId, owner: this.#owner, expectedExecutorRoute: 'agent-loop',
-        status: stop === 'cancelled' ? 'cancelled' : stop === 'foreground-preempted' ? 'stale' : 'failed',
-        ...(stop === 'cancelled' || stop === 'foreground-preempted' ? {} : {
-          errorCode: stop ? `maintenance-${stop}` : errorCode,
-        }) });
-    } finally { lifetime.finish(); }
-  }
-
   async #drainOne(onClaim?: (runId: string, sessionId: string) => void): Promise<PublicMaintenanceJob | null> {
     if (!this.#manager.globalEnabled()) return null;
     const canClaim = (sessionId: string, taskKind: MaintenanceTaskKind): boolean =>
@@ -683,17 +551,8 @@ export class MaintenanceHarnessService {
         && this.#postTurnGraceElapsed(sessionId)
         && this.#executionAllowed(sessionId, taskKind)
         && this.#manager.settings(sessionId).effectiveEnabled;
-    // A configured dispatcher is exclusive. null/throw remains fail-closed and
-    // must never retry through claimNext or another routed selector.
-    const execution = this.#productionDispatcher
-      ? this.#productionDispatcher.claimNext(this.#owner, this.#leaseMs, canClaim)
-      : this.#manager.claimNext(this.#owner, this.#leaseMs, canClaim);
+    const execution = this.#manager.claimNext(this.#owner, this.#leaseMs, canClaim);
     if (!execution) return null;
-    if (execution.executorRoute === 'agent-loop') {
-      const port = this.#agentLoop;
-      if (!port) throw new Error('maintenance-production-dispatcher-agent-loop-port-invalid');
-      return this.#runClaimedAgentLoop(execution, port, onClaim);
-    }
     if (execution.executorRoute !== 'legacy') {
       throw new Error('maintenance-production-dispatcher-route-unsupported');
     }
@@ -825,11 +684,8 @@ export class MaintenanceHarnessService {
           userMessage: snapshot.userMessage,
           seededState: structuredClone(snapshot.state),
           signal: controller.signal,
-          // One bounded correction is enough once dynamic tool schemas expose the
-          // exact legal ids/revisions. A second rejection is a protocol failure,
-          // not a reason to burn the whole step/model budget and mislabel it as
-          // maintenance-budget-step-exhausted.
-          maxInvalidModelSteps: 1,
+          // Both lanes may correct two rejected outputs within the existing shared budget.
+          maxInvalidModelSteps: job.taskKind === 'npc_state' || job.taskKind === 'worldbook_repair' ? 2 : 1,
           // propose_* already validates and stores one typed proposal. Requiring a
           // second model-only final call can discard a legal proposal at the exact
           // model-call boundary (R164); successful proposal execution is terminal.

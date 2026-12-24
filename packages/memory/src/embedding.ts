@@ -8,11 +8,17 @@ import { dirname, resolve } from 'node:path';
 
 export interface EmbeddingProvider {
   readonly name: string;
+  /** Concrete model + inference settings, distinct from the family shown in logs. */
+  readonly modelId?: string;
   readonly dims: number;
   /** 单文本向量 */
   embed(text: string): Promise<number[]>;
   /** 批量向量（向量化管线用） */
   embedBatch(texts: string[]): Promise<number[][]>;
+}
+
+export function embeddingModelKey(provider: Pick<EmbeddingProvider, 'name' | 'modelId' | 'dims'>): string {
+  return `${provider.modelId ?? provider.name}:${provider.dims}`;
 }
 
 /** 与 pg-vector.ts 同一套约定：从 cwd 向上找 pnpm-workspace.yaml 得到仓库根。 */
@@ -40,6 +46,7 @@ export class HashEmbeddingProvider implements EmbeddingProvider {
   private cache = new Map<string, number[]>();
 
   constructor(private ngram = 2) {}
+  get modelId(): string { return `hash-ngram:${this.ngram}`; }
 
   embed(text: string): Promise<number[]> {
     const cached = this.cache.get(text);
@@ -68,6 +75,7 @@ export class HashEmbeddingProvider implements EmbeddingProvider {
 /** 本地 bge 中文模型（transformers.js / ONNX）——真实语义 embedding */
 export class TransformersEmbeddingProvider implements EmbeddingProvider {
   readonly name = 'bge';
+  get modelId(): string { return `bge:${this.modelName}:q8:mean:l2`; }
   readonly dims: number;
   private pipe: FeatureExtractionPipeline | null = null;
   private pipePromise: Promise<FeatureExtractionPipeline> | null = null;

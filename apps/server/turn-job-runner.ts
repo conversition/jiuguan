@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { DeepseekRmbBudgetError } from './deepseek-rmb-budget.ts';
+import { ProviderContentFilteredError } from '../../packages/proxy/public/client.ts';
+import { ProviderRegistryError } from '../../packages/proxy/public/provider-runtime.ts';
 import type { PublicTurnJob } from '../../packages/mobile-contracts/src/index.ts';
 import {
   DEFAULT_TURN_JOB_HEARTBEAT_MS,
@@ -22,6 +25,10 @@ export interface TurnJobExecutionContext {
   emitDelta(delta: string): void;
   /** 最终会话事务前调用；取消先到会抛冲突，栅栏先到后迟到取消不再 abort。 */
   acquireCommitFence(): TurnJobExecutionRecord;
+  checkpoint(binding: { round: number; sourceRevision: string; promptDigest: string; providerId: string; modelId: string; branchId?: string }): {
+    save(fragment: string): void;
+    read(): { sequence: number; fragment: string; digest: string; expiresAt: string } | null;
+  };
 }
 
 export interface TurnJobRunOutcome<T = unknown> {
@@ -51,17 +58,121 @@ function abortError(): Error {
   return error;
 }
 
+/** A closed diagnostic vocabulary; do not inspect upstream messages, causes or stacks. */
+function failureDiagnostic(error: unknown): string {
+  try {
+    if (error instanceof TypeError) return 'runtime-type-error';
+    if (error instanceof ReferenceError) return 'runtime-reference-error';
+    if (error instanceof SyntaxError) return 'runtime-syntax-error';
+    if (error instanceof RangeError) return 'runtime-range-error';
+    if (error instanceof Error) return 'runtime-error';
+    return 'non-error-thrown';
+  } catch { return 'diagnostic-unavailable'; }
+}
+
+/**
+ * 这些码属于「配置/环境」问题：原样重试会得到完全相同的结果。
+ * 用途是让日志与调用方都不要把用户推进「再点一次」的死循环。
+ * 与 apps/web/src/App.tsx 的 NON_RETRYABLE_FAILURE_CODES 保持一致。
+ */
+export const NON_RETRYABLE_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'provider_not_configured',
+  'provider_authentication_failed',
+  'provider_route_not_found',
+  'provider_unavailable',
+  'provider_capability_unavailable',
+  'provider_content_policy_rejected',
+  'learning_event_identity_conflict',
+  'provider_request_invalid',
+  'context_compiler_provider_request_invalid',
+  'full_context_modality_unsupported',
+  'model_profile_invalid',
+  'context_capsule_invalid',
+  'context_capsule_budget_exceeded',
+  'context_compiler_repair_budget_unavailable',
+  'context_compiler_repair_exhausted',
+  'context_compiler_repair_no_progress',
+  'preset_snapshot_invalid',
+  'preset_invalid',
+  'turn_operation_config_invalid',
+  'skill_context_conflict',
+  'full_context_window_insufficient',
+  'schema_repair_reserve_insufficient',
+  'worldbook_preparation_lane_closed',
+  'worldbook_context_review_required',
+  'deepseek_rmb_budget_exhausted',
+  'deepseek_rmb_reconciliation_required',
+  'game_turn_budget_exhausted',
+]);
+
+/**
+ * 本地断言的 message 是**代码里写死的受控词表**（不是上游返回），因此例外地允许按前缀归类。
+ *
+ * 上游 message 永远不看：它可能夹带 prompt / 凭据 / 正文。
+ * 需要这一层的理由：这些断言抛的是没有 `code` 的普通 Error，原本一律落到
+ * `generation_failed`，界面提示「请重试」——但它们是配置类错误，原样重试必然同样失败。
+ * 顺序有意义：先匹配更具体的前缀（预算类），再落到该族的通用码。
+ */
+const LOCAL_ASSERTION_FAILURE_PREFIXES: ReadonlyArray<readonly [string, string]> = [
+  ['context-capsule-output-budget-exceeded', 'context_capsule_budget_exceeded'],
+  ['context-capsule-structured-budget-exceeded', 'context_capsule_budget_exceeded'],
+  ['context-capsule-rendered-budget-exceeded', 'context_capsule_budget_exceeded'],
+  // 循环的三种收尾：都已试到底，原样重试不会改变结果。
+  ['context-compiler-repair-budget-unavailable', 'context_compiler_repair_budget_unavailable'],
+  ['context-compiler-repair-exhausted', 'context_compiler_repair_exhausted'],
+  ['context-compiler-repair-no-progress', 'context_compiler_repair_no_progress'],
+  ['model-profile-', 'model_profile_invalid'],
+  ['context-capsule-', 'context_capsule_invalid'],
+  ['effective-preset-', 'preset_snapshot_invalid'],
+  ['preset-', 'preset_invalid'],
+];
+
+function localAssertionFailureCode(error: unknown): string | undefined {
+  const message = error instanceof Error ? error.message : '';
+  if (!message || message.length > 120) return undefined;
+  for (const [prefix, code] of LOCAL_ASSERTION_FAILURE_PREFIXES) {
+    if (message.startsWith(prefix)) return code;
+  }
+  return undefined;
+}
+
 /**
  * 任务表只能保存可公开、可重试判断的稳定类别。ProviderRegistryError 的 code
  * 可以跨边界，插件/上游 message、响应体和凭据一律不得进入持久任务记录。
  */
 function publicFailureCode(error: unknown, leaseLost: boolean): string {
   if (leaseLost) return 'execution_lease_lost';
+  if (error instanceof ProviderContentFilteredError) return 'provider_content_policy_rejected';
+  if (error instanceof ProviderRegistryError && error.code === 'provider-failed'
+    && error.diagnosticCode === 'provider-request-invalid' && error.requestFailureReason === 'content-policy')
+    return 'provider_content_policy_rejected';
+  if (error instanceof ProviderRegistryError && error.code === 'provider-failed'
+    && error.diagnosticCode === 'provider-request-invalid' && error.upstreamStatus === 404) return 'provider_route_not_found';
+  if (error instanceof DeepseekRmbBudgetError) {
+    if (error.code === 'deepseek-rmb-budget-exhausted') return 'deepseek_rmb_budget_exhausted';
+    if (error.code === 'deepseek-rmb-reconciliation-required') return 'deepseek_rmb_reconciliation_required';
+  }
   const code = error && typeof error === 'object' && 'code' in error
     ? (error as { code?: unknown }).code
     : undefined;
   switch (code) {
-    case 'provider-failed': return 'provider_failed';
+    case 'learning-event-identity-conflict': return 'learning_event_identity_conflict';
+    case 'provider-failed': {
+      // Registry diagnostics are a closed vocabulary. Never stringify an
+      // adapter error or inspect its message/cause to determine public output.
+      let diagnostic: unknown;
+      try { diagnostic = (error as { diagnosticCode?: unknown }).diagnosticCode; } catch { /* unavailable */ }
+      switch (diagnostic) {
+        case 'provider-timeout': return 'provider_timeout';
+        case 'provider-rate-limited': return 'provider_rate_limited';
+        case 'provider-upstream-unavailable': return 'provider_upstream_unavailable';
+        case 'provider-request-invalid': return 'provider_request_invalid';
+        case 'provider-authentication-failed': return 'provider_authentication_failed';
+        default: return 'provider_failed';
+      }
+    }
+    case 'provider-stream-empty-terminal':
+    case 'provider-reply-empty-terminal': return 'provider_stream_empty_terminal';
     case 'not-configured': return 'provider_not_configured';
     case 'not-found': return 'provider_unavailable';
     case 'capability-disabled':
@@ -69,8 +180,26 @@ function publicFailureCode(error: unknown, leaseLost: boolean): string {
     case 'invocation-forced': return 'provider_reloaded';
     case 'invocation-aborted': return 'provider_interrupted';
     case 'skill-context-conflict': return 'skill_context_conflict';
+    case 'full-context-window-insufficient': return 'full_context_window_insufficient';
+    case 'full-context-source-stale':
+    case 'full-context-preset-source-stale':
+    case 'full-context-style-source-stale':
+    case 'full-context-skill-source-stale':
+    case 'full-context-provider-binding-stale':
+    case 'full-context-receipt-stale': return 'full_context_source_stale';
+    case 'full-context-modality-unsupported': return 'full_context_modality_unsupported';
+    case 'full-context-source-selection-failed': return 'full_context_source_selection_failed';
+    case 'worldbook-preparation-incomplete': return 'worldbook_preparation_incomplete';
+    case 'worldbook-context-review-required': return 'worldbook_context_review_required';
+    case 'worldbook-preparation-rate-limited': return 'worldbook_preparation_rate_limited';
+    case 'worldbook-preparation-reconciliation-pending': return 'worldbook_preparation_reconciliation_pending';
+    case 'worldbook-preparation-output-length': return 'worldbook_preparation_output_length';
+    case 'worldbook-preparation-lane-closed': return 'worldbook_preparation_lane_closed';
+    case 'worldbook-preparation-provider-503': return 'worldbook_preparation_provider_503';
     case 'context-compiler-failed': return 'context_compiler_failed';
+    case 'context-compiler-wall-budget-exhausted': return 'context_compiler_wall_budget_exhausted';
     case 'context-compiler-provider-request-invalid': return 'context_compiler_provider_request_invalid';
+    case 'turn-operation-usage-exceeded': return 'turn_operation_usage_exceeded';
     case 'schema-repair-reserve-insufficient': return 'schema_repair_reserve_insufficient';
     case 'game-turn-output-invalid': {
       // Only the host's closed reason vocabulary may become a public failure.
@@ -79,6 +208,8 @@ function publicFailureCode(error: unknown, leaseLost: boolean): string {
       try { reason = (error as { reason?: unknown }).reason; } catch { /* unknown classification */ }
       switch (reason) {
         case 'missing-tool': return 'game_turn_tool_missing';
+        case 'output-limit-no-payload': return 'game_turn_output_limit_no_payload';
+        case 'segmented-recovery-failed': return 'game_turn_segmented_recovery_failed';
         case 'parse-rejected': return 'game_turn_json_invalid';
         case 'schema-invalid': return 'game_turn_schema_invalid';
         case 'schema-repair-unavailable': return 'game_turn_schema_repair_unavailable';
@@ -96,6 +227,11 @@ function publicFailureCode(error: unknown, leaseLost: boolean): string {
             case 'schema-repair-schema-invalid': return 'game_turn_repair_schema_invalid';
             case 'schema-repair-evidence-storage-failed': return 'game_turn_repair_evidence_storage_failed';
             case 'schema-repair-source-stale': return 'game_turn_repair_source_stale';
+            case 'schema-repair-admission-unavailable': return 'game_turn_repair_admission_unavailable';
+            case 'schema-repair-authorization-denied': return 'game_turn_repair_authorization_denied';
+            case 'schema-repair-aborted': return 'game_turn_repair_aborted';
+            case 'schema-repair-deadline-exceeded': return 'game_turn_repair_deadline_exceeded';
+            case 'schema-repair-budget-insufficient': return 'game_turn_repair_budget_insufficient';
             default: return 'game_turn_schema_repair_failed';
           }
         }
@@ -109,7 +245,7 @@ function publicFailureCode(error: unknown, leaseLost: boolean): string {
     case 'style-package-canary-budget-exhausted': return 'skill_package_budget_exhausted';
     case 'style-package-shadow-output-invalid': return 'skill_package_shadow_output_invalid';
     case 'style-package-shadow-budget-exhausted': return 'skill_package_shadow_budget_exhausted';
-    default: return 'generation_failed';
+    default: return localAssertionFailureCode(error) ?? 'generation_failed';
   }
 }
 
@@ -221,12 +357,27 @@ export class TurnJobRunner<T = unknown> {
     leaseLost: () => boolean,
   ): Promise<TurnJobRunOutcome<T>> {
     const runId = record.job.runId;
+    let checkpointCreated = false;
     try {
       const result = await executor({
         runId,
         signal: controller.signal,
         record,
         acquireCommitFence: () => this.manager.acquireCommitFence(runId, this.#ownerInstanceId),
+        checkpoint: (source) => {
+          if (checkpointCreated) throw new Error('turn-checkpoint-already-bound');
+          if (record.job.round !== undefined && source.round !== record.job.round) throw new Error('turn-checkpoint-round-mismatch');
+          checkpointCreated = true;
+          const binding = Object.freeze({ ...source, runId, sessionId: record.job.sessionId, ownerInstanceId: this.#ownerInstanceId });
+          let sequence = 0;
+          return Object.freeze({
+            save: (fragment: string) => {
+              this.manager.saveCheckpoint(binding, { sequence: sequence + 1, fragment, ttlMs: 60 * 60 * 1000 });
+              sequence++;
+            },
+            read: () => this.manager.readCheckpoint(binding),
+          });
+        },
         emitDelta: (delta) => {
           if (typeof delta !== 'string' || delta.length === 0) return;
           for (const subscriber of [...subscribers]) {
@@ -247,19 +398,18 @@ export class TurnJobRunner<T = unknown> {
       }
       const cancelled = latest.cancelRequestedAt !== undefined;
       const failureCode = cancelled ? undefined : publicFailureCode(error, leaseLost());
-      // 观测缺口：publicFailureCode 会把未映射的异常折叠成 generation_failed，
-      // 且本 catch 原先不记录 error 本体，导致「本地 300ms 失败、零 Provider 调用」
-      // 这类问题完全无迹可查。这里只记稳定身份与截断后的 message（不落 prompt/正文），
-      // 走 stderr，不进任何业务库。
-      if (!cancelled && failureCode === 'generation_failed') {
-        const name = error && typeof error === 'object' && 'name' in error
-          ? String((error as { name?: unknown }).name) : typeof error;
-        const message = error instanceof Error ? error.message : String(error ?? '');
-        // `game-turn-output-invalid` collapses every schema rejection into one message; the
-        // structured reason is the only thing that says which area of the reply was rejected.
-        const reason = error && typeof error === 'object' && 'reason' in error
-          ? String((error as { reason?: unknown }).reason).slice(0, 120) : '';
-        console.error('[turn-failure]', runId, name, message.slice(0, 300), reason ? `reason=${reason}` : '');
+      // Provider and model exceptions can embed prompts, credentials or response
+      // text even when truncated. Log only the closed public classification.
+      if (!cancelled) {
+        // retryable 直接写进日志：排查时最常问的第一句就是「这个错再点一次有用吗」。
+        const retryable = failureCode ? !NON_RETRYABLE_FAILURE_CODES.has(failureCode) : true;
+        if (failureCode === 'generation_failed')
+          console.error('[turn-failure]', runId, failureCode, `diagnostic=${failureDiagnostic(error)}`, `retryable=${retryable}`);
+        else if (error instanceof ProviderRegistryError && error.upstreamStatus !== undefined)
+          console.error('[turn-failure]', runId, failureCode, `upstreamStatus=${error.upstreamStatus}`,
+            ...(error.requestFailureReason ? [`requestFailureReason=${error.requestFailureReason}`] : []),
+            `retryable=${retryable}`);
+        else console.error('[turn-failure]', runId, failureCode, `retryable=${retryable}`);
       }
       const terminal = this.manager.transition({
         runId,

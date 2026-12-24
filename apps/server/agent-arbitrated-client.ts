@@ -13,6 +13,7 @@ import type { ChatCompletionClient } from '../../packages/proxy/public/client.ts
 import { arbitrateChatClient } from './provider-arbitration-client.ts';
 import type { ModelEntryKind } from './provider-arbitration.ts';
 import type { ProviderArbitrationRuntime } from './provider-arbitration-runtime.ts';
+import { turnProviderCooldown } from './turn-provider-cooldown.ts';
 
 export interface AgentSelectionIdentity {
   readonly providerId: string;
@@ -30,7 +31,7 @@ export function arbitratedAgentClient(
     // 缺身份时 fail closed：用假 providerId 组键会让队列分叉，比直接不启动更糟。
     throw new Error('agent-arbitration-identity-unavailable');
   }
-  return arbitrateChatClient(client, {
+  const arbitrated = arbitrateChatClient(client, {
     entryKind,
     site: {
       providerId: selection.providerId,
@@ -40,6 +41,23 @@ export function arbitratedAgentClient(
     ...(runtime === undefined ? {} : { runtime }),
     ...(beforeDispatch === undefined ? {} : { beforeDispatch }),
   });
+  const guarded = async <T>(runId: string | undefined, signal: AbortSignal | undefined,
+    deadlineAt: string | undefined, invoke: () => Promise<T>): Promise<T> => {
+    const waiting = turnProviderCooldown.wait(runId, selection.providerId, selection.model, signal, deadlineAt);
+    if (waiting) await waiting;
+    try { return await invoke(); }
+    catch (error) {
+      if (!signal?.aborted) turnProviderCooldown.record(runId, selection.providerId, selection.model, error);
+      throw error;
+    }
+  };
+  return {
+    ...arbitrated,
+    complete: (request, signal, call) => guarded(call?.parentRunId ?? call?.runId, signal, call?.deadlineAt,
+      () => arbitrated.complete(request, signal, call)),
+    stream: (request, onDelta, onToolArg, signal, call) => guarded(call?.parentRunId ?? call?.runId, signal, call?.deadlineAt,
+      () => arbitrated.stream(request, onDelta, onToolArg, signal, call)),
+  };
 }
 
 /**

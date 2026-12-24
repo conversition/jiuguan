@@ -4,11 +4,6 @@
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { agentClosureDigest, agentClosureTimestamp, agentClosureToken } from '../../packages/agent-closure/index.ts';
-import { normalizeAgentLoopActionObject } from './agent-loop-action-receipt.ts';
-import { AGENT_LOOP_SUMMARY_WRITE_ORIGIN_PREFIX, AGENT_LOOP_SUMMARY_WRITE_ORIGIN_RECORD_VERSION,
-    createAgentLoopSummaryWriteOriginRecord, parseAgentLoopSummaryWriteOrigin, parseAgentLoopSummaryWriteOriginRecord,
-    type AgentLoopSummaryWriteOrigin, type AgentLoopSummaryWriteOriginRecord } from './agent-loop-summary-write-origin.ts';
-export { AGENT_LOOP_SUMMARY_WRITE_ORIGIN_PREFIX } from './agent-loop-summary-write-origin.ts';
 
 export const SUMMARY_WRITE_RECEIPT_PREFIX = 'maintenance_summary_write_receipt:';
 export const SUMMARY_WRITE_READBACK_VERSION = 'maintenance-summary-readback-v1';
@@ -161,7 +156,7 @@ export class MaintenanceSummaryWriteReceipts {
     constructor(private readonly memory: { db: DatabaseSync; transaction<T>(work: () => T): T },
         private readonly ports: {
             readonly sessionId: string;
-            readonly readOperation: (runId: string) => { status: string; operationDigest: string; agentLoopOriginDigest?: string } | null;
+            readonly readOperation: (runId: string) => { status: string; operationDigest: string } | null;
             readonly readProjection: (expected: SummaryWriteIntent) => SummaryWriteProjection | null;
             readonly now: () => string;
         }) { }
@@ -169,11 +164,6 @@ export class MaintenanceSummaryWriteReceipts {
     #key(runId: string): string {
         if (!/^mjob_[a-f0-9]{32}$/u.test(runId)) throw new Error('summary-write-run-id-invalid');
         return `${SUMMARY_WRITE_RECEIPT_PREFIX}${runId}`;
-    }
-
-    #originKey(runId: string): string {
-        this.#key(runId);
-        return `${AGENT_LOOP_SUMMARY_WRITE_ORIGIN_PREFIX}${runId}`;
     }
 
     #read(runId: string): JournalRecord | null {
@@ -234,69 +224,6 @@ export class MaintenanceSummaryWriteReceipts {
             this.memory.db.exec('ROLLBACK TO summary_write_receipt; RELEASE summary_write_receipt;');
             return null;
         }
-    }
-
-    /** Mandatory AL metadata, only inside the original Summary business TX.
-     * No savepoint or swallowed failure: the original committer must propagate
-     * rejection so the business write, marker and both metadata rows roll back.
-     * This stores origin only; it neither issues an AL capability nor readback.
-     */
-    stageAgentLoop(input: Omit<SummaryWriteIntent, 'targetRevision' | 'intentDigest'>,
-        originValue: AgentLoopSummaryWriteOrigin): SummaryWriteIntent {
-        if (this.memory.db.isTransaction !== true) throw new Error('summary-write-business-transaction-required');
-        const fields = normalizeAgentLoopActionObject(input, ['intentVersion', 'runId', 'sessionId', 'sourceRevision',
-            'proposalDigest', 'committedAt', 'operationDigest', 'throughRound', 'summaryDigest', 'truthVersion', 'historyEpoch']);
-        if (Reflect.ownKeys(fields).some(key => !Object.getOwnPropertyDescriptor(fields, key)?.enumerable)) {
-            throw new Error('summary-write-agent-loop-input-invalid');
-        }
-        const origin = parseAgentLoopSummaryWriteOrigin(originValue), expected = intent(input);
-        if (expected.sessionId !== this.ports.sessionId || origin.runId !== expected.runId || origin.sessionId !== expected.sessionId
-            || origin.sourceRevision !== expected.sourceRevision || origin.proposalDigest !== expected.proposalDigest
-            || this.#read(expected.runId) || this.memory.db.prepare('SELECT 1 FROM session_control WHERE session_key=? AND control_key=?')
-                .get(this.ports.sessionId, this.#originKey(expected.runId))) throw new Error('summary-write-agent-loop-intent-conflict');
-        const operation: unknown = this.ports.readOperation(expected.runId);
-        if (operation !== null && typeof operation === 'object') {
-            try { void Promise.prototype.then.call(operation, () => undefined, () => undefined); }
-            catch { /* Never inspect or assimilate an arbitrary then property. */ }
-        }
-        const actual = normalizeAgentLoopActionObject(operation, ['status', 'operationDigest'], ['agentLoopOriginDigest']);
-        if (actual.status !== 'applied' || actual.operationDigest !== expected.operationDigest
-            || actual.agentLoopOriginDigest !== origin.originDigest) throw new Error('summary-write-agent-loop-operation-unbound');
-        const record = createAgentLoopSummaryWriteOriginRecord({ version: AGENT_LOOP_SUMMARY_WRITE_ORIGIN_RECORD_VERSION,
-            origin, intentDigest: expected.intentDigest, operationDigest: expected.operationDigest, committedAt: expected.committedAt });
-        const originJson = JSON.stringify(record), journal = journalRecord(expected, 'pending', null), journalJson = JSON.stringify(journal);
-        if (originJson.length > MAX_RECORD_CHARS || journalJson.length > MAX_RECORD_CHARS) throw new Error('summary-write-record-too-large');
-        // Both inserts are strict: no UPSERT may retrofit or replace a legacy run.
-        this.memory.db.prepare('INSERT INTO session_control(session_key,control_key,value,updated_at) VALUES(?,?,?,?)')
-            .run(this.ports.sessionId, this.#originKey(expected.runId), originJson, expected.committedAt);
-        this.memory.db.prepare('INSERT INTO session_control(session_key,control_key,value,updated_at) VALUES(?,?,?,?)')
-            .run(this.ports.sessionId, this.#key(expected.runId), journalJson, this.ports.now());
-        if (this.#read(expected.runId)?.recordDigest !== journal.recordDigest
-            || this.readAgentLoopOriginInTransaction(expected.runId)?.recordDigest !== record.recordDigest) {
-            throw new Error('summary-write-agent-loop-storage-mismatch');
-        }
-        FRESH.set(expected, this);
-        return expected;
-    }
-
-    /** Immutable origin read only. Rollback/invalidation remains authoritative
-     * in the original operation/journal reader, not a mutable second state row.
-     * Missing evidence is never reconstructed from current Summary or old JSON.
-     */
-    readAgentLoopOriginInTransaction(runId: string): AgentLoopSummaryWriteOriginRecord | null {
-        if (this.memory.db.isTransaction !== true) throw new Error('summary-readback-transaction-required');
-        const row = this.memory.db.prepare('SELECT value FROM session_control WHERE session_key=? AND control_key=?')
-            .get(this.ports.sessionId, this.#originKey(runId)) as { value: string } | undefined;
-        if (!row) return null;
-        if (typeof row.value !== 'string' || row.value.length > MAX_RECORD_CHARS) throw new Error('summary-write-agent-loop-record-invalid');
-        const record = parseAgentLoopSummaryWriteOriginRecord(JSON.parse(row.value)), journal = this.#read(runId);
-        if (record.origin.runId !== runId || record.origin.sessionId !== this.ports.sessionId
-            || JSON.stringify(record) !== row.value || !journal || record.intentDigest !== journal.intent.intentDigest
-            || record.operationDigest !== journal.intent.operationDigest || record.committedAt !== journal.intent.committedAt
-            || record.origin.sourceRevision !== journal.intent.sourceRevision || record.origin.proposalDigest !== journal.intent.proposalDigest) {
-            throw new Error('summary-write-agent-loop-record-corrupt');
-        }
-        return record;
     }
 
     verifyFresh(expected: SummaryWriteIntent): SummaryWriteReadback {

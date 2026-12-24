@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { authFetch, eventUrl } from './authClient.ts';
+import { authFetch } from './authClient.ts';
+import { createStoryboardSubmitter } from './background-creation-client.ts';
 
 const api = async <T,>(path: string, opts?: RequestInit): Promise<T> => {
   const res = await authFetch(path, { headers: { 'Content-Type': 'application/json' }, ...opts });
@@ -47,11 +48,15 @@ export function StoryboardPanel() {
   const [stages, setStages] = useState<StageEvent[]>([]);
   const [result, setResult] = useState<RunResult | null>(null);
   const [error, setError] = useState('');
+  const [jobId, setJobId] = useState<string | null>(null);
+  const submit = React.useRef(createStoryboardSubmitter(authFetch));
   // H3 视频提示词（按需旁路：panels 回传 + scene 作对白源）
   const [vpBusy, setVpBusy] = useState(false);
   const [vpStages, setVpStages] = useState<StageEvent[]>([]);
   const [vp, setVp] = useState<VideoPromptResult | null>(null);
   const [vpError, setVpError] = useState('');
+  const [vpJobId, setVpJobId] = useState<string | null>(null);
+  const submitVideo = React.useRef(createStoryboardSubmitter(authFetch));
   const [copied, setCopied] = useState<number | null>(null);
 
   React.useEffect(() => {
@@ -64,76 +69,65 @@ export function StoryboardPanel() {
     if (!scene.trim() || busy) return;
     setBusy(true); setError(''); setResult(null); setStages([]); setVp(null); setVpStages([]); setVpError('');
     try {
-      const res = await authFetch(eventUrl('/api/storyboard/run'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({ scene: scene.trim(), shots, mode, voice: voice || undefined, workflow: workflow || undefined }),
-      });
-      if (!res.ok || !res.body) {
-        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        throw new Error(err.error ?? `HTTP ${res.status}`);
-      }
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const line of lines) {
-          const t = line.trim();
-          if (!t.startsWith('data:')) continue;
-          try {
-            const ev = JSON.parse(t.slice(5).trim()) as Record<string, unknown>;
-            if (ev.type === 'stage') setStages((s) => [...s, { label: String(ev.label ?? ''), detail: String(ev.detail ?? '') }]);
-            if (ev.type === 'done') setResult(ev as unknown as RunResult);
-            if (ev.type === 'error') setError(String(ev.message ?? '分镜执行失败'));
-          } catch { /* 忽略坏块 */ }
-        }
-      }
+      const payload = { scene: scene.trim(), shots, mode, voice: voice || undefined, workflow: workflow || undefined };
+      const job = await submit.current(payload);
+      setJobId(job.id);
+      return;
     } catch (e) { setError((e as Error).message); }
     setBusy(false);
   };
+
+  React.useEffect(() => {
+    if (!jobId) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await authFetch(`/api/storyboard/jobs/${encodeURIComponent(jobId)}`);
+        if (!res.ok) throw new Error('任务状态不可用');
+        const value = await res.json() as { job: { status: string; stages?: StageEvent[]; result?: RunResult; error?: string } };
+        if (!active) return;
+        setStages(value.job.stages ?? []);
+        if (value.job.status === 'succeeded') { setResult(value.job.result ?? null); setBusy(false); setJobId(null); }
+        else if (['failed', 'cancelled', 'interrupted'].includes(value.job.status)) {
+          setError(value.job.error ?? '任务未完成，已完成内容可在任务窗口查看'); setBusy(false); setJobId(null);
+        }
+      } catch { if (active) setError('任务状态暂不可用，请在任务窗口查看'); }
+    };
+    void poll(); const timer = window.setInterval(() => void poll(), 1500);
+    return () => { active = false; clearInterval(timer); };
+  }, [jobId]);
 
   /** H3 视频提示词：分镜完成后按需生成（panels 回传，scene 作对白提取源） */
   const runVideoPrompt = async () => {
     if (!result?.panels?.length || vpBusy) return;
     setVpBusy(true); setVpError(''); setVpStages([]); setVp(null);
     try {
-      const res = await authFetch(eventUrl('/api/storyboard/video-prompt'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({ panels: result.panels, sequenceSfx: result.sequence?.sfx, scene: scene.trim() }),
-      });
-      if (!res.ok || !res.body) {
-        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        throw new Error(err.error ?? `HTTP ${res.status}`);
-      }
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const line of lines) {
-          const t = line.trim();
-          if (!t.startsWith('data:')) continue;
-          try {
-            const ev = JSON.parse(t.slice(5).trim()) as Record<string, unknown>;
-            if (ev.type === 'stage') setVpStages((s) => [...s, { label: String(ev.label ?? ''), detail: String(ev.detail ?? '') }]);
-            if (ev.type === 'done') setVp(ev as unknown as VideoPromptResult);
-            if (ev.type === 'error') setVpError(String(ev.message ?? '视频提示词生成失败'));
-          } catch { /* 忽略坏块 */ }
-        }
-      }
+      const payload = { type: 'video-prompt', panels: result.panels, sequenceSfx: result.sequence?.sfx, scene: scene.trim() };
+      const job = await submitVideo.current(payload);
+      setVpJobId(job.id); return;
     } catch (e) { setVpError((e as Error).message); }
     setVpBusy(false);
   };
+
+  React.useEffect(() => {
+    if (!vpJobId) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await authFetch(`/api/storyboard/jobs/${encodeURIComponent(vpJobId)}`);
+        if (!res.ok) throw new Error('任务状态不可用');
+        const value = await res.json() as { job: { status: string; stages?: StageEvent[]; result?: VideoPromptResult; error?: string } };
+        if (!active) return;
+        setVpStages(value.job.stages ?? []);
+        if (value.job.status === 'succeeded') { setVp(value.job.result ?? null); setVpBusy(false); setVpJobId(null); }
+        else if (['failed', 'cancelled', 'interrupted'].includes(value.job.status)) {
+          setVpError(value.job.error ?? '视频提示词任务未完成，已完成内容保存在任务窗口'); setVpBusy(false); setVpJobId(null);
+        }
+      } catch { if (active) setVpError('任务状态暂不可用，请在任务窗口查看'); }
+    };
+    void poll(); const timer = window.setInterval(() => void poll(), 1500);
+    return () => { active = false; clearInterval(timer); };
+  }, [vpJobId]);
 
   const copyPrompt = (panel: number, text: string): void => {
     navigator.clipboard.writeText(text).then(() => {

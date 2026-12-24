@@ -5,18 +5,173 @@
  *  - 其余片段 → Shadow DOM（宿主同源，脚本剥离防 XSS）
  */
 import { INTERFACE_RULES } from './compat/interfacePolicy.ts';
+import { buildEraShimSnippet } from './compat/eraShim.ts';
 import { planResourceRewrite, planScriptDeferral, buildScriptRestoreSnippet, resolveRelativeRefs, REWRITE_REPORT_KEY } from './compat/resourceLoader.ts';
 import type { ResourceRewriteOptions, RewriteReport } from './compat/resourceLoader.ts';
 
 
-/** 清洗 HTML（宿主同源上下文用，如 Shadow DOM 片段）：去脚本/事件/js 链接，保留样式与布局标签 */
+const SAFE_SHADOW_TAGS = new Set([
+  'a', 'abbr', 'article', 'aside', 'b', 'blockquote', 'br', 'button',
+  'caption', 'cite', 'code', 'col', 'colgroup', 'dd', 'del', 'details',
+  'div', 'dl', 'dt', 'em', 'figcaption', 'figure', 'footer',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'i', 'img', 'ins',
+  'li', 'main', 'mark', 'nav', 'ol', 'p', 'pre', 'q', 'rp', 'rt', 'ruby',
+  's', 'section', 'small', 'span', 'strong', 'style', 'sub', 'summary',
+  'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'time', 'tr',
+  'u', 'ul',
+]);
+
+const SAFE_SHADOW_ATTRS = new Set([
+  'alt', 'class', 'colspan', 'dir', 'disabled', 'height', 'href', 'id',
+  'lang', 'name', 'open', 'role', 'rowspan', 'src', 'style', 'tabindex',
+  'title', 'type', 'value', 'width',
+]);
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&(colon|tab|newline|amp|lt|gt|quot|apos);/gi, (_, name: string) => {
+      switch (name.toLowerCase()) {
+        case 'colon': return ':';
+        case 'tab': return '\t';
+        case 'newline': return '\n';
+        case 'amp': return '&';
+        case 'lt': return '<';
+        case 'gt': return '>';
+        case 'quot': return '"';
+        case 'apos': return "'";
+        default: return '';
+      }
+    });
+}
+
+function escapeAttrValue(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function isSafeShadowUrl(raw: string): boolean {
+  const decoded = decodeHtmlEntities(raw).replace(/[\u0000-\u0020\u007f]+/g, '');
+  if (!decoded) return false;
+  if (decoded.startsWith('#') || decoded.startsWith('./') || decoded.startsWith('../')) return true;
+  if (decoded.startsWith('/') && !decoded.startsWith('//')) return true;
+  const lower = decoded.toLowerCase();
+  if (lower.startsWith('https://') || lower.startsWith('http://')) return true;
+  return /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=]+$/i.test(decoded);
+}
+
+export function sanitizeShadowCss(css: string): string {
+  return css
+    .replace(/<!--|-->|<\/style/gi, '')
+    .replace(/@import\b[^;]*(?:;|$)/gi, '')
+    .replace(/expression\s*\(/gi, 'blocked(')
+    .replace(/\b(behavior|-moz-binding)\s*:/gi, 'blocked:')
+    .replace(/url\(\s*(['"]?)([\s\S]*?)\1\s*\)/gi, (_, _q, inner: string) => (
+      isSafeShadowUrl(inner) ? `url("${inner.replace(/"/g, '')}")` : 'url("")'
+    ));
+}
+
+function parseTagAttributes(attrSource: string): Array<{ name: string; value: string | null }> {
+  const attrs: Array<{ name: string; value: string | null }> = [];
+  let i = 0;
+  while (i < attrSource.length) {
+    while (i < attrSource.length && /[\s/]/.test(attrSource[i])) i++;
+    if (i >= attrSource.length) break;
+    const nameStart = i;
+    while (i < attrSource.length && !/[\s=/>]/.test(attrSource[i])) i++;
+    const rawName = attrSource.slice(nameStart, i).toLowerCase();
+    if (!rawName) { i++; continue; }
+    while (i < attrSource.length && /\s/.test(attrSource[i])) i++;
+    if (attrSource[i] !== '=') {
+      attrs.push({ name: rawName, value: null });
+      continue;
+    }
+    i++;
+    while (i < attrSource.length && /\s/.test(attrSource[i])) i++;
+    let value = '';
+    const quote = attrSource[i];
+    if (quote === '"' || quote === "'") {
+      i++;
+      const valStart = i;
+      while (i < attrSource.length && attrSource[i] !== quote) i++;
+      value = attrSource.slice(valStart, i);
+      if (i < attrSource.length) i++;
+    } else {
+      const valStart = i;
+      while (i < attrSource.length && !/[\s/>]/.test(attrSource[i])) i++;
+      value = attrSource.slice(valStart, i);
+    }
+    attrs.push({ name: rawName, value });
+  }
+  return attrs;
+}
+
+function isAllowedShadowAttr(name: string): boolean {
+  if (name.startsWith('on')) return false;
+  if (SAFE_SHADOW_ATTRS.has(name)) return true;
+  return /^(?:data|aria)-[a-z0-9_-]+$/.test(name);
+}
+
+function sanitizeTagToken(rawTag: string): string {
+  const closeMatch = /^<\/\s*([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*>$/.exec(rawTag);
+  if (closeMatch) {
+    const tag = closeMatch[1].toLowerCase();
+    return SAFE_SHADOW_TAGS.has(tag) ? `</${tag}>` : '';
+  }
+  const openMatch = /^<\s*([a-zA-Z][a-zA-Z0-9-]*)([\s\S]*?)(\/?)>$/.exec(rawTag);
+  if (!openMatch) return '';
+  const tag = openMatch[1].toLowerCase();
+  if (!SAFE_SHADOW_TAGS.has(tag)) return '';
+  const safeAttrs: string[] = [];
+  for (const attr of parseTagAttributes(openMatch[2])) {
+    if (!isAllowedShadowAttr(attr.name)) continue;
+    if (attr.value === null) {
+      safeAttrs.push(attr.name);
+      continue;
+    }
+    const val = decodeHtmlEntities(attr.value);
+    if (attr.name === 'href' || attr.name === 'src') {
+      if (!isSafeShadowUrl(val)) continue;
+      safeAttrs.push(`${attr.name}="${escapeAttrValue(val.trim())}"`);
+      continue;
+    }
+    if (attr.name === 'style') {
+      safeAttrs.push(`style="${escapeAttrValue(sanitizeShadowCss(val))}"`);
+      continue;
+    }
+    safeAttrs.push(`${attr.name}="${escapeAttrValue(val)}"`);
+  }
+  const suffix = openMatch[3] === '/' ? ' /' : '';
+  return safeAttrs.length > 0 ? `<${tag} ${safeAttrs.join(' ')}${suffix}>` : `<${tag}${suffix}>`;
+}
+
+/** 清洗 HTML（宿主同源上下文用，如 Shadow DOM 片段）：白名单标签/属性与安全 URL/CSS 过滤 */
 export function sanitizeHtml(html: string): string {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<iframe[\s\S]*?<\/iframe>|<iframe\b[^>]*\/?>/gi, '')
-    .replace(/<(object|embed|applet|form)[\s\S]*?<\/\1>|<(object|embed|applet|form)\b[^>]*\/?>/gi, '')
-    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript\s*:/gi, '');
+  const withoutDangerous = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(script|svg|math|iframe|object|embed|applet|form|template|noscript|textarea|title|xmp)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>/gi, '')
+    .replace(/<\/?(?:script|svg|math|iframe|object|embed|applet|form|template|noscript|base|meta|link)\b[^>]*>/gi, '');
+
+  const styleTokens: string[] = [];
+  const withStyleTokens = withoutDangerous.replace(
+    /<style\b[^>]*>([\s\S]*?)<\/style\b[^>]*>/gi,
+    (_, css: string) => {
+      const idx = styleTokens.push(`<style>${sanitizeShadowCss(css)}</style>`) - 1;
+      return `\u0000JGSTYLE${idx}\u0000`;
+    },
+  );
+  const cleanedTags = withStyleTokens.replace(/<[^>]*>/g, (tag) => sanitizeTagToken(tag));
+  return cleanedTags.replace(/\u0000JGSTYLE(\d+)\u0000/g, (_, idx) => styleTokens[Number(idx)] ?? '');
 }
 
 /** 判断文本是否"像 HTML"：完整文档 / 含 <style> / 富标签 ≥3 个 */
@@ -264,12 +419,12 @@ export const AUTO_HEIGHT_SNIPPET = `<script>(function(){
     var w = Math.max(d ? d.scrollWidth : 0, b ? b.scrollWidth : 0, d ? d.clientWidth : 0, b ? b.clientWidth : 0);
     h = Math.ceil(h); w = Math.ceil(w);
     viewportH = Math.ceil(viewportH);
-    if ((h > 0 || w > 0) && (Math.abs(h - lastH) > 1 || Math.abs(w - lastW) > 1 || Math.abs(viewportH - lastViewportH) > 1)) {
+    if ((h > 0 || w > 0) && (Math.abs(h - lastH) > 2 || Math.abs(w - lastW) > 2 || Math.abs(viewportH - lastViewportH) > 2)) {
       lastH = h; lastW = w; lastViewportH = viewportH;
       post({ __jgfh_h: 'size', w: w, h: h, contentHeight: Math.ceil(rawH), viewportHeight: viewportH });
     }
   }
-  function deb(){ clearTimeout(t); t = setTimeout(send, 80); }
+  function deb(){ clearTimeout(t); t = setTimeout(send, 140); }
   window.addEventListener('load', send);
   window.addEventListener('resize', deb);
   if (window.ResizeObserver) {
@@ -278,7 +433,7 @@ export const AUTO_HEIGHT_SNIPPET = `<script>(function(){
     if (document.body) ro.observe(document.body);
   }
   if (window.MutationObserver) {
-    new MutationObserver(deb).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    new MutationObserver(deb).observe(document.documentElement, { subtree: true, childList: true, characterData: true });
   }
   Array.prototype.forEach.call(document.images || [], function(img){
     if (!img.complete) img.addEventListener('load', deb, { once: true });
@@ -546,10 +701,11 @@ export function buildStCompatSnippet(): string {
     if (typeof cb !== 'function') { delete jgListeners[name]; return; }
     var i = a.indexOf(cb); if (i >= 0) a.splice(i, 1);
   }
-  function jgEmit(name, payload){
+  function jgEmit(name){
+    var args = Array.prototype.slice.call(arguments, 1);
     var a = (jgListeners[name] || []).slice();
     for (var i = 0; i < a.length; i++) {
-      try { a[i](payload); } catch (e) { console.warn('[jiuguan] 事件回调异常（不影响其它订阅）：' + name); }
+      try { a[i].apply(null, args); } catch (e) { console.warn('[jiuguan] 事件回调异常（不影响其它订阅）：' + name); }
     }
   }
   // FE-04-B：事件按**用途**分流（不只是一个"字段相等就通过"的通用过滤）：
@@ -689,8 +845,52 @@ export function buildStCompatSnippet(): string {
     } catch (e) {}
     return vars;
   }
+  function isSafeVarKey(k){
+    return typeof k === 'string' && k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
+  }
+  function cloneSafeObj(val){
+    if (Array.isArray(val)) return val.map(cloneSafeObj);
+    if (!val || typeof val !== 'object') return val;
+    var out = {};
+    for (var k in val) {
+      if (Object.prototype.hasOwnProperty.call(val, k) && isSafeVarKey(k)) {
+        out[k] = cloneSafeObj(val[k]);
+      }
+    }
+    return out;
+  }
+  function deepAssignSafe(target, src){
+    if (!src || typeof src !== 'object' || Array.isArray(src)) return;
+    for (var k in src) {
+      if (!Object.prototype.hasOwnProperty.call(src, k) || !isSafeVarKey(k)) continue;
+      var v = src[k];
+      if (v && typeof v === 'object' && !Array.isArray(v) && target[k] && typeof target[k] === 'object' && !Array.isArray(target[k])) {
+        deepAssignSafe(target[k], v);
+      } else {
+        target[k] = cloneSafeObj(v);
+      }
+    }
+  }
+  function updateVariablesWithImpl(updater, opts){
+    var cur = cloneSafeObj(getVariablesImpl(opts));
+    var next = typeof updater === 'function' ? updater(cur) : cur;
+    var sanitized = cloneSafeObj((next && typeof next === 'object') ? next : cur);
+    replaceVariablesImpl(sanitized, opts);
+    if (sanitized && typeof sanitized.stat_data === 'object' && Mvu && typeof Mvu.replaceMvuData === 'function') {
+      try { Mvu.replaceMvuData({ stat_data: sanitized.stat_data }, { type: (opts && opts.type) || 'message', message_id: opts && opts.message_id }).catch(function(){}); } catch (e) {}
+    }
+    return sanitized;
+  }
+  function insertOrAssignVariablesImpl(vars, opts){
+    return updateVariablesWithImpl(function(cur){
+      deepAssignSafe(cur, vars);
+      return cur;
+    }, opts);
+  }
   reg('getVariables', getVariablesImpl);
   reg('replaceVariables', replaceVariablesImpl);
+  reg('updateVariablesWith', updateVariablesWithImpl);
+  reg('insertOrAssignVariables', insertOrAssignVariablesImpl);
 
   // ── 世界书：名称镜像（同步）+ 读 + 回调式写 ──
   var bookMirror = { primary: null, selected: [] };
@@ -729,6 +929,37 @@ export function buildStCompatSnippet(): string {
   reg('getLastMessageId', function(){
     return rpcCall('message', 'lastId', {}, 8000).then(function(r){ return (r && typeof r.id === 'number') ? r.id : 0; });
   });
+  function parseChatRange(range){
+    if (typeof range === 'number' && range >= 0) return { start: range, end: range };
+    if (typeof range === 'string') {
+      var m = range.trim().match(/^(\d+)\s*-\s*(\d+)$/);
+      if (m) return { start: Number(m[1]), end: Number(m[2]) };
+      if (/^\d+$/.test(range.trim())) { var n = Number(range.trim()); return { start: n, end: n }; }
+    }
+    return {};
+  }
+  function getChatMessagesImpl(range, opts){
+    var p = parseChatRange(range);
+    if (opts && opts.include_swipes === false) p.includeSwipes = false;
+    return rpcCall('chat', 'get', p, 8000).then(function(r){ return (r && Array.isArray(r.messages)) ? r.messages : []; });
+  }
+  function setChatMessagesImpl(messages){
+    return rpcCall('chat', 'set', { updates: Array.isArray(messages) ? messages : [] }, 15000);
+  }
+  function createChatMessagesImpl(messages){
+    return rpcCall('chat', 'create', { messages: Array.isArray(messages) ? messages : [] }, 15000);
+  }
+  function deleteChatMessagesImpl(ids){
+    return rpcCall('chat', 'delete', { messageIds: Array.isArray(ids) ? ids : [] }, 15000);
+  }
+  reg('getChatMessages', getChatMessagesImpl);
+  reg('setChatMessages', setChatMessagesImpl);
+  reg('createChatMessages', createChatMessagesImpl);
+  reg('deleteChatMessages', deleteChatMessagesImpl);
+  if (typeof window.getChatMessages !== 'function') window.getChatMessages = getChatMessagesImpl;
+  if (typeof window.setChatMessages !== 'function') window.setChatMessages = setChatMessagesImpl;
+  if (typeof window.createChatMessages !== 'function') window.createChatMessages = createChatMessagesImpl;
+  if (typeof window.deleteChatMessages !== 'function') window.deleteChatMessages = deleteChatMessagesImpl;
 
   // ── MVU：真实状态读写。不提供 isReady 之类伪造标志；能力以 getMvuData 是否存在体现 ──
   var Mvu = {
@@ -764,13 +995,22 @@ export function buildStCompatSnippet(): string {
         ta.style.cssText = 'position:absolute;left:-9999px;top:0;width:1px;height:1px;opacity:0;padding:0;border:0;';
         (document.body || document.documentElement).appendChild(ta);
       }
-      var lastSet = 0;
+      var lastSentVal = null;
       Object.defineProperty(ta, 'value', {
         get: function(){ return ta.getAttribute('data-jg-val') || ''; },
-        set: function(v){ var s = String(v == null ? '' : v); ta.setAttribute('data-jg-val', s); var now = Date.now(); if (now - lastSet > 100) { lastSet = now; draftToHost(s); } },
+        set: function(v){
+          var s = String(v == null ? '' : v);
+          ta.setAttribute('data-jg-val', s);
+          if (s !== lastSentVal) { lastSentVal = s; draftToHost(s); }
+        },
         configurable: true
       });
-      ta.addEventListener('input', function(){ try { draftToHost(ta.value); } catch (e) {} });
+      ta.addEventListener('input', function(){
+        try {
+          var s = ta.value;
+          if (s !== lastSentVal) { lastSentVal = s; draftToHost(s); }
+        } catch (e) {}
+      });
     } catch (e) {}
   })();
 
@@ -811,6 +1051,9 @@ export function buildStCompatSnippet(): string {
       },
       extensionSettings: {}, setExtensionPrompt: unsupportedCapability('session.setExtensionPrompt'),
       executeSlashCommands: policyStub('session.executeSlashCommands'),
+      executeSlashCommandsWithOptions: function(script){
+        return rpcCall('slash', 'execute', { script: String(script || '') }, 30000);
+      },
       get isGenerating(){ return quietGen; },
       get name1(){ return (sessionCtx && sessionCtx.name1) || ''; },
       get name2(){ return (sessionCtx && sessionCtx.name2) || ''; },
@@ -819,23 +1062,128 @@ export function buildStCompatSnippet(): string {
       get worldbooks(){ return (sessionCtx && sessionCtx.worldbooks) || []; },
       getCharacters: function(){ var c = sessionCtx && sessionCtx.character; return c ? { [c.name]: c } : {}; },
       getMessageById: function(id){ var c = (sessionCtx && sessionCtx.chat) || []; return c.find(function(m){ return String(m.id) === String(id); }) || null; },
-      addOneMessage: unsupportedCapability('session.addOneMessage'), addMessages: unsupportedCapability('session.addMessages'),
+      addOneMessage: function(msg){
+        return rpcCall('message', 'addOne', { message: msg }, 15000).catch(function(){
+          return unsupportedCapability('session.addOneMessage')(msg);
+        });
+      },
+      addMessages: unsupportedCapability('session.addMessages'),
       on: function(name, cb){ var hh = jgOn(name, cb); mod.current = hh; return hh; },
       off: function(name, cb){ jgOff(name, cb); },
       emit: function(name, payload){ jgEmit(name, payload); },
       eventSource: { on: function(n, c){ return jgOn(n, c); }, emit: function(n, p){ jgEmit(n, p); }, once: function(n, c){ return jgOnce(n, c); } }
     };
   }
+  var __jgCachedMacros = {};
+  var __jgCustomMacros = {};
+  function registerMacroImpl(key, valOrFn){
+    var k = String(key || '').trim();
+    if (!k) return;
+    __jgCustomMacros[k] = valOrFn;
+    if (typeof valOrFn !== 'function') __jgCachedMacros[k] = valOrFn;
+  }
+  function unregisterMacroImpl(key){
+    var k = String(key || '').trim();
+    if (!k) return;
+    delete __jgCustomMacros[k];
+    delete __jgCachedMacros[k];
+  }
+  function substituteParamsImpl(text){
+    var out = String(text == null ? '' : text);
+    out = out.split('{{user}}').join(String((sessionCtx && sessionCtx.name1) || ''));
+    out = out.split('{{char}}').join(String((sessionCtx && sessionCtx.name2) || ''));
+    var k;
+    for (k in __jgCustomMacros) {
+      if (!Object.prototype.hasOwnProperty.call(__jgCustomMacros, k)) continue;
+      var fn = __jgCustomMacros[k];
+      var val = typeof fn === 'function' ? fn() : fn;
+      out = out.split('{{' + k + '}}').join(String(val == null ? '' : val));
+    }
+    for (k in __jgCachedMacros) {
+      if (!Object.prototype.hasOwnProperty.call(__jgCachedMacros, k)) continue;
+      if (Object.prototype.hasOwnProperty.call(__jgCustomMacros, k)) continue;
+      out = out.split('{{' + k + '}}').join(String(__jgCachedMacros[k] == null ? '' : __jgCachedMacros[k]));
+    }
+    return out;
+  }
+  function buildGeneratePromptText(opts){
+    if (typeof opts === 'string') return opts;
+    if (!opts || typeof opts !== 'object') return '';
+    var parts = [];
+    if (Array.isArray(opts.injects)) {
+      for (var i = 0; i < opts.injects.length; i++) {
+        var inj = opts.injects[i];
+        if (inj && typeof inj.content === 'string' && inj.content) parts.push(inj.content);
+      }
+    }
+    var main = opts.user_input || opts.prompt || opts.quietPrompt || '';
+    if (!main && Array.isArray(opts.ordered_prompts)) {
+      for (var j = 0; j < opts.ordered_prompts.length; j++) {
+        var op = opts.ordered_prompts[j];
+        if (typeof op === 'string') parts.push(op);
+        else if (op && typeof op.content === 'string') parts.push(op.content);
+      }
+    } else if (main) {
+      parts.push(String(main));
+    }
+    return parts.join('\\n\\n');
+  }
+  function generateImpl(opts){
+    var text = buildGeneratePromptText(opts);
+    quietGen = true;
+    return rpcCall('ai', 'generate', { prompt: text }, 300000)
+      .then(function(r){ return (r && typeof r.text === 'string') ? r.text : ''; })
+      .finally(function(){ quietGen = false; });
+  }
+  var stContextBase = stContextLike;
+  stContextLike = function(){
+    var ctx = stContextBase();
+    ctx.registerMacro = registerMacroImpl;
+    ctx.unregisterMacro = unregisterMacroImpl;
+    ctx.substituteParams = substituteParamsImpl;
+    ctx.event_types = {
+      MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
+      MESSAGE_SENT: 'MESSAGE_SENT',
+      CHAT_CHANGED: 'CHAT_CHANGED',
+      GENERATION_ENDED: 'GENERATION_ENDED',
+      VARIABLE_UPDATE_ENDED: 'VARIABLE_UPDATE_ENDED',
+    };
+    return ctx;
+  };
   window.SillyTavern = {
     getContext: function(){
       if (!ctxFetched) fetchSessionCtx();
       return stContextLike();
     },
-    getMacros: function(){ return {}; },
-    saveMacros: unsupportedCapability('SillyTavern.saveMacros'),
+    getMacros: function(){ return Object.assign({}, __jgCachedMacros); },
+    saveMacros: function(next){
+      if (next && typeof next === 'object') Object.assign(__jgCachedMacros, next);
+      return rpcCall('macros', 'save', { macros: Object.assign({}, __jgCachedMacros) }, 10000).catch(function(){
+        return unsupportedCapability('SillyTavern.saveMacros')(next);
+      });
+    },
+    registerMacro: registerMacroImpl,
+    unregisterMacro: unregisterMacroImpl,
+    substituteParams: substituteParamsImpl,
     getApiUrl: function(){ return ''; }
   };
   reg('SillyTavern', window.SillyTavern);
+  reg('registerMacro', registerMacroImpl);
+  reg('unregisterMacro', unregisterMacroImpl);
+  reg('substituteParams', substituteParamsImpl);
+  reg('generate', generateImpl);
+  reg('generateRaw', generateImpl);
+  var triggerSlashImpl = function(script){
+    return rpcCall('slash', 'execute', { script: String(script || '') }, 30000).then(function(r){
+      return r && typeof r.pipe === 'string' ? r.pipe : '';
+    });
+  };
+  reg('triggerSlash', triggerSlashImpl);
+  reg('eventOn', jgOn);
+  reg('eventOnce', jgOnce);
+  reg('eventEmit', jgEmit);
+  reg('eventRemoveListener', jgOff);
+  reg('eventClearEvent', function(n){ jgOff(n); });
   // eventSource / events：卡常经 ST_WIN.eventSource 订阅；指向 stContextLike 内的最小实现
   reg('eventSource', { on: function(n, c){ return jgOn(n, c); }, emit: function(n, p){ jgEmit(n, p); }, once: function(n, c){ return jgOnce(n, c); } });
   reg('events', policyValue('events', {}));
@@ -848,8 +1196,24 @@ export function buildStCompatSnippet(): string {
     getWorldbook: getWorldbookImpl,
     getCharWorldbookNames: getCharWorldbookNamesImpl,
     getLastMessageId: hostApi.getLastMessageId,
+    getChatMessages: getChatMessagesImpl,
+    setChatMessages: setChatMessagesImpl,
+    createChatMessages: createChatMessagesImpl,
+    deleteChatMessages: deleteChatMessagesImpl,
     getVariables: getVariablesImpl,
     replaceVariables: replaceVariablesImpl,
+    updateVariablesWith: updateVariablesWithImpl,
+    insertOrAssignVariables: insertOrAssignVariablesImpl,
+    generate: generateImpl,
+    generateRaw: generateImpl,
+    triggerSlash: triggerSlashImpl,
+    registerMacro: registerMacroImpl,
+    unregisterMacro: unregisterMacroImpl,
+    substituteParams: substituteParamsImpl,
+    eventOn: jgOn,
+    eventOnce: jgOnce,
+    eventEmit: jgEmit,
+    eventRemoveListener: jgOff,
     Mvu: Mvu,
     // calculateStoryLogic 由卡自身脚本在**宿主页**提供（本架构尚未运行卡的共享脚本），
     // 宿主不注册透传实现冒充可用 —— 缺失即返回 undefined，卡侧 tryApplyStoryLogic 按其自身降级路径处理。
@@ -861,6 +1225,99 @@ export function buildStCompatSnippet(): string {
   }
   if (typeof window.getVariables !== 'function') { window.getVariables = getVariablesImpl; }
   if (typeof window.replaceVariables !== 'function') { window.replaceVariables = replaceVariablesImpl; }
+  if (typeof window.updateVariablesWith !== 'function') { window.updateVariablesWith = updateVariablesWithImpl; }
+  if (typeof window.insertOrAssignVariables !== 'function') { window.insertOrAssignVariables = insertOrAssignVariablesImpl; }
+  if (typeof window.generate !== 'function') { window.generate = generateImpl; }
+  if (typeof window.generateRaw !== 'function') { window.generateRaw = generateImpl; }
+  if (typeof window.triggerSlash !== 'function') { window.triggerSlash = triggerSlashImpl; }
+  if (typeof window.eventOn !== 'function') { window.eventOn = jgOn; }
+  if (typeof window.eventOnce !== 'function') { window.eventOnce = jgOnce; }
+  if (typeof window.eventEmit !== 'function') { window.eventEmit = jgEmit; }
+  if (typeof window.eventRemoveListener !== 'function') { window.eventRemoveListener = jgOff; }
+
+  function extractLoadedFragment(rawHtml){
+    var s = String(rawHtml || '');
+    var bodyMatch = s.match(/<body[^>]*>([\\s\\S]*?)<\\/body>/i);
+    if (!bodyMatch) return s;
+    var styles = [];
+    var headMatch = s.match(/<head[^>]*>([\\s\\S]*?)<\\/head>/i);
+    if (headMatch) {
+      headMatch[1].replace(/<style\\b[\\s\\S]*?<\\/style>|<link\\b[^>]*\\/?>/gi, function(tag){
+        styles.push(tag);
+        return tag;
+      });
+    }
+    return styles.join('\\n') + bodyMatch[1];
+  }
+  function runInjectedScripts(container){
+    if (!container || typeof container.querySelectorAll !== 'function') return;
+    var list = Array.prototype.slice.call(container.querySelectorAll('script'));
+    var idx = 0;
+    function next(){
+      if (idx >= list.length) return;
+      var old = list[idx++];
+      var ns = document.createElement('script');
+      if (old.type) ns.type = old.type;
+      var src = old.getAttribute ? old.getAttribute('src') : old.src;
+      if (src) {
+        ns.src = src;
+        ns.onload = next;
+        ns.onerror = next;
+        try { old.parentNode.replaceChild(ns, old); } catch (e) { next(); }
+        return;
+      }
+      ns.textContent = old.textContent || '';
+      try { old.parentNode.replaceChild(ns, old); } catch (e) {}
+      next();
+    }
+    next();
+  }
+  function installJqLoadOn(jq){
+    if (!jq || !jq.fn || typeof jq.fn !== 'object' || jq.fn.__jgLoadPatched) return;
+    var origLoad = jq.fn.load;
+    jq.fn.load = function(url, params, cb){
+      if (typeof url === 'function') {
+        return typeof origLoad === 'function' ? origLoad.apply(this, arguments) : this;
+      }
+      var self = this;
+      var callback = typeof params === 'function' ? params : (typeof cb === 'function' ? cb : null);
+      var raw = String(url || '').trim();
+      var spaceIdx = raw.indexOf(' ');
+      var targetUrl = spaceIdx > 0 ? raw.slice(0, spaceIdx).trim() : raw;
+      if (!/^https?:\\/\\//i.test(targetUrl)) {
+        return typeof origLoad === 'function' ? origLoad.apply(this, arguments) : this;
+      }
+      rpcCall('assets', 'loadPage', { url: targetUrl }, 25000).then(function(r){
+        var html = extractLoadedFragment(r && r.html);
+        for (var i = 0; i < self.length; i++) {
+          var el = self[i];
+          if (el && typeof el.innerHTML === 'string') {
+            el.innerHTML = html;
+            runInjectedScripts(el);
+          }
+        }
+        if (callback) {
+          try { callback.call(self[0] || self, html, 'success', { status: 200, statusText: 'OK', responseText: html }); } catch (e) {}
+        }
+      }).catch(function(err){
+        if (callback) {
+          try { callback.call(self[0] || self, '', 'error', { status: 502, statusText: (err && err.message) || 'error' }); } catch (e) {}
+        }
+      });
+      return this;
+    };
+    try { Object.defineProperty(jq.fn, '__jgLoadPatched', { value: true, enumerable: false }); } catch (e) { jq.fn.__jgLoadPatched = true; }
+  }
+  window.__jgPatchJqLoad = function(){
+    try { installJqLoadOn(window.jQuery); } catch (e) {}
+    try { installJqLoadOn(window.$); } catch (e) {}
+  };
+  window.__jgPatchJqLoad();
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.addEventListener('DOMContentLoaded', function(){ window.__jgPatchJqLoad(); });
+  }
+
+  ${buildEraShimSnippet()}
 
   // ── 预热：卡的 detectEnvironment() 会**同步**读 getCharWorldbookNames().primary，
   //    故在脚本启动前先把镜像取回（postMessage 往返；未回则镜像保持空，不伪造）──

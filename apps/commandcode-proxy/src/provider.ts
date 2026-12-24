@@ -29,6 +29,7 @@ import type {
 } from '../../../packages/proxy/src/provider-types.ts';
 
 const ERROR_BODY_LIMIT_BYTES = 64 * 1_024;
+export const MAX_ERROR_BODY_IDLE_TIMEOUT_MS = 10_000;
 const MAX_RETRY_AFTER_SECONDS = 300;
 const DEFAULT_TRANSPORT_ATTEMPTS = 3;
 const MAX_TRANSPORT_ATTEMPTS = 3;
@@ -151,7 +152,7 @@ export interface CommandCodeProviderAdapterOptions {
   readonly runtime: CommandCodeRuntime;
   readonly runtimeConfig: CommandCodeRuntimeConfigSnapshot;
   readonly resolveApiKey: () => Promise<string | null>;
-  readonly configured: boolean;
+  readonly configured: boolean | (() => boolean);
   readonly now?: () => number;
   readonly uuid?: () => string;
 }
@@ -280,6 +281,10 @@ export async function consumeCommandCodeNdjson(
   }
 }
 
+export function effectiveErrorBodyTimeoutMs(idleTimeoutMs: number): number {
+  return Math.max(1, Math.min(idleTimeoutMs, MAX_ERROR_BODY_IDLE_TIMEOUT_MS));
+}
+
 /** Read and discard a bounded upstream error body without exposing it. */
 export async function readCommandCodeErrorText(
   response: Response,
@@ -287,12 +292,13 @@ export async function readCommandCodeErrorText(
   abortController: AbortController,
 ): Promise<string> {
   if (!response.body) return '';
+  const boundedTimeoutMs = effectiveErrorBodyTimeoutMs(idleTimeoutMs);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     while (true) {
-      const chunk = await readWithIdleTimeout(reader, idleTimeoutMs);
+      const chunk = await readWithIdleTimeout(reader, boundedTimeoutMs);
       if (chunk.done) break;
       total += chunk.value.byteLength;
       if (total > ERROR_BODY_LIMIT_BYTES) {
@@ -491,6 +497,20 @@ export function createCommandCodeProviderAdapter(
   const providerController = new AbortController();
   let disposed = false;
   let disposePromise: Promise<void> | undefined;
+  let dynamicConfigured = typeof options.configured === 'function'
+    ? Boolean(options.configured())
+    : options.configured;
+
+  const resolveKeyAndTrackConfigured = async (): Promise<string> => {
+    try {
+      const apiKey = await requireApiKey(resolveApiKey);
+      dynamicConfigured = true;
+      return apiKey;
+    } catch (error) {
+      dynamicConfigured = false;
+      throw error;
+    }
+  };
 
   const execute = async (
     req: ProviderCompletionRequest,
@@ -499,7 +519,7 @@ export function createCommandCodeProviderAdapter(
   ): Promise<ProviderCompletionResult> => {
     if (disposed) throw new CommandCodeProviderError('COMMANDCODE_PROVIDER_DISPOSED');
     if (ctx.signal?.aborted) throw new CommandCodeProviderAbortError();
-    const apiKey = await requireApiKey(resolveApiKey);
+    const apiKey = await resolveKeyAndTrackConfigured();
     if (disposed) throw new CommandCodeProviderError('COMMANDCODE_PROVIDER_DISPOSED');
     if (ctx.signal?.aborted) throw new CommandCodeProviderAbortError();
     const { wireBody, promptCacheKey } = buildCommandCodeProviderWireBody(
@@ -628,7 +648,7 @@ export function createCommandCodeProviderAdapter(
 
   const listModels = async (ctx: ProviderCallContext): Promise<ProviderModelInfo[]> => {
     if (disposed) throw new CommandCodeProviderError('COMMANDCODE_PROVIDER_DISPOSED');
-    const apiKey = await requireApiKey(resolveApiKey);
+    const apiKey = await resolveKeyAndTrackConfigured();
     const linked = linkedController(ctx.signal, providerController.signal);
     try {
       const models = await runtime.listModels({ apiKey, signal: linked.controller.signal });
@@ -647,11 +667,14 @@ export function createCommandCodeProviderAdapter(
     if (disposed) return { ok: false, code: 'disposed', detail: 'CommandCode provider is stopped' };
     try {
       const apiKey = await options.resolveApiKey();
-      if (!isCommandCodeApiKey(apiKey)) {
+      const valid = isCommandCodeApiKey(apiKey);
+      dynamicConfigured = valid;
+      if (!valid) {
         return { ok: false, code: 'not_configured', detail: 'CommandCode credential is not configured' };
       }
       return { ok: true, code: 'ready', detail: 'CommandCode credential is configured' };
     } catch {
+      dynamicConfigured = false;
       return {
         ok: false,
         code: 'credential_unavailable',
@@ -669,12 +692,11 @@ export function createCommandCodeProviderAdapter(
     return disposePromise;
   };
 
-  const descriptor = Object.freeze({
+  const descriptorBase = {
     id: 'commandcode',
     displayName: 'CommandCode',
     adapterVersion: '0.1.0',
     protocolVersion: 1 as const,
-    configured: options.configured,
     capabilities: Object.freeze({
       listModels: true,
       stream: true,
@@ -684,7 +706,14 @@ export function createCommandCodeProviderAdapter(
       responses: false,
       messages: false,
     }),
+  };
+  Object.defineProperty(descriptorBase, 'configured', {
+    enumerable: true,
+    get: () => (typeof options.configured === 'function'
+      ? Boolean(options.configured())
+      : dynamicConfigured),
   });
+  const descriptor = Object.freeze(descriptorBase as typeof descriptorBase & { configured: boolean });
   const adapter: ProviderAdapter = {
     descriptor,
     listModels,

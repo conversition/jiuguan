@@ -4,6 +4,7 @@ import { agentBudgetProfileDigest, normalizeAgentBudgetProfile } from '../../pac
 import { AdmittedModelGateway, type AdmittedModelLeaseAudit } from './admitted-model-gateway.ts';
 import type { AdmissionTicketBroker } from './agent-admission-broker.ts';
 import type { createSchemaRepairHost } from './schema-repair-host.ts';
+import { schemaRepairGatewayDiagnostic } from './schema-repair-gateway-diagnostic.ts';
 
 type Dispatch = NonNullable<Parameters<typeof createSchemaRepairHost>[0]['dispatch']>;
 type Context = { readonly sessionId: string; readonly sourceRevision: string; readonly contentMode: 'nsf' | 'nsfw';
@@ -28,18 +29,39 @@ export function createSchemaRepairAdmittedDispatcher(input: {
   readonly audit: (entry: AdmittedModelLeaseAudit) => void;
 }): Dispatch {
   return async ({ runId, sourceRevision, candidateDigest, request, signal, operation, budget, assertCurrent: assertBinding, client }) => {
+    const assertNotCancelled = () => {
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        throw new Error(reason && typeof reason === 'object' && 'name' in reason && reason.name === 'TimeoutError'
+          ? 'schema-repair-deadline-exceeded' : 'schema-repair-aborted');
+      }
+      if (Date.now() >= budget.deadlineMs) throw new Error('schema-repair-deadline-exceeded');
+    };
+    assertNotCancelled();
     const captured = input.readContext(runId);
-    if (!captured || captured.sourceRevision !== sourceRevision || !input.admissionAvailable())
-      throw new Error('schema-repair-admission-unavailable');
+    if (!captured || captured.sourceRevision !== sourceRevision) throw new Error('schema-repair-source-stale');
+    if (!input.admissionAvailable()) throw new Error('schema-repair-admission-unavailable');
     const binding = budget.binding;
     const assertCurrent = () => {
+      assertNotCancelled();
       assertBinding();
       const current = input.readContext(runId);
-      if (signal?.aborted || !current || JSON.stringify(current) !== JSON.stringify(captured)
-        || !input.admissionAvailable() || input.authorize(captured.sessionId) !== true)
-        throw new Error('schema-repair-source-stale');
+      if (!current || JSON.stringify(current) !== JSON.stringify(captured)) throw new Error('schema-repair-source-stale');
+      if (!input.admissionAvailable()) throw new Error('schema-repair-admission-unavailable');
+      if (input.authorize(captured.sessionId) !== true) throw new Error('schema-repair-authorization-denied');
     };
     assertCurrent();
+    // The gateway deliberately masks exceptions thrown by dispatch fences. Keep only
+    // the original local, allowlisted classification for the host's diagnostics.
+    let fenceFailure: Error | undefined;
+    const assertGatewayCurrent = () => {
+      try { assertCurrent(); }
+      catch (error) {
+        if (error instanceof Error && /^schema-repair-(source-stale|admission-unavailable|authorization-denied|aborted|deadline-exceeded)$/u.test(error.message))
+          fenceFailure = error;
+        throw error;
+      }
+    };
     const maxInput = Math.min(binding.maxRequestInputTokens,
       binding.contextWindowTokens - binding.maxRequestOutputTokens - binding.requestSafetyMarginTokens,
       budget.hold.inputTokens);
@@ -61,20 +83,28 @@ export function createSchemaRepairAdmittedDispatcher(input: {
       allowedTools: [], fullSkillSnapshots: [], cooldownKey: `schema-repair:${hash(runId).slice(-24)}`,
       idempotencyKey: `schema-repair:${hash(runId).slice(-32)}`, fallback: 'continue-deterministic' });
     const gateway = new AdmittedModelGateway(input.broker, operation ? operation.wrap(runId, 'schema-repair', client) : client, {
-      auditRequired: true, onLeaseClosed: input.audit,
+      auditRequired: true, onLeaseClosed: input.audit, acceptCompletedResponseOverrun: true,
       estimateCostMicrousd: usage => Number((BigInt(usage.prompt_tokens) * BigInt(binding.inputMicrousdPerMillionTokens)
         + BigInt(usage.completion_tokens) * BigInt(binding.outputMicrousdPerMillionTokens) + 999_999n) / 1_000_000n),
       prepareRequestRequired: true,
       async prepareRequest(candidate) {
         if (hash(candidate.request) !== requestDigest) return null;
-        assertCurrent();
-        return { request: candidate.request, beforeDispatch() { assertCurrent(); }, succeeded() {}, discard() {} };
+        assertGatewayCurrent();
+        return { request: candidate.request, beforeDispatch() { assertGatewayCurrent(); }, succeeded() {}, discard() {} };
       },
-      authorizeDispatch: () => { assertCurrent(); return true; },
+      authorizeDispatch: () => { assertGatewayCurrent(); return true; },
     });
-    const response = await gateway.complete({ binding: { ticketId: ticket.ticketId, runId: ticket.runId, parentRunId: ticket.parentRunId,
+    let response: Awaited<ReturnType<typeof gateway.complete>>;
+    try { response = await gateway.complete({ binding: { ticketId: ticket.ticketId, runId: ticket.runId, parentRunId: ticket.parentRunId,
       sessionId: ticket.sessionId, sourceRevision: ticket.sourceRevision, lane: ticket.lane, taskKind: ticket.taskKind,
-      policyVersion: ticket.policyVersion, mode: ticket.mode, budgetProfile: profile }, request, signal });
+      policyVersion: ticket.policyVersion, mode: ticket.mode, budgetProfile: profile }, request, signal }); }
+    catch (error) {
+      // Cancellation may be intercepted by the operation wrapper before the
+      // gateway invokes its own fence; keep the signal's known classification.
+      if (signal?.aborted) assertNotCancelled();
+      if (fenceFailure) throw fenceFailure;
+      throw schemaRepairGatewayDiagnostic(error) ?? error;
+    }
     assertCurrent();
     return response;
   };

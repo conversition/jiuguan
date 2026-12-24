@@ -13,12 +13,15 @@ import {
   SNAPSHOT_PROVENANCE_SQL,
   STATE_EPOCH_SQL,
   STATE_STORE_SQL,
+  STORY_BACKSTAGE_THREAD_SQL,
   TURN_OBSERVATION_SQL,
 } from './schema.ts';
 import {
   ensureSessionAuthorityV17,
   inspectSessionAuthoritySchema,
   inspectSessionPredecessorV16Storage,
+  inspectSessionPredecessorV17Storage,
+  installVoiceIntentAuthority,
   inspectSessionAuthorityStorage,
   readSessionAuthorityCoordinate,
   rotateSessionAuthorityGeneration,
@@ -27,7 +30,8 @@ import {
   sessionFenceResultIsAsynchronous,
   type SessionAuthorityCoordinate,
 } from './session-authority.ts';
-import { SESSION_STORAGE_PREDECESSOR_VERSION } from './session-storage-contract.ts';
+import { SESSION_STORAGE_PREDECESSOR_VERSION, SESSION_V17_PREDECESSOR_VERSION } from './session-storage-contract.ts';
+import { VOICE_INTENT_OUTBOX_SQL } from './voice-intent-outbox.ts';
 import { inspectRpChildAnalysisStorage } from './rp-child-analysis.ts';
 import { inspectToolResultBodyStorage } from './tool-result-body.ts';
 import {
@@ -375,7 +379,49 @@ const MIGRATIONS: { version: number; apply: (db: DatabaseSync) => void }[] = [
       ensureSessionAuthorityV17(db);
     },
   },
+  {
+    version: 18,
+    apply: (db) => {
+      db.exec(VOICE_INTENT_OUTBOX_SQL);
+      installVoiceIntentAuthority(db);
+    },
+  },
 ];
+
+const SAVEPOINT_SEQ = new WeakMap<DatabaseSync, number>();
+
+/**
+ * 统一同步 SQLite 事务：最外层使用 BEGIN / BEGIN IMMEDIATE，嵌套层使用 SAVEPOINT / RELEASE，
+ * 确保内层失败被 catch 时不会破坏外层事务，也不会把内层半写状态留在外层提交中。
+ */
+export function runSqliteTransaction<T>(db: DatabaseSync, readOnly: boolean, work: () => T): T {
+  if (!db.isTransaction) {
+    db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* 保留原始错误。 */ }
+      throw error;
+    }
+  }
+  const seq = (SAVEPOINT_SEQ.get(db) ?? 0) + 1;
+  SAVEPOINT_SEQ.set(db, seq);
+  const sp = `mem_sp_${seq}`;
+  db.exec(`SAVEPOINT ${sp}`);
+  try {
+    const result = work();
+    db.exec(`RELEASE SAVEPOINT ${sp}`);
+    return result;
+  } catch (error) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+      db.exec(`RELEASE SAVEPOINT ${sp}`);
+    } catch { /* 保留原始错误。 */ }
+    throw error;
+  }
+}
 
 export class MemoryDb {
   readonly db: DatabaseSync;
@@ -406,6 +452,8 @@ export class MemoryDb {
       // SCHEMA_V3 gets any chance to recreate an empty table over lost truth.
       if (openingVersion === SESSION_STORAGE_PREDECESSOR_VERSION) {
         inspectSessionPredecessorV16Storage(this.db);
+      } else if (openingVersion === SESSION_V17_PREDECESSOR_VERSION) {
+        inspectSessionPredecessorV17Storage(this.db);
       } else if (openingVersion === SCHEMA_VERSION) {
         inspectSessionAuthorityStorage(this.db);
       }
@@ -426,6 +474,8 @@ export class MemoryDb {
           this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
         }
         rotateSessionAuthorityGeneration(this.db);
+        // Optional director storage also needs installing on current-version snapshots.
+        this.db.exec(STORY_BACKSTAGE_THREAD_SQL);
         this.#sessionClaimFenceAvailable = true;
       }
     } catch (error) {
@@ -467,20 +517,13 @@ export class MemoryDb {
     return row?.user_version ?? 0;
   }
 
-  /** 可组合同步事务：内层调用复用外层事务，不重复 BEGIN/COMMIT。 */
+  /** 可组合同步事务：最外层开启事务，内层自动使用 SQLite SAVEPOINT。 */
   transaction<T>(work: () => T): T {
-    if (this.#transactionDepth > 0) return work();
-    this.db.exec(this.#readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
-    this.#transactionDepth = 1;
+    this.#transactionDepth += 1;
     try {
-      const result = work();
-      this.db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch { /* 保留原始错误。 */ }
-      throw error;
+      return runSqliteTransaction(this.db, this.#readOnly, work);
     } finally {
-      this.#transactionDepth = 0;
+      this.#transactionDepth -= 1;
     }
   }
 

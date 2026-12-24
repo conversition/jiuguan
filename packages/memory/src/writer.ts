@@ -163,7 +163,8 @@ export class WriteLoop {
       id: number; entity_id: string; entity_type: string;
     }[];
     for (const r of rows) {
-      this.mem.db.prepare('INSERT OR REPLACE INTO idx_entity (entity, category, row_id, weight) VALUES (?, ?, ?, ?)')
+      this.mem.db.prepare('DELETE FROM idx_entity WHERE entity = ? AND category = ?').run(r.entity_id, 'state');
+      this.mem.db.prepare('INSERT INTO idx_entity (entity, category, row_id, weight) VALUES (?, ?, ?, ?)')
         .run(r.entity_id, 'state', r.id, 1.0);
     }
   }

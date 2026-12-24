@@ -199,7 +199,7 @@ export class ProviderArbiter {
         // A dispatched director request must settle; only future work is deferred.
         // Its physical permit remains occupied until the transport actually settles.
         if (running.class === 'background' && running.resourceKeyDigest === ticket.resourceKeyDigest
-            && !(running.entryKind === 'director-creative' && running.executionStarted)) {
+            && !(['director-creative','character-learning'].includes(running.entryKind) && running.executionStarted)) {
           this.#abort(running, 'arbiter-aborted-by-foreground');
         }
       }

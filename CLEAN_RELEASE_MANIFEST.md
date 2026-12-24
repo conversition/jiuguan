@@ -3,19 +3,15 @@
 ## Provenance
 
 - Public version: `0.2.0`（公开预览版；内部开发线版本号与公开版解耦）
-- Source revision used for the clean export: `5a0aa7d7d077855ed91069854bdd74a4ede9db47`
-- Snapshot date: `2026-11-05`
-- Export method: tracked `HEAD` files only, followed by a new repository history
-- Source working tree changes and untracked files were not copied
-
-The source revision identifies code ancestry only. The public repository intentionally starts from
-one new commit so removed data cannot be recovered from Git history.
+- Source-only feature update on the existing public branch. No private Git history imported.
+- The export uses a tracked source allowlist and preserves public asset defaults.
+- Optional engines, recordings, weights, private workflow graphs and user data are excluded.
+- See [third-party notices](THIRD_PARTY.md) and the [dependency inventory](docs/dependencies.md).
 
 ## Deliberate exclusions
 
 - The original `.git` directory and internal development reports (`docs/` is rebuilt for the public
-  tree and contains only the installation guide, the autonomous-install handoff protocol and the
-  banner asset)
+  tree and contains public documentation only)
 - `data/`, `.workbuddy/`, databases, logs, caches and snapshots
 - Environment files, Provider configuration, keys, cookies and device credentials
 - Character cards, worldbooks, presets, Skills and learned outputs
@@ -30,7 +26,7 @@ one new commit so removed data cannot be recovered from Git history.
 - Generic card/worldbook/preset/Skill infrastructure
 - Generic plugin host and SDK
 - First-party CommandCode Provider source, build script and license metadata
-- Agent policy, skill hub, harness, learning and maintenance implementation, all disabled by the
+- Agent policy, skill hub, harness, learning and maintenance implementation, with automatic lanes disabled by the
   public profile
 - Mobile shell and Tailscale private-access automation
 - Required third-party LICENSE and NOTICE files
@@ -56,7 +52,7 @@ assets. None of them changes the public default behaviour towards enabling anyth
 ## Default data boundary
 
 User assets and sessions are created outside the source tree under the configured
-`JG_USER_DATA_DIR`. On Windows launchers use `%LOCALAPPDATA%\Jiuguan\a9-private-data`. The optional
+`JG_USER_DATA_DIR`. On Windows launchers use `%LOCALAPPDATA%\Jiuguan\public-data`. The optional
 read-only asset library defaults to `<JG_USER_DATA_DIR>\library` and can be changed only through
 `JG_ASSET_BASE`.
 

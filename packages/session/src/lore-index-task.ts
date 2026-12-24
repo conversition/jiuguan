@@ -11,14 +11,25 @@ import { createHash } from 'node:crypto';
 import { MemoryDb } from '../../memory/src/db.ts';
 import { parseLoreEntry, buildAliasIndex } from '../../core/src/lore-parse.ts';
 import { chunkLoreEntry } from '../../core/src/lore-chunk.ts';
-import type { EmbeddingProvider } from '../../memory/src/embedding.ts';
+import { embeddingModelKey, TransformersEmbeddingProvider, type EmbeddingProvider } from '../../memory/src/embedding.ts';
 import type { PgLoreIndexState, PgVectorStore } from '../../memory/src/pg-vector.ts';
 
 /** 单条解析产物（lore-parse.parseLoreEntry 返回类型） */
-export type ParsedLore = ReturnType<typeof parseLoreEntry>;
+export type ParsedLore = ReturnType<typeof parseLoreEntry> & { characterModule?: boolean };
+
+function indexable(entry:ParsedLore) {
+  return entry.settingText.replace(/\s/g,'').length >= (entry.characterModule ? 1 : 5);
+}
+
+const DEFAULT_CHUNK_LENGTH = 240;
+const DEFAULT_OVERLAP = 64;
+export function loreVectorModel(provider: EmbeddingProvider, maxLen = DEFAULT_CHUNK_LENGTH, overlap = DEFAULT_OVERLAP): string {
+  return JSON.stringify(['lore-chunks-v1', embeddingModelKey(provider), maxLen, overlap]);
+}
 
 export interface IndexLoreOptions {
   pg: PgVectorStore;
+  owner?: string;
   /** PG 命名空间（会话 DB 基名）：同一会话多世界书共享、不同会话互不串扰 */
   namespace: string;
   /** 预解析条目（来源方组装：会话侧取 SQLite lorebook_entry；CLI 可混入 worldbook JSON） */
@@ -56,6 +67,7 @@ export function loreIndexSourceDigest(parsed: readonly ParsedLore[], inactiveIds
       id: entry.id,
       book: entry.meta.book,
       settingText: entry.settingText,
+      ...(entry.characterModule && {characterModule:true}),
       aliases: [...entry.aliases].sort(),
     }))
     .sort((left, right) => left.id - right.id || left.book.localeCompare(right.book));
@@ -75,25 +87,29 @@ export function loreIndexNeedsRebuild(input: {
   readonly sourceDigest: string;
   readonly providerDimensions: number;
   readonly databaseDimensions: number;
+  readonly providerModel?: string;
 }): boolean {
   if (!input.state || input.state.sourceDigest !== input.sourceDigest) return true;
   if (input.providerDimensions !== input.databaseDimensions) return false;
   return input.state.status !== 'ready'
+    || (input.providerModel !== undefined && input.state.vectorModel !== input.providerModel)
     || input.state.vectorDimensions !== input.databaseDimensions;
 }
 
-/** 索引一个命名空间。PG 不可用或条目为空返回 null（调用方降级）；失败抛出。 */
+/** 索引一个命名空间。PG 不可用或没有任何活动及停用条目返回 null（调用方降级）；失败抛出。 */
 export async function indexLoreEntries(o: IndexLoreOptions): Promise<IndexLoreResult | null> {
   if (!o.pg.isReady) return null;
   const batchSize = o.batchSize ?? 32;
-  const maxLen = o.maxLen ?? 240;
-  const overlap = o.overlap ?? 64;
+  const maxLen = o.maxLen ?? DEFAULT_CHUNK_LENGTH;
+  const overlap = o.overlap ?? DEFAULT_OVERLAP;
   const log = o.log ?? (() => {});
 
   // 去重（同 id 保留先到者）+ 过滤空设定
   const seen = new Set<number>();
   const unique = o.parsed.filter((p) => (seen.has(p.id) ? false : (seen.add(p.id), true)));
-  if (unique.length === 0) return null;
+  // An all-disabled snapshot must still finalize an empty retained set,
+  // otherwise the previous generation's aliases and chunks survive.
+  if (unique.length === 0 && !o.inactiveIds?.length) return null;
 
   const sourceDigest = loreIndexSourceDigest(unique, o.inactiveIds);
 
@@ -117,13 +133,14 @@ export async function indexLoreEntries(o: IndexLoreOptions): Promise<IndexLoreRe
     // A degraded build updates fenced metadata/aliases but preserves physical
     // chunks for a later compatible provider. Dirty state keeps them unreadable.
     clearChunks: vectorStatus === 'indexed',
+    owner: o.owner,
   });
   if (begin.status !== 'started') {
     return {
       entries: 0,
       chunks: 0,
       aliases: 0,
-      failedEntries: unique.filter((p) => p.settingText.replace(/\s/g, '').length >= 5).length,
+      failedEntries: unique.filter(indexable).length,
       vectorStatus,
       indexState: 'unavailable',
     };
@@ -144,7 +161,7 @@ export async function indexLoreEntries(o: IndexLoreOptions): Promise<IndexLoreRe
     writeBatch.length = 0;
   };
   for (const p of unique) {
-    if (p.settingText.replace(/\s/g, '').length < 5) continue; // 空设定不索引
+    if (!indexable(p)) continue; // 空设定不索引
     const chunks = chunkLoreEntry(p, { maxLen, overlap });
     let vecs: number[][] = [];
     if (vectorProvider && dims > 0) {
@@ -191,6 +208,7 @@ export async function indexLoreEntries(o: IndexLoreOptions): Promise<IndexLoreRe
     retainedLoreIds: [...writtenLoreIds],
     aliases: aliasRows,
     publishReady: vectorStatus === 'indexed' && failedEntries === 0 && !staleBuild,
+    vectorModel: vectorProvider ? loreVectorModel(vectorProvider, maxLen, overlap) : undefined,
   });
   const indexState: IndexLoreResult['indexState'] = finalize === 'ready'
     ? 'ready'
@@ -221,18 +239,59 @@ export async function indexLoreEntries(o: IndexLoreOptions): Promise<IndexLoreRe
   };
 }
 
-function readSessionLoreIndexInput(mem: MemoryDb): {
+export function readSessionLoreIndexInput(mem: Pick<MemoryDb, 'db'>): {
   parsed: ParsedLore[];
   inactiveIds: number[];
 } {
-  const rows = mem.db.prepare('SELECT id, book, key, comment, content, constant, active FROM lorebook_entry').all() as {
-    id: number; book: string; key: string; comment: string; content: string; constant: number; active: number;
+  const rows = mem.db.prepare('SELECT id, uid, book, key, comment, content, constant, active FROM lorebook_entry ORDER BY id').all() as {
+    id: number; uid: string; book: string; key: string; comment: string; content: string; constant: number; active: number;
   }[];
   const parsed = rows
     .filter((r) => r.active === 1 && (r.content ?? '').trim().length > 0)
-    .map((r) => parseLoreEntry({ id: r.id, book: r.book, key: r.key, comment: r.comment, content: r.content, constant: r.constant, active: r.active }));
+    .map(({uid,...row}) => {
+      // Keep the numeric SQLite ID. A short module fact such as “钟表匠” is meaningful.
+      const parsed:ParsedLore = parseLoreEntry(row);
+      if (/^mod_[0-9a-f-]{36}_\d+$/.test(uid)) parsed.characterModule=true;
+      return parsed;
+    });
   const inactiveIds = rows.filter((r) => r.active === 0).map((r) => r.id);
   return { parsed, inactiveIds };
+}
+
+/** Resolve the exact local model and ordered SQLite input without loading any
+ * weights. Never take a provider, chunk text, alias or lore id from a package. */
+export function portableLorePlan(db: MemoryDb['db']) {
+  const provider = new TransformersEmbeddingProvider();
+  const source = readSessionLoreIndexInput({ db });
+  const sourceDigest = loreIndexSourceDigest(source.parsed, source.inactiveIds);
+  const dimensions = provider.dims;
+  const vectorModel = loreVectorModel(provider);
+  const windows: { id: number; seq: number; text: string }[] = [];
+  for (const entry of source.parsed.filter(indexable)) {
+    for (const chunk of chunkLoreEntry(entry, { maxLen: DEFAULT_CHUNK_LENGTH, overlap: DEFAULT_OVERLAP })) {
+      if ((windows.length + 1) * dimensions * 4 > 256 * 1024 * 1024) throw new Error('portable-vector-limit');
+      windows.push({ id: entry.id, seq: chunk.seq, text: chunk.text });
+    }
+  }
+  return {
+    windows, sourceDigest, vectorModel, dimensions,
+    async restore(pg: PgVectorStore, namespace: string, data: Buffer, owner?: string) {
+      if (pg.vectorDimensions !== dimensions || data.length !== windows.length * dimensions * 4) throw new Error('portable-vector-dimensions');
+      let next = 0;
+      // The standard builder owns the dirty generation, metadata and alias
+      // publication. An interrupted restore stays dirty and is rebuilt on open.
+      const cached: EmbeddingProvider = {
+        name: provider.name, modelId: provider.modelId, dims: dimensions,
+        async embed(text) {
+          if (windows[next]?.text !== text) throw new Error('portable-vector-order');
+          const offset = next++ * dimensions * 4;
+          return Array.from({ length: dimensions }, (_, i) => data.readFloatBE(offset + i * 4));
+        },
+        async embedBatch(texts) { return Promise.all(texts.map(text => this.embed(text))); },
+      };
+      return indexLoreEntries({ pg, namespace, owner, ...source, provider: cached });
+    },
+  };
 }
 
 export function sessionLoreIndexSourceDigest(mem: MemoryDb): string {
@@ -241,14 +300,16 @@ export function sessionLoreIndexSourceDigest(mem: MemoryDb): string {
 }
 
 /** 从会话 SQLite 世界书索引该会话命名空间（ChatSession 自动索引用）。
- *  无启用条目返回 null；provider=null 时只写文本/别名（无 ANN 向量，别名通道可用）。 */
+ *  无任何条目返回 null；provider=null 时只写文本/别名（无 ANN 向量，别名通道可用）。 */
 export async function indexSessionLore(
   mem: MemoryDb, pg: PgVectorStore, namespace: string, provider: EmbeddingProvider | null,
   log?: (msg: string) => void,
+  owner?: string,
 ): Promise<IndexLoreResult | null> {
   const source = readSessionLoreIndexInput(mem);
   return indexLoreEntries({
     pg,
+    owner,
     namespace,
     parsed: source.parsed,
     provider,

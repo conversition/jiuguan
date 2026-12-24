@@ -6,7 +6,7 @@ cd /d "%~dp0"
 rem ---- 电脑/手机共用唯一数据真值 ----
 rem 私有远程启动固定使用此目录；普通本地回退也必须继承同一 JG_USER_DATA_DIR，
 rem 否则会分别写入仓库 data/ 与手机私有库，形成看似“不同步”的两条时间线。
-set "JG_USER_DATA_DIR=%LOCALAPPDATA%\Jiuguan\a9-private-data"
+set "JG_USER_DATA_DIR=%LOCALAPPDATA%\Jiuguan\public-data"
 
 rem ---- v0.1 公开安全边界：所有自主 Agent 通道默认关闭 ----
 rem 本地/私有入口读取同一冻结 profile；用户明确配置前不会产生后台模型调用或业务写入。

@@ -8,12 +8,15 @@
  */
 import vm from 'node:vm';
 import { readFileSync, existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolve, dirname } from 'node:path';
 import { makeLodashMock } from './lodash.ts';
+import { prepareOfflineMvuScript, verifyOfflineVendorBundle } from './mvu-offline-resolver.ts';
 
 export interface MvuSandboxOptions {
-  /** 本地 vendor bundle 路径（默认 data/vendor/mvu-bundle.js） */
+  /** 本地 vendor bundle 路径（默认优先校验 manifest 并加载 data/vendor/mvu-headless-runtime.js） */
   bundlePath?: string;
+  /** 本地 vendor manifest.json 路径（默认 data/vendor/manifest.json） */
+  manifestPath?: string;
   /** mock 聊天数据（SillyTavern.getContext().chat） */
   chat?: unknown[];
   /** mock 角色数据 */
@@ -93,7 +96,7 @@ export class MvuSandbox {
     this.windowObj.toastr = toastr;
     this.windowObj.SillyTavern = sillyTavern;
 
-    this.context = vm.createContext(sandbox);
+    this.context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
   }
 
   /** 安装 Mvu 兼容 mock（bundle 为 ESM+酒馆 UI 依赖，沙箱不跑；用事件系统替代核心接口） */
@@ -153,18 +156,38 @@ export class MvuSandbox {
     this.injectGlobal('_', makeLodashMock());
   }
 
-  /** 加载本地 vendor bundle（MagVarUpdate）
-   *  注意：bundle 为 ESM + 酒馆 UI 依赖（Vue/jQuery/tavern_events/远程 import），沙箱无法直接运行；
-   *  实际迁移使用 installMvuMock() 提供兼容接口，此方法保留用于分析/未来改造。 */
+  /** 加载本地离线无头 MVU 内核（经 manifest.json SHA-256 验真） */
   loadBundle(): void {
-    const path = this.opts.bundlePath ?? resolve('data', 'vendor', 'mvu-bundle.js');
-    if (!existsSync(path)) throw new Error(`vendor bundle 不存在: ${path}（先运行 tools/cli/vendor-mvu.ts 下载）`);
-    const src = readFileSync(path, 'utf8');
-    if (/^\s*import\b/.test(src)) {
-      this.logs.push('[bundle] ESM 格式，沙箱跳过（使用 Mvu mock 替代）');
+    if (this.opts.bundlePath) {
+      if (!existsSync(this.opts.bundlePath)) {
+        throw new Error(`vendor bundle 不存在: ${this.opts.bundlePath}`);
+      }
+      const customSrc = readFileSync(this.opts.bundlePath, 'utf8');
+      if (/^\s*import\b/.test(customSrc)) {
+        this.logs.push('[bundle] ESM 格式，沙箱跳过（使用 Mvu mock 替代）');
+        return;
+      }
+      this.run(customSrc, 'mvu-bundle.js');
       return;
     }
-    this.run(src, 'mvu-bundle.js');
+    const manifestPath = this.opts.manifestPath ?? resolve('data', 'vendor', 'manifest.json');
+    const verified = verifyOfflineVendorBundle(manifestPath);
+    if (!verified.ok) {
+      throw new Error(`离线 MVU vendor 验真失败: ${verified.error ?? 'unknown'}（先运行 tools/cli/vendor-mvu.ts）`);
+    }
+    const runtimeEntry = verified.entries.find((e) => e.id === 'mvu-headless-runtime') ?? verified.entries[0];
+    const runtimePath = resolve(dirname(manifestPath), runtimeEntry.file);
+    const runtimeSrc = readFileSync(runtimePath, 'utf8');
+    this.run(runtimeSrc, runtimeEntry.file);
+    for (const key of ['z', 'Mvu', 'mvu', 'registerMvuSchema', 'eventOn', 'eventEmit']) {
+      if (this.windowObj[key] !== undefined) this.injectGlobal(key, this.windowObj[key]);
+    }
+  }
+
+  /** 解析并运行含登记远程 import 的角色卡 MVU/Schema 脚本（零网络，fail-closed） */
+  runOfflineScript(src: string, name = 'offline-mvu-script.js'): unknown {
+    const prepared = prepareOfflineMvuScript(src);
+    return this.run(prepared.code, name);
   }
 
   /** 运行引擎脚本（同步 IIFE；异步 init 由 mock setTimeout 驱动） */
@@ -179,7 +202,7 @@ export class MvuSandbox {
 
   /** 沙箱内执行表达式 */
   evalInSandbox(expr: string): unknown {
-    return vm.runInContext(expr, this.context);
+    return vm.runInContext(expr, this.context, { timeout: this.opts.timeoutMs ?? 5000 });
   }
 
   /** 等待引擎异步初始化完成（轮询 Mvu 出现） */

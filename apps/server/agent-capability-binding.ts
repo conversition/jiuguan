@@ -24,6 +24,8 @@ const TASK_CAPABILITIES: Readonly<Record<AgentTaskKind, readonly AgentSubcapabil
     'interactive.prelude', 'interactive.director', 'interactive.variableProposal',
   ),
   context_compiler: capabilities('context.compiler'),
+  // This is a separate task from worldbook repair but shares its operator kill switch.
+  worldbook_preparation: capabilities('maintenance.worldbook'),
   memory_consolidation: capabilities('maintenance.memory'),
   // The persisted compatibility task executes both the branch-index and Arc
   // projections in one shared loop, so either control must stop that loop.

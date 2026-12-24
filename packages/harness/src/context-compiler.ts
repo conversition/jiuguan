@@ -508,7 +508,9 @@ function normalizeContextCapsuleWithBudget(
     omitted: Object.freeze(omitted),
     coverage: Object.freeze({ requiredIds, retainedIds }),
   });
-  if (estimateTokens(JSON.stringify(capsule)) > structuredBudgetTokens) throw new Error('context-capsule-output-budget-exceeded');
+  const actualTokens = estimateTokens(JSON.stringify(capsule));
+  if (actualTokens > structuredBudgetTokens)
+    throw new ContextCapsuleCapacityError('context-capsule-output-budget-exceeded', 'normalized-json', actualTokens, structuredBudgetTokens);
   return capsule;
 }
 
@@ -529,7 +531,36 @@ export function parseContextCapsule(
   return normalizeContextCapsule(parsed, expectation);
 }
 
+/** Remove byte-identical normalized rows only; never infer or rewrite a claim. */
+export function deduplicateOversizedContextCapsule(content: string, expectation: ContextCompilerExpectation): ContextCapsuleV1 {
+  if (typeof content !== 'string' || content.length < 2 || content.length > 32_768)
+    throw new Error('context-capsule-output-budget-exceeded');
+  let parsed: unknown;
+  try { parsed = JSON.parse(content); } catch { throw new Error('context-capsule-json-invalid'); }
+  // Validate first, including all source, coverage, negative and conflict checks.
+  const validated = normalizeContextCapsuleWithBudget(parsed, expectation, 8_000);
+  const unique = <T>(items: readonly T[]): T[] => {
+    const seen = new Set<string>();
+    return items.filter(item => { const key = JSON.stringify(item); if (seen.has(key)) return false; seen.add(key); return true; });
+  };
+  const compact = { ...validated, facts: unique(validated.facts), causalTimeline: unique(validated.causalTimeline),
+    activeConstraints: unique(validated.activeConstraints), openThreads: unique(validated.openThreads),
+    negativeFacts: unique(validated.negativeFacts), unresolvedConflicts: unique(validated.unresolvedConflicts),
+    omitted: unique(validated.omitted) };
+  return normalizeContextCapsule(compact, expectation);
+}
+
 export const COMPACT_CONTEXT_CAPSULE_VERSION = 'context-capsule-v2' as const;
+/** Numeric-only evidence; the error message and failure semantics remain unchanged. */
+export class ContextCapsuleCapacityError extends Error {
+  readonly metric: 'normalized-json' | 'response-json' | 'rendered';
+  readonly actualTokens: number;
+  readonly limitTokens: number;
+  constructor(code: string, metric: ContextCapsuleCapacityError['metric'], actualTokens: number, limitTokens: number) {
+    super(code);
+    this.metric = metric; this.actualTokens = actualTokens; this.limitTokens = limitTokens;
+  }
+}
 const COMPACT_OPEN = `<上下文胶囊 version="${COMPACT_CONTEXT_CAPSULE_VERSION}">\n`;
 const COMPACT_CLOSE = '\n</上下文胶囊>';
 
@@ -562,7 +593,9 @@ export function parseAndRenderCompactContextCapsule(input: {
   if (typeof content !== 'string' || content.length < 2 || content.length > 200_000) {
     throw new Error('context-capsule-content-invalid');
   }
-  if (estimateTokens(content) > structuredLimit) throw new Error('context-capsule-structured-budget-exceeded');
+  const responseTokens = estimateTokens(content);
+  if (responseTokens > structuredLimit)
+    throw new ContextCapsuleCapacityError('context-capsule-structured-budget-exceeded', 'response-json', responseTokens, structuredLimit);
   let parsed: unknown;
   try { parsed = JSON.parse(content); } catch { throw new Error('context-capsule-json-invalid'); }
   const expectation = fields.expectation!.value as ContextCompilerExpectation;
@@ -593,7 +626,8 @@ export function parseAndRenderCompactContextCapsule(input: {
   if (!sections.length) throw new Error('context-capsule-rendered-content-empty');
   const renderedText = COMPACT_OPEN + sections.join('\n') + COMPACT_CLOSE;
   const renderedTokens = estimateTokens(renderedText);
-  if (renderedTokens > renderedLimit) throw new Error('context-capsule-rendered-budget-exceeded');
+  if (renderedTokens > renderedLimit)
+    throw new ContextCapsuleCapacityError('context-capsule-rendered-budget-exceeded', 'rendered', renderedTokens, renderedLimit);
   const hash = (text: string) => `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
   return Object.freeze({ capsule, renderedText, capsuleDigest: hash(JSON.stringify(capsule)),
     renderDigest: hash(renderedText), renderedTokens });

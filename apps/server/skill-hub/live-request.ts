@@ -12,7 +12,7 @@ import {
     type ServerAgentSkillContextBindingV1,
     type ServerAgentSkillSynchronousContextAuthorityPort,
 } from './context-authority.ts';
-import { createServerAgentSkillProfileAdmissionService } from './profile-admission-service.ts';
+import { createServerAgentSkillProfileAdmissionService } from './live-admission.ts';
 import {
     createServerAgentSkillPromptConsumer,
     createServerAgentSkillPromptCallGroup,

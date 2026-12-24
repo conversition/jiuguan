@@ -7,7 +7,6 @@ import {
   type AgentBudgetProfileV2,
 } from '../../packages/agent-policy/src/budget-profile.ts';
 import { interactiveBudgetProfileForAutonomy } from './interactive-runtime-config.ts';
-import { contextCompilerCanaryMatches, contextCompilerCanaryScope, type ContextCompilerCanaryScope } from './context-compiler-canary.ts';
 import type { ModelRuntimeProfile } from '../../packages/prompt/src/model-runtime-profile.ts';
 import {
   parseRuntimeSessionScope,
@@ -15,16 +14,13 @@ import {
   type RuntimeSessionScope,
 } from './managed-local-session-scope.ts';
 
-/** A shadow ticket is never eligible for the active Skill claim purpose. */
-export const CONTEXT_COMPILER_SHADOW_POLICY_VERSION = `${CONTEXT_COMPILER_POLICY_VERSION}-shadow` as const;
 
 export interface ContextCompilerRuntimeConfig {
-  readonly mode: 'off' | 'test-session' | 'shadow' | 'canary';
+  readonly mode: 'off' | 'test-session';
   readonly enabled: boolean;
   readonly sessionAllowlist: ReadonlySet<string>;
   readonly sessionScope: RuntimeSessionScope;
   readonly budgetProfile?: AgentBudgetProfileV2;
-  readonly canaryScope?: ContextCompilerCanaryScope;
 }
 
 /**
@@ -35,7 +31,39 @@ export interface ContextCompilerRuntimeConfig {
  */
 const OUTPUT_SHARE_OF_WINDOW = 0.125;
 const MIN_OUTPUT_TOKENS = 2_000;
-const MAX_WALL_MS = 30_000;
+const DEFAULT_WALL_MS = 30_000;
+const MAX_CONFIGURED_WALL_MS = 180_000;
+/** 默认修复轮数：1 次生成 + 2 次修复 = 最多 3 次调用。 */
+export const DEFAULT_CONTEXT_COMPILER_MAX_REPAIRS = 2;
+
+/**
+ * 上下文整理的有界修复轮数（0..4）。
+ *
+ * 「候选不合法/超预算 → 带着宿主的具体错误重压一次」原本只有 1 轮：第二轮再失败就直接
+ * `context-compiler-repair-exhausted`，用户看到的是「上下文整理失败，请重试」而重试必然再失败。
+ * 这里把它变成有界循环的轮数，同时预算侧的 `maxModelCalls/maxCostMicrousd/maxWallMs`
+ * 必须同步放大 —— 否则循环根本没被预算允许（旧配置写死 1 次调用）。
+ * 有界性仍由「同一错误 + 同一候选即停」与这个上限共同保证，不存在无限重试。
+ */
+export function contextCompilerMaxRepairs(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): number {
+  const raw = (env.JG_CONTEXT_COMPILER_MAX_REPAIRS ?? '').trim();
+  if (!raw) return DEFAULT_CONTEXT_COMPILER_MAX_REPAIRS;
+  if (!/^[0-4]$/u.test(raw)) throw new Error('JG_CONTEXT_COMPILER_MAX_REPAIRS 必须是 0..4 的整数');
+  return Number(raw);
+}
+
+/** Independent Compiler call ceiling, not an extension of any parent operation. */
+function contextCompilerWallMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_WALL_MS;
+  const value = raw.trim();
+  if (!/^[1-9]\d*$/u.test(value)) throw new Error('JG_CONTEXT_COMPILER_MAX_WALL_MS 必须是整数');
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1_000 || parsed > MAX_CONFIGURED_WALL_MS)
+    throw new Error('JG_CONTEXT_COMPILER_MAX_WALL_MS 必须在 1000..180000 毫秒范围内');
+  return parsed;
+}
 
 function positiveRate(value: string | undefined, name: string): number {
   const parsed = Number(value);
@@ -85,18 +113,24 @@ export function contextCompilerBudgetProfile(
   const pricedMaximum = Math.ceil(
     ((maxInputTokens * inputRate) + (maxOutputTokens * outputRate)) / 1_000_000,
   );
-  const maxCostMicrousd = Math.ceil(pricedMaximum * 1.25);
+  // 有界循环的额度：一次生成 + N 次修复，每轮都按最坏情况计价与计时。
+  // 不放大这三项，循环会被预算直接挡住（表现为「修复耗尽」而不是真的压缩过三次）。
+  const callAllowance = 1 + contextCompilerMaxRepairs(env);
+  const maxCostMicrousd = Math.ceil(pricedMaximum * 1.25) * callAllowance;
   return normalizeAgentBudgetProfile({
     ...base,
     lane: 'interactive',
-    maxSteps: 1,
-    maxModelCalls: 1,
+    maxSteps: callAllowance,
+    maxModelCalls: callAllowance,
     maxToolCalls: 0,
     maxWrites: 0,
     agentInputBudgetTokens: maxInputTokens,
     agentOutputBudgetTokens: maxOutputTokens,
     maxCostMicrousd,
-    maxWallMs: MAX_WALL_MS,
+    maxWallMs: Math.min(
+      MAX_CONFIGURED_WALL_MS,
+      contextCompilerWallMs(env.JG_CONTEXT_COMPILER_MAX_WALL_MS) * callAllowance,
+    ),
     maxToolResultChars: 0,
     maxFinalChars: 32_768,
     maxTraceSteps: 8,
@@ -122,8 +156,8 @@ export function parseContextCompilerRuntimeConfig(
   if (mode === 'off') return Object.freeze({
     mode: 'off', enabled: false, sessionAllowlist: new Set<string>(), sessionScope: 'exact',
   });
-  if (mode !== 'test-session' && mode !== 'shadow' && mode !== 'canary') {
-    throw new Error('JG_CONTEXT_COMPILER 只允许 off、test-session、shadow 或 canary');
+  if (mode !== 'test-session') {
+    throw new Error('JG_CONTEXT_COMPILER ??? off ? test-session');
   }
   if (env.JG_CONTEXT_COMPILER_ACK !== CONTEXT_COMPILER_POLICY_VERSION) {
     throw new Error(
@@ -132,9 +166,6 @@ export function parseContextCompilerRuntimeConfig(
   }
   const sessionAllowlist = exactSessionAllowlist(env.JG_CONTEXT_COMPILER_SESSION_IDS);
   const sessionScope = parseRuntimeSessionScope(env);
-  if (mode === 'canary' && (sessionScope !== 'exact' || sessionAllowlist.size !== 1)) {
-    throw new Error('context-canary-exact-session-required');
-  }
   if (sessionAllowlist.size === 0 && sessionScope === 'exact') {
     throw new Error('test-session 需要非空 JG_CONTEXT_COMPILER_SESSION_IDS 或显式 managed-local scope');
   }
@@ -143,11 +174,6 @@ export function parseContextCompilerRuntimeConfig(
     enabled: true,
     sessionAllowlist,
     sessionScope,
-    ...(mode === 'canary' ? { canaryScope: contextCompilerCanaryScope({
-      sessionId: [...sessionAllowlist][0]!, providerId: env.JG_CONTEXT_COMPILER_CANARY_PROVIDER ?? '',
-      model: env.JG_CONTEXT_COMPILER_CANARY_MODEL ?? '', profileDigest: env.JG_CONTEXT_COMPILER_CANARY_PROFILE ?? '',
-      minSamples: Number(env.JG_CONTEXT_COMPILER_CANARY_MIN_SAMPLES),
-    }) } : {}),
     budgetProfile: contextCompilerBudgetProfile(env, runtimeProfile),
   });
 }
@@ -155,16 +181,7 @@ export function parseContextCompilerRuntimeConfig(
 export function contextCompilerAllowsSession(
   config: ContextCompilerRuntimeConfig,
   sessionId: string,
-  binding?: Omit<ContextCompilerCanaryScope, 'minSamples' | 'sessionId'>,
 ): boolean {
   if (!config.enabled || !runtimeSessionScopeAllows(config.sessionScope, config.sessionAllowlist, sessionId)) return false;
-  if (config.mode === 'test-session') return true;
-  return config.mode === 'canary' && Boolean(config.canaryScope && binding
-    && contextCompilerCanaryMatches(config.canaryScope, { sessionId, ...binding }));
-}
-
-/** Shadow never grants the active compiler path. */
-export function contextCompilerAllowsShadowSession(config: ContextCompilerRuntimeConfig, sessionId: string): boolean {
-  return config.mode === 'shadow' && config.enabled
-    && runtimeSessionScopeAllows(config.sessionScope, config.sessionAllowlist, sessionId);
+  return config.mode === 'test-session';
 }

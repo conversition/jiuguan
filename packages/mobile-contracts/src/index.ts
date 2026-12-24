@@ -5,6 +5,8 @@ export {
   isProtocolCompatible,
 } from './version.ts';
 export type { ProtocolRange } from './version.ts';
+export { CHARACTER_LEARNING_KINDS, CHARACTER_LEARNING_STATUSES, CHARACTER_LEARNING_PHASES, isCharacterLearningSettings, isSubmitCharacterLearningJob, isPublicCharacterLearningJob } from './character-learning.ts';
+export type { CharacterLearningJobKind, CharacterLearningStatus, CharacterLearningPhase, CharacterLearningSettings, SubmitCharacterLearningJob, PublicCharacterLearningJob } from './character-learning.ts';
 export { DEFAULT_API_PROTOCOL, isServerMeta } from './meta.ts';
 export type {
   PublicProviderCapabilities,

@@ -403,6 +403,7 @@ export function readSessionDeletionBlockedFile(file: string, rawSessionId: strin
 
 export class SessionDeletionJournal {
   readonly #db: DatabaseSync;
+  readonly #path: string;
   readonly #now: () => string;
   #closed = false;
 
@@ -414,6 +415,7 @@ export class SessionDeletionJournal {
       throw new Error('session-deletion-privacy-directory-invalid');
     }
     const path = join(privacyDirectory, SESSION_DELETION_JOURNAL_DB_FILE);
+    this.#path = path;
     if (existsSync(path)) {
       const file = lstatSync(path);
       if (!file.isFile() || file.isSymbolicLink()) throw new Error('session-deletion-journal-file-invalid');
@@ -433,6 +435,22 @@ export class SessionDeletionJournal {
       throw error;
     }
     this.#now = options.now ?? (() => new Date().toISOString());
+  }
+
+  /** Synchronous side-store admission coordinated with durable deletion prepare. */
+  withAdmissionFence<T>(sessionId: string, work: () => T): T {
+    this.#assertOpen();
+    if (!isSafeOpaqueId(sessionId)) throw new Error('session-deletion-session-invalid');
+    const db = new DatabaseSync(this.#path);
+    try {
+      db.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');
+      if (db.prepare('SELECT 1 FROM session_deletion WHERE session_id=?').get(sessionId)) throw new Error('session-deleting');
+      const result = work();
+      if (result && typeof (result as { then?: unknown }).then === 'function') throw new Error('session-deletion-fence-async');
+      db.exec('COMMIT');
+      return result;
+    } catch (error) { if (db.isTransaction) db.exec('ROLLBACK'); throw error; }
+    finally { db.close(); }
   }
 
   prepare(input: SessionDeletionIdentity): Readonly<{ row: SessionDeletionJournalRow; replayed: boolean }> {

@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "installRoot": "runtime/voice",
+  "userDataRootPolicy": "inherit-JG_USER_DATA_DIR",
+  "sources": {
+    "voiceStudioRoot": "runtime/voice/VoiceStudio/resources",
+    "voiceStudioPython": "runtime/voice/voicestudio/python/cpython-3.11.15-windows-x86_64-none/python.exe",
+    "voiceStudioModel": "runtime/voice/voicestudio/models/omnivoice",
+    "analysisPython": "runtime/voice/voicestudio/python/cpython-3.11.15-windows-x86_64-none/python.exe",
+    "analysisRuntimeSite": "runtime/voice/voicestudio/venv/Lib/site-packages",
+    "analysisDependencies": "runtime/voice/analysis-deps-cp311",
+    "speakerModel": "runtime/voice/models/campplus/campplus.onnx",
+    "whisperModel": "runtime/voice/whisper/models/small.pt",
+    "whisperDevice": "cuda",
+    "expressionModel": "",
+    "expressionDependencies": "runtime/voice/analysis-deps-cp311",
+    "speakerDevice": "cuda",
+    "vadDevice": "cuda",
+    "vadOrtPythonPath": "runtime/voice/analysis-deps-cp311",
+    "vadModel": "runtime/voice/models/silero-vad-6.2.3/silero_vad.onnx",
+    "rvcRoot": "runtime/voice/rvc",
+    "rvcPython": "runtime/voice/rvc/runtime/python.exe",
+    "ffmpeg": "runtime/voice/rvc/ffmpeg.exe",
+    "ffprobe": "runtime/voice/rvc/ffprobe.exe",
+    "voiceStudioExe": "runtime/voice/VoiceStudio/VoiceStudio.exe"
+  },
+  "proposed": {
+    "workerHost": "127.0.0.1",
+    "workerPort": 17930,
+    "gpuConcurrency": 1,
+    "prefetchSegments": 1,
+    "reserveVramMiB": 2048,
+    "automaticWeightTraining": false,
+    "automaticReferenceVoice": true,
+    "externalTraining": false
+  }
+}

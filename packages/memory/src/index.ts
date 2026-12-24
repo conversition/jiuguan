@@ -20,7 +20,7 @@ export type {
 export { SCOPE_SESSION, SCOPE_MESSAGE, SCOPE_CHARACTER, SESSION_SCOPE_KEY, DEFAULT_BRANCH_KEY, CONTROL_HISTORY_EPOCH, CHARACTER_POOL_SQL, TURN_OBSERVATION_SQL } from './schema.ts';
 export { RetrievalEngine } from './retrieval.ts';
 export { cosine, encodeF32, decodeF32 } from './retrieval.ts';
-export type { RecallQuery, RecallHit, RecallResult } from './retrieval.ts';
+export type { RecallQuery, RecallHit, RecallResult, OriginalRecallSelection } from './retrieval.ts';
 export { WriteLoop } from './writer.ts';
 export {
   TurnOutcomeStore,

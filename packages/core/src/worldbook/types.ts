@@ -71,6 +71,8 @@ export interface SemanticActivatorOptions {
   thresholdMedium: number;
   /** 语义相似度温度缩放因子 */
   semanticTemperature: number;
+  /** Raw cosine minimum for vector-only supplemental matches. */
+  minSemanticCosine: number;
 }
 
 /** 语义索引就绪状态 */

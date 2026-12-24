@@ -32,6 +32,7 @@ export interface VideoPromptDeps {
   mem?: MemoryDb;
   /** 调用方生命周期；客户端断开、会话注销或设备撤销时中止所有上游模型请求。 */
   signal?: AbortSignal;
+  assertCurrentSource?: () => void;
 }
 
 export interface VideoPromptRunOptions {
@@ -39,6 +40,7 @@ export interface VideoPromptRunOptions {
   sequenceSfx?: string;
   /** 对白提取源：会话模式=buildChatWindow+选中文本；独立页=场景描述；空则跳过提取 */
   dialogueSource?: string;
+  onProgress?: (partial: { speakers: string[]; prompts: VideoPrompt[] }) => void;
 }
 
 export interface VideoPromptResult {
@@ -74,14 +76,22 @@ export class VideoPromptGenerator {
     // ② 声源名册：代码按首次出现顺序确定性分配 S1..Sn（跨批 ID 一致的唯一保障）
     const speakerMap = this.assignSpeakers(dialogue);
     const speakers = this.speakerRoster(speakerMap);
+    this.deps.assertCurrentSource?.();
+    opts.onProgress?.({ speakers, prompts: [] });
     // ③ 逐批并行转写
     const batchCount = Math.ceil(panels.length / VIDEO_PANELS_PER_BATCH);
     onStage?.('视频提示词', `共 ${panels.length} 镜 / ${batchCount} 批`);
     const styleAnchor = styleAnchorOf(panels);
+    const completed: VideoPrompt[] = [];
     const batches = Array.from({ length: batchCount }, (_, i) => {
       this.throwIfAborted();
       const batch = panels.slice(i * VIDEO_PANELS_PER_BATCH, (i + 1) * VIDEO_PANELS_PER_BATCH);
-      return this.genBatch(batch, dialogue, speakerMap, styleAnchor, opts.sequenceSfx ?? '');
+      return this.genBatch(batch, dialogue, speakerMap, styleAnchor, opts.sequenceSfx ?? '').then(result => {
+        this.throwIfAborted(); this.deps.assertCurrentSource?.();
+        completed.push(...result);
+        opts.onProgress?.({ speakers, prompts: [...completed].sort((a,b) => a.panel - b.panel) });
+        return result;
+      });
     });
     const prompts = (await Promise.all(batches)).flat().sort((a, b) => a.panel - b.panel);
 
@@ -92,6 +102,8 @@ export class VideoPromptGenerator {
     const passed = errors.length === 0;
     onStage?.('完成', `${prompts.length} 镜提示词 | VP ${passed ? 'PASS' : 'FAIL'} (${errors.length} errors, ${warnings.length} warns)`);
     const markdown = renderVideoPromptMarkdown(prompts, speakers, passed);
+    this.throwIfAborted();
+    this.deps.assertCurrentSource?.();
     this.persist(prompts, speakers, passed);
     return { prompts, speakers, validation, passed, errors, warnings, markdown };
   }
@@ -175,6 +187,7 @@ export class VideoPromptGenerator {
 
   // ── 内部工具（对齐 storyboard-orchestrator callTool：非流式 complete + 工具调用 + content 兜底 + 失败浮出）──
   private async callTool(toolName: string, system: string, user: string): Promise<string | null> {
+    this.deps.assertCurrentSource?.();
     try {
       const tool = Object.values(this.tools).find((t) => (t as { function?: { name?: string } }).function?.name === toolName);
       if (!tool) {
@@ -190,21 +203,29 @@ export class VideoPromptGenerator {
           round: this.deps.round,
           lane: 'video_prompt',
           callIndex: this.modelCallIndex++,
+          beforeDispatch: () => this.deps.assertCurrentSource?.(),
+          beforeAdapterDispatch: () => this.deps.assertCurrentSource?.(),
         },
       );
       const tc = res.toolCalls.find((t) => t.name === toolName);
       if (!tc) {
         // 模型直接返回 JSON 文本而非工具调用 → 交给上层 safeParseStage 容错解析
         if (res.content) return res.content;
-        this.modelFailures.push(`模型未调用工具 ${toolName}（finish=${res.finishReason}）`);
+        const finish = ['stop', 'length', 'tool_calls', 'content_filter'].includes(res.finishReason ?? '') ? res.finishReason : 'unknown';
+        this.modelFailures.push(`模型未调用工具 ${toolName}（finish=${finish}）`);
         return null;
       }
       return tc.arguments ?? null;
     } catch (e) {
       if (this.deps.signal?.aborted) throw e;
-      const msg = (e as Error).message.slice(0, 200);
-      this.modelFailures.push(`模型调用失败 ${toolName}: ${msg}`);
-      console.warn(`[视频提示词] ${toolName} 调用失败: ${msg.slice(0, 120)}`);
+      this.deps.assertCurrentSource?.();
+      const code = (e as { code?: unknown; diagnosticCode?: unknown })?.code;
+      const diagnostic = (e as { diagnosticCode?: unknown })?.diagnosticCode;
+      if (['provider-rate-limited', 'provider-authentication-failed', 'provider-timeout', 'provider-upstream-unavailable'].includes(String(diagnostic))
+        || ['storyboard-input-budget-exceeded', 'storyboard-output-budget-exceeded', 'deepseek-rmb-budget-exhausted', 'deepseek-rmb-reconciliation-required'].includes(String(code))
+        || e instanceof Error && ['storyboard-input-budget-exceeded', 'storyboard-output-budget-exceeded', 'deepseek-rmb-budget-exhausted', 'deepseek-rmb-reconciliation-required'].includes(e.message)) throw e;
+      this.modelFailures.push(`模型调用失败 ${toolName}: 模型服务调用失败`);
+      console.warn(`[视频提示词] ${toolName} 调用失败 detail=redacted`);
       return null;
     }
   }

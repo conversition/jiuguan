@@ -485,11 +485,18 @@ export function isServerAuthDescriptor(value: unknown): value is ServerAuthDescr
   return true;
 }
 
+/** 与持久化 auth_device / auth_pairing DDL 对齐的字段长度上限。 */
+export const AUTH_DISPLAY_NAME_MAX = 64;
+export const AUTH_CLIENT_INSTANCE_ID_MIN = 8;
+export const AUTH_CLIENT_INSTANCE_ID_MAX = 64;
+
 export function isPairingDeviceClaim(value: unknown): value is PairingDeviceClaim {
   return isGuardedRecord(value, ['displayName', 'platform', 'clientInstanceId'])
-    && isBoundedText(value.displayName, 120)
+    && isBoundedText(value.displayName, AUTH_DISPLAY_NAME_MAX)
     && isDevicePlatform(value.platform)
-    && (value.clientInstanceId === undefined || isSafeOpaqueId(value.clientInstanceId, 160));
+    && (value.clientInstanceId === undefined
+      || (isSafeOpaqueId(value.clientInstanceId, AUTH_CLIENT_INSTANCE_ID_MAX)
+        && value.clientInstanceId.length >= AUTH_CLIENT_INSTANCE_ID_MIN));
 }
 
 export function isPairRequest(value: unknown): value is PairRequest {
@@ -590,7 +597,7 @@ export function isIssuePairingCodeRequest(value: unknown): value is IssuePairing
       || (Number.isSafeInteger(value.ttlSeconds)
         && Number(value.ttlSeconds) >= 30
         && Number(value.ttlSeconds) <= 3600))
-    && (value.displayNameHint === undefined || isBoundedText(value.displayNameHint, 120));
+    && (value.displayNameHint === undefined || isBoundedText(value.displayNameHint, AUTH_DISPLAY_NAME_MAX));
 }
 
 export function isIssuedPairingCode(value: unknown): value is IssuedPairingCode {

@@ -97,7 +97,7 @@ pnpm build
 标准用户数据目录是：
 
 ```powershell
-$jgDataDir = Join-Path $env:LOCALAPPDATA 'Jiuguan\a9-private-data'
+$jgDataDir = Join-Path $env:LOCALAPPDATA 'Jiuguan\public-data'
 ```
 
 安装 Agent 只能确认路径，不得枚举或读取既有内容。若该目录已存在，smoke test 必须使用

@@ -1,0 +1,19 @@
+{
+  "composition": [
+    "^(?:\\d+\\+? *|one |two |multiple )?(?:girls?|boys?|wom[ae]n|m[ae]n|people|persons?|characters?|couples?)$",
+    "^(?:solo(?: focus)?|duo|trio|group(?: shot)?|no humans|female focus|male focus|pov|eye contact|direct gaze|facing (?:the )?(?:viewer|camera)|looking (?:at|toward|away|back|down|up|to).*)$",
+    "^(?:(?:extreme )?close ?up|portrait|profile|full body|upper body|cowboy shot|bust|wide shot|from (?:above|below|side|behind)|centered(?: composition)?|simple background|white background|standing|sitting|smiling|smile|正视|直视镜头|看向观众|单人|双人|特写|半身|全身)$"
+  ],
+  "identity": [
+    "^(?:character|copyright|series|franchise) *:",
+    "^(?:azur lane|blue archive|genshin impact|honkai(?: star rail| impact)?|arknights|fate/grand order|touhou|vocaloid|hatsune miku|formidable)$",
+    "\\([^)]+\\)$",
+    "(?:^| )(?:eyes|hair|bangs|ponytail|braids?|outfit|uniform|shirt|dress|skirt|boots)$"
+  ],
+  "artist": [
+    "^(?:@|artist *:|by |<lora:)",
+    "^(?:masterpiece|best quality|high quality|great quality|amazing quality|very aesthetic|absurdres|highres|newest|latest|year \\d+|score[_ ]?\\d.*)$",
+    "(?:^| )(?:style|brushwork|brush ?strokes?|line ?art|line ?work|ink|watercolou?r|painting|illustration|shading|hatching|sketch|pastel|wash|impasto|art|texture|palette|print|strokes?|gouache|colou?rs?|pigments?|painterly|rendering|aesthetic|monochrome|graphic|charcoal|pencil|oil|woodcut|cel shaded|halftone|cine(?:matic)? lighting|soft lighting|rim lighting|volumetric lighting|ambient lighting|dramatic lighting|film grain|depth of field|anime style|painterly cine)(?: |$)",
+    " \\((?:artist|illustrator|art style|medium)\\)$"
+  ]
+}

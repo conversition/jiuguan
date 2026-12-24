@@ -60,10 +60,9 @@ import {
 import { createServerBuiltinAgentSkillPack } from './builtin-source-pack.ts';
 import { SERVER_DOMAIN_SOURCE_CONTRACTS, SERVER_DOMAIN_SOURCE_DISPOSITIONS,
   domainSourceContractFor, domainSourceDispositionFor } from './domain-source-contracts.ts';
-import { SERVER_AGENT_SKILL_PROFILE_ADMISSION_VERSION } from './profile-admission-service.ts';
+import { SERVER_AGENT_SKILL_PROFILE_ADMISSION_VERSION } from './live-admission.ts';
 import { SERVER_AGENT_SKILL_PROFILE_POLICY_VERSION } from './profile-policy-registry.ts';
 import { SERVER_AGENT_SKILL_SOURCE_AUTHORITY_SNAPSHOT_VERSION } from './source-authority-registry.ts';
-import { createRpScenarioHc1Index } from '../agent-loop-rp-scenario-template.ts';
 import { NSFW_SCENE_SKILL_SOURCE_VERSION, NSFW_SCENE_SKILL_RECEIPT_VERSION }
   from '../../../packages/session/public/nsfw-scene-skill.ts';
 import { NSFW_SCENE_SKILL_HOST_VERSION } from './nsfw-scene-host.ts';
@@ -832,6 +831,3 @@ export function createServerAgentContractIndex(): AgentContractIndexV1 {
 }
 
 export const SERVER_AGENT_CONTRACT_INDEX = createServerAgentContractIndex();
-
-/** RP declarations are visible without extending the exact live Profile routes or granting execution. */
-export const SERVER_RP_SCENARIO_CONTRACT_INDEX = createRpScenarioHc1Index();

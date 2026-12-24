@@ -23,7 +23,7 @@ import {
   type AgentAdmissionLeaseAuthorityPort,
   type ServerAgentSkillAdmissionContextAuthorityPort,
   type ServerAgentSkillAdmissionContextSnapshotV1,
-} from './profile-admission-service.ts';
+} from './live-admission.ts';
 
 /** Exact host registration. A model/request cannot choose its own consumer identity. */
 export interface ServerAgentSkillContextBindingV1 {

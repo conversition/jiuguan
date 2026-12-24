@@ -12,6 +12,7 @@
     "./events": "./dist/events.js",
     "./http": "./dist/http.js",
     "./turn-jobs": "./dist/turn-jobs.js",
+    "./character-learning": "./dist/character-learning.js",
     "./maintenance-jobs": "./dist/maintenance-jobs.js",
     "./auth": "./dist/auth.js",
     "./files": "./dist/files.js",

@@ -52,3 +52,19 @@ Thumbs.db
 .DS_Store
 .idea/
 .vscode/
+
+# Operator-owned media and optional local engines
+/runtime/
+/art-library/
+/models/
+/skills/
+/tools/voice/config.local.json
+**/__pycache__/
+*.pyc
+*.safetensors
+*.ckpt
+*.onnx
+*.pt
+*.pth
+*.gguf
+*.jgsession

@@ -9,6 +9,131 @@
  *  - display 三阶段管线 applyDisplayRules：GLA 场景块抽令牌 + 注入 HTML 抽令牌，其它规则不触碰注入产物
  */
 import { extractGalBlocks } from './gal.ts';
+import { applyPresetBodyDisplay, type PresetBodyRules } from './preset-body-rules.ts';
+
+const NARRATIVE_TAGS = ['think', 'thinking', 'thought', 'think_nya', 'report_nya'];
+const META_HEADINGS = ['【当前环境与状态】', '【行动选择】'];
+export interface NarrativeFilterOptions { readonly preserveCharacterThought?: boolean }
+
+/** Incremental parser shared by the stream and whole-text cleaning paths. */
+export function createNarrativeStreamFilter(options: NarrativeFilterOptions = {}): { push(chunk: string): string; flush(): string } {
+  let input = '';
+  let mode: 'text' | 'thought' | 'meta' = 'text';
+  let thoughtTag = '';
+  let lineStart = true;
+  let whitespace = '';
+  let hasText = false;
+  let ended = false;
+
+  const cleanWhitespace = (value: string): string => value.replace(/(?:\r?\n){3,}/g, match => {
+    const first = match.startsWith('\r\n') ? '\r\n' : '\n';
+    return first + first;
+  });
+  const emit = (value: string): string => {
+    let out = '';
+    for (const char of value) {
+      if (/\s/.test(char)) { whitespace += char; continue; }
+      let prefix = cleanWhitespace(whitespace);
+      if (!hasText) prefix = prefix.replace(/^(?:[ \t]*\r?\n)+/, '');
+      out += prefix + char;
+      whitespace = '';
+      hasText = true;
+    }
+    return out;
+  };
+  const consume = (count: number): string => {
+    const value = input.slice(0, count);
+    input = input.slice(count);
+    for (const c of value) lineStart = c === '\n' ? true : c === '\r' ? lineStart : false;
+    return value;
+  };
+  const tags = NARRATIVE_TAGS.filter(name => !options.preserveCharacterThought || name !== 'thought');
+  const tagHead = new RegExp(`^<(/?)(${tags.join('|')})~?(?=[\\s/>])`, 'i');
+  const tagPrefixes = tags.flatMap(name => [`<${name}`, `</${name}`, `<${name}~`, `</${name}~`]);
+  const process = (final: boolean): string => {
+    let out = '';
+    while (input) {
+      if (mode === 'meta') {
+        // Only a new heading or bracketed section marker ends a meta section.
+        const newline = input.indexOf('\n');
+        if (newline < 0 && !final) break;
+        const line = newline < 0 ? input : input.slice(0, newline + 1);
+        if (/^[ \t]*(?:#{1,6}[ \t]+|【[^】\r\n]+】)/.test(line)
+          && !/^[ \t]*(?:#{1,6}[ \t]*)?【(?:当前环境与状态|行动选择)】/.test(line)) {
+          mode = 'text';
+          lineStart = true;
+          continue;
+        }
+        consume(line.length);
+        continue;
+      }
+      if (input[0] === '<') {
+        const head = tagHead.exec(input);
+        if (head) {
+          const tail = /^(?:[^"'<>]|"[^"]*"|'[^']*')*>/.exec(input.slice(head[0].length));
+          if (!tail) { if (final) consume(input.length); break; }
+          const selfClosing = tail[0].endsWith('/>');
+          consume(head[0].length + tail[0].length);
+          const tag = head[2]!.toLowerCase();
+          if (!head[1] && !selfClosing && (mode === 'text'
+            || (thoughtTag === 'think' && (tag === 'think_nya' || tag === 'report_nya')))) {
+            mode = 'thought';
+            thoughtTag = tag;
+          } else if (mode === 'thought' && head[1] && tag === thoughtTag) mode = 'text';
+          continue;
+        }
+        const trailingThinkComment = /^<!--\s*<\/think\s*>\s*-->/i.exec(input);
+        if (trailingThinkComment) { consume(trailingThinkComment[0].length); continue; }
+        const lower = input.toLowerCase();
+        if (tagPrefixes.some(candidate => candidate.startsWith(lower))
+          || '<!--</think>-->'.startsWith(lower.replace(/\s/g, ''))) {
+          if (final) consume(input.length);
+          break;
+        }
+      }
+      if (mode === 'thought') { consume(1); continue; }
+      if (lineStart) {
+        // Retain an undecided line prefix, including Markdown heading syntax.
+        const prefix = /^[ \t]*(?:#{1,6}[ \t]*)?/.exec(input)?.[0] ?? '';
+        const rest = input.slice(prefix.length);
+        if (META_HEADINGS.some(heading => rest.startsWith(heading))) {
+          consume(prefix.length + META_HEADINGS.find(heading => rest.startsWith(heading))!.length);
+          mode = 'meta';
+          continue;
+        }
+        if (META_HEADINGS.some(heading => rest !== '' && heading.startsWith(rest))) {
+          if (final) consume(input.length);
+          break;
+        }
+        if (!final && rest === '') break;
+      }
+      out += emit(consume(1));
+    }
+    return out;
+  };
+  return {
+    push(chunk) {
+      if (ended) return '';
+      input += chunk;
+      return process(false);
+    },
+    flush() {
+      if (ended) return '';
+      ended = true;
+      let out = process(true);
+      // Remove blank lines at the end without removing horizontal paragraph spacing.
+      out += cleanWhitespace(whitespace).replace(/(?:\r?\n[ \t]*)+$/, '');
+      whitespace = '';
+      return out;
+    },
+  };
+}
+
+/** Remove non-narrative model output before persisting it. */
+export function stripNonNarrativeBlocks(text: string, options?: NarrativeFilterOptions): string {
+  const filter = createNarrativeStreamFilter(options);
+  return filter.push(text) + filter.flush();
+}
 
 /** 提取"GLA 前端界面"规则的外链引擎 URL（find 命中 <gal_inface> 且 replace 引用外链页），供外部前端备选路径 */
 function galExternalUrlHint(find: string, replace: string): string | undefined {
@@ -105,15 +230,11 @@ export function applyRegexRules(text: string, rules: RegexRule[], scope: RegexSc
     if (!r.enabled || (r.scope !== scope && r.scope !== 'both')) continue;
     const re = parseFindRegex(r.findRegex);
     if (!re) continue;
-    let hits = 0;
-    const replaced = out.replace(re, (...args) => {
-      hits++;
-      return r.replaceString;
-    });
-    if (hits > 0) {
-      applied.push(r.name);
-      out = replaced;
-    }
+    re.lastIndex = 0;
+    if (!re.test(out)) continue;
+    re.lastIndex = 0;
+    out = out.replace(re, r.replaceString);
+    applied.push(r.name);
   }
   return { text: out, applied, count: applied.length };
 }
@@ -125,11 +246,14 @@ export function applyRegexRules(text: string, rules: RegexRule[], scope: RegexSc
 export function applyDisplayRules(
   text: string,
   rules: RegexRule[],
+  options: { preset?: PresetBodyRules; streaming?: boolean } = {},
 ): { text: string; applied: string[]; injected: string[]; gal: string[] } {
   // Phase 0：GLA 场景块抽令牌（gal[] 保留块内脚本，前端 GalStage 消费；块对其它规则不可见）
   const { text: gText, gal } = extractGalBlocks(text);
   const injectRules = rules.filter((r) => r.inject && r.enabled);
-  const otherRules = rules.filter((r) => !r.inject);
+  const preserveCharacterThought = options.preset?.innerVoice;
+  const otherRules = rules.filter((r) => !r.inject
+    && !(preserveCharacterThought && r.id === 'builtin-thinking-thought' && r.source === 'builtin'));
   // Phase A：注入 → 令牌（占位符先于一切 strip 被消费，如 <StatusPlaceHolderImpl/> 先注入后 strip 不抢先）
   const fragments = new Map<string, string>();
   let tokenized = gText;
@@ -146,6 +270,14 @@ export function applyDisplayRules(
       return token;
     });
     if (hits > 0) injected.push(r.name);
+  }
+  if (options.preset) {
+    const prose = options.streaming ? tokenized : stripNonNarrativeBlocks(tokenized, { preserveCharacterThought });
+    tokenized = applyPresetBodyDisplay(prose, options.preset, options.streaming, html => {
+      const token = `\x00JGPRESET${fragments.size}\x00`;
+      fragments.set(token, html);
+      return token;
+    });
   }
   // Phase B：其余 display 规则（注入 HTML 不在文本里，对其完全不可见）
   const mid = applyRegexRules(tokenized, otherRules, 'display');
@@ -171,6 +303,8 @@ export const DEFAULT_REGEX_RULES: RegexRule[] = [
   { id: 'builtin-user-input', name: 'user_input 标签', findRegex: '</?user_input>', replaceString: '', enabled: true, scope: 'display', source: 'builtin', order: 10 },
   { id: 'builtin-persona-set', name: '人设生成块 人物设定/开场白', findRegex: '/<(?:人物设定|开场白)>[\\s\\S]*?<\\/(?:人物设定|开场白)>/gi', replaceString: '', enabled: false, scope: 'display', source: 'builtin', order: 11 },
   { id: 'builtin-html-fence', name: '```html 代码围栏（开局 HTML）', findRegex: '/^```html\\s*[\\s\\S]*?```$/gi', replaceString: '', enabled: false, scope: 'display', source: 'builtin', order: 12 },
+  { id: 'builtin-thinking-thought', name: '思维链 thinking/thought 与残余标签', findRegex: '/<(think|thinking|thought)>[\\s\\S]*?(?:<\\/\\1>|$)|<\\/?(?:think|thinking|thought)>/gi', replaceString: '', enabled: true, scope: 'display', source: 'builtin', order: 1.1 },
+  { id: 'builtin-narrative-meta', name: '环境状态与行动选择元区块', findRegex: '/^[ \\t]*(?:#{1,6}[ \\t]*)?【(?:当前环境与状态|行动选择)】[\\s\\S]*?(?=^[ \\t]*(?:#{1,6}[ \\t]+(?!【(?:当前环境与状态|行动选择)】)|【(?!(?:当前环境与状态|行动选择)】)[^】\\r\\n]+】)|(?![\\s\\S]))/gm', replaceString: '', enabled: true, scope: 'display', source: 'builtin', order: 1.2 },
 ];
 
 /** 从卡片 extensions.regex_scripts 智能导入规则

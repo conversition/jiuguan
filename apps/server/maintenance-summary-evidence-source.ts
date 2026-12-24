@@ -14,7 +14,7 @@ export function openMaintenanceSummaryEvidenceSource(path: string, rawSessionId:
     (MaintenanceSummaryEvidenceSource & Readonly<{
         hasEvidenceBindings(): boolean;
         committer: Pick<MemorySummaryMaintenanceCommitter,
-            'readSummaryWriteEvidence' | 'readAgentLoopSummaryWriteEvidence'>;
+            'readSummaryWriteEvidence'>;
     }>) | null {
     agentClosureToken(rawSessionId, 'summary-evidence-session');
     if (!existsSync(path)) return null;
@@ -64,7 +64,6 @@ export function openMaintenanceSummaryEvidenceSource(path: string, rawSessionId:
             }),
             committer: Object.freeze({
                 readSummaryWriteEvidence: (runId: string) => committer.readSummaryWriteEvidence(runId),
-                readAgentLoopSummaryWriteEvidence: (runId: string) => committer.readAgentLoopSummaryWriteEvidence(runId),
             }), close: () => db.close(),
         });
     } catch (error) { db.close(); throw error; }

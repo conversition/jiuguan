@@ -97,6 +97,9 @@ export function readBoundedJsonBody(
 
 /** Respect Node response backpressure and wake on disconnect/error. */
 export function waitForResponseDrain(res: ServerResponse): Promise<void> {
+  if (res.destroyed || res.closed || res.writableEnded || res.socket?.destroyed) {
+    return Promise.reject(new Error('client closed'));
+  }
   if (!res.writableNeedDrain) return Promise.resolve();
   return new Promise<void>((resolve, reject) => {
     const cleanup = (): void => {

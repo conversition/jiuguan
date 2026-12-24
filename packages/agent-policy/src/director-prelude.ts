@@ -7,6 +7,8 @@ export const DIRECTOR_PRELUDE_REASON_CODES = Object.freeze([
   'unresolved-arc-dependency',
   'npc-goal-conflict',
   'important-turning-point',
+  'explicit-plot-planning',
+  'plot-planning-paused',
   'no-director-signal',
 ] as const);
 
@@ -20,6 +22,7 @@ export interface DirectorPreludeFacts {
   readonly npcGoalConflictCount: number;
   readonly remoteEvidenceGapCount: number;
   readonly importantTurningPoint: boolean;
+  readonly plotRequest?: 'advance' | 'payoff' | 'pause';
 }
 
 export interface DirectorPreludeDecision {
@@ -43,6 +46,9 @@ export function normalizeDirectorPreludeFacts(input: DirectorPreludeFacts): Dire
   if (typeof input.hasStableRevision !== 'boolean' || typeof input.importantTurningPoint !== 'boolean') {
     throw new TypeError('directorPreludeFacts booleans are invalid');
   }
+  if (input.plotRequest !== undefined && !['advance', 'payoff', 'pause'].includes(input.plotRequest)) {
+    throw new TypeError('directorPreludeFacts plotRequest is invalid');
+  }
   return Object.freeze({
     routingDigest: input.routingDigest,
     hasStableRevision: input.hasStableRevision,
@@ -51,6 +57,8 @@ export function normalizeDirectorPreludeFacts(input: DirectorPreludeFacts): Dire
     npcGoalConflictCount: count(input.npcGoalConflictCount, 'npcGoalConflictCount'),
     remoteEvidenceGapCount: count(input.remoteEvidenceGapCount, 'remoteEvidenceGapCount'),
     importantTurningPoint: input.importantTurningPoint,
+    // Keep the existing facts digest stable on turns without an explicit request.
+    ...(input.plotRequest ? { plotRequest: input.plotRequest } : {}),
   });
 }
 
@@ -72,10 +80,12 @@ export function evaluateDirectorPrelude(input: DirectorPreludeFacts): DirectorPr
   if (facts.unresolvedDependencyCount > 0) { matched.add('unresolved-arc-dependency'); score += 2; }
   if (facts.npcGoalConflictCount > 0) { matched.add('npc-goal-conflict'); score += 3; }
   if (facts.importantTurningPoint) { matched.add('important-turning-point'); score += 2; }
+  if (facts.plotRequest === 'pause') matched.add('plot-planning-paused');
+  else if (facts.plotRequest) { matched.add('explicit-plot-planning'); score += 2; }
   if (matched.size === 0) matched.add('no-director-signal');
   return Object.freeze({
     policyVersion: DIRECTOR_PRELUDE_POLICY_VERSION,
-    verdict: facts.hasStableRevision && score >= 2 ? 'would-direct' : 'skip-direct',
+    verdict: facts.hasStableRevision && facts.plotRequest !== 'pause' && score >= 2 ? 'would-direct' : 'skip-direct',
     score,
     reasonCodes: Object.freeze(DIRECTOR_PRELUDE_REASON_CODES.filter((code) => matched.has(code))),
     factsDigest: directorPreludeFactsDigest(facts),

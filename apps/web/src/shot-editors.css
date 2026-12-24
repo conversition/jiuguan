@@ -1,0 +1,60 @@
+.se-panel {
+  container: shot-editor / inline-size;
+  min-width: 0;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+.se-panel fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
+.se-panel summary { cursor: pointer; color: var(--ink-2); padding-block: 7px; }
+.se-panel .se-layer > summary { color: var(--ink-1); font-size: 14px; font-weight: 600; }
+.se-layer > summary small { margin-inline-start: 4px; font-weight: 400; }
+.se-panel :is(.se-sub,.se-attributes,.se-preview) summary { font-size: 12px; }
+.se-sub > summary, .se-preview > summary { color: var(--accent-ink); }
+.se-panel :is(button,input,textarea,select) { max-width: 100%; min-width: 0; font-size: 13px; }
+.se-panel button { white-space: normal; }
+.se-panel label { display: grid; gap: 3px; margin-block: 7px 0; min-width: 0; font-size: 12px; color: var(--ink-3); }
+.se-panel label :is(input,select,textarea) { width: 100%; }
+.se-nav, .se-save { background: var(--bg-elev); padding-block: 8px; }
+.se-nav { position: sticky; top: 0; z-index: 1; border-bottom: 1px solid var(--border); }
+.se-points,.se-heading,.se-track,.se-add,.se-actions,.se-save { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.se-points { margin-block: 6px 2px; max-height: min(18dvh,145px); overflow: auto; font-variant-numeric: tabular-nums; }
+.se-points button { padding: 4px 8px; }
+.se-points button[aria-pressed=true] {
+  background: var(--bg-hover); color: var(--accent-ink); border-color: var(--accent-ink); font-weight: 600;
+}
+.se-layer { padding-block: 6px 12px; border-bottom: 1px solid var(--border); }
+.se-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); column-gap: 8px; }
+.se-layer > .se-heading { margin-top: 12px; }
+.se-heading { justify-content: space-between; }
+.se-heading > select { flex: 1 1 130px; }
+.se-heading > .se-add { flex: 1 0 100%; }
+.se-heading strong { font-size: 13px; color: var(--ink-1); }
+.se-heading button,.se-track button { padding: 3px 7px; font-size: 12px; }
+.se-track { margin-block: 4px; }
+.se-panel .se-track input { flex: 0 1 68px; padding: 5px; font-variant-numeric: tabular-nums; }
+.se-panel :is(.se-asset,.se-entity) {
+  margin-block: 6px; background: var(--bg-card); border: 1px solid var(--border); border-radius: 6px;
+  padding: 8px;
+}
+.se-entity { --role: var(--ink-3); }
+.se-entity[data-role=primary] { --role: var(--accent-ink); }
+.se-entity[data-role=secondary] { --role: var(--ok); }
+.se-entity .se-heading > select {
+  color: var(--role); background: color-mix(in srgb,var(--role) 6%,var(--bg-card));
+  font-size: 12px; flex: 0 0 120px; font-weight: 600;
+}
+.se-entity .se-attributes summary { padding-bottom: 0; color: var(--ink-3); }
+.se-add { margin-block: 8px; }
+.se-add input { flex: 1 1 88px; }
+.se-actions { margin-block: 12px 5px; }
+.se-actions button { flex: 1 1 auto; }
+.se-save { position: sticky; bottom: 0; border-top: 1px solid var(--border); }
+.se-save small { margin-right: auto; }
+.se-preview p { white-space: pre-wrap; font-size: 12px; }
+@container shot-editor (max-width: 260px) {
+  .se-grid { grid-template-columns: minmax(0,1fr); }
+  .se-nav,.se-save { position: static; }
+}
+@container shot-editor (min-width: 480px) {
+  .se-entity .se-grid { grid-template-columns: repeat(4,minmax(0,1fr)); }
+}

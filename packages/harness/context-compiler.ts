@@ -5,6 +5,7 @@ export {
     CONTEXT_CAPSULE_VERSION,
     CONTEXT_COMPILER_POLICY_VERSION,
     ContextCapsuleCache,
+    ContextCapsuleCapacityError,
     partitionContextCompilerSources,
     buildContextCompilerModelRequest,
     buildContextCompilerRepairRequest,
@@ -12,6 +13,7 @@ export {
     type ContextCompilerRepairIssue,
     contextCompilerSourceDigest,
     parseContextCapsule,
+    deduplicateOversizedContextCapsule,
     COMPACT_CONTEXT_CAPSULE_VERSION,
     parseAndRenderCompactContextCapsule,
 } from './src/context-compiler.ts';

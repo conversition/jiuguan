@@ -1,4 +1,4 @@
-import { GameTurnSchema } from './turn.ts';
+import { GameTurnSchema, MemoryDeltaSchema, PlanSchema } from './turn.ts';
 
 /** Private repair feedback: messages may contain model data and must not be logged. */
 export interface GameTurnRepairIssue {
@@ -18,6 +18,30 @@ const safePath = (path: readonly (string | number)[]): boolean => path.length > 
   && path[0] !== 'prose' && path.length <= 32
   && path.every(part => typeof part === 'string' ? part.length > 0 && !forbidden.has(part)
     : Number.isSafeInteger(part) && part >= 0);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Treat explicit null as omission only for these already-defaulted fields. */
+export function normalizeGameTurnRepairCandidate(candidate: unknown): unknown {
+  if (!isRecord(candidate) || !isRecord(candidate.plan)) return candidate;
+  const plan = candidate.plan;
+  const parallelIsNull = plan.parallel === null;
+  const lock = plan.nsfw_lock;
+  const repairedLock = isRecord(lock) && lock.locked === null
+    ? { ...lock, locked: PlanSchema.shape.nsfw_lock.parse(undefined).locked }
+    : lock;
+  if (!parallelIsNull && repairedLock === lock) return candidate;
+  return {
+    ...candidate,
+    plan: {
+      ...plan,
+      ...(parallelIsNull ? { parallel: PlanSchema.shape.parallel.parse(undefined) } : {}),
+      ...(repairedLock !== lock ? { nsfw_lock: repairedLock } : {}),
+    },
+  };
+}
 
 /** Exact paths and schema diagnostics for a private, bounded repair request. */
 export function getGameTurnRepairIssues(candidate: unknown): GameTurnRepairIssue[] {
@@ -56,6 +80,39 @@ export function canRepairGameTurn(candidate: unknown): boolean {
     } else if (typeof last !== 'string') return false;
     return !Object.hasOwn(target, last) || primitive((target as Record<string | number, unknown>)[last]);
   });
+}
+
+/** Drop only malformed optional structures, never bypass the scalar repair contract. */
+export function salvageGameTurnAttachments(candidate: unknown): unknown | null {
+  if (!isRecord(candidate) || typeof candidate.prose !== 'string' || !candidate.prose.trim()
+    || canRepairGameTurn(candidate)) return null;
+  const issues = getGameTurnRepairIssues(candidate);
+  const fields = new Set(['state_changes', 'new_events', 'character_deltas']);
+  if (!issues.length || !issues.every(({ path }) =>
+    (path[0] === 'memory_delta' && typeof path[1] === 'string' && fields.has(path[1])
+      && !(path[1] === 'character_deltas' && (path[3] === 'changes' || path[3] === 'newEntity')))
+    || (path[0] === 'plan' && path[1] === 'roadmap') || path[0] === 'story_index_seed')) return null;
+  const result = structuredClone(candidate);
+  for (const field of fields) {
+    if (!issues.some(issue => issue.path[0] === 'memory_delta' && issue.path[1] === field)) continue;
+    if (!isRecord(result.memory_delta)) return null;
+    const raw = result.memory_delta[field];
+    const items = Array.isArray(raw) ? raw : isRecord(raw) ? [raw] : [];
+    const valid = items.filter(item => MemoryDeltaSchema.safeParse({ delta_summary: '', [field]: [item] }).success);
+    let low = 0, high = valid.length;
+    while (low < high) {
+      const count = Math.ceil((low + high) / 2);
+      if (MemoryDeltaSchema.safeParse({ delta_summary: '', [field]: valid.slice(0, count) }).success) low = count;
+      else high = count - 1;
+    }
+    result.memory_delta[field] = valid.slice(0, low);
+  }
+  if (issues.some(issue => issue.path[0] === 'plan' && issue.path[1] === 'roadmap')) {
+    if (!isRecord(result.plan)) return null;
+    result.plan.roadmap = {};
+  }
+  if (issues.some(issue => issue.path[0] === 'story_index_seed')) delete result.story_index_seed;
+  return GameTurnSchema.safeParse(result).success ? result : null;
 }
 
 /** Apply only direct scalar error fields. The caller binds the candidate to the current run. */

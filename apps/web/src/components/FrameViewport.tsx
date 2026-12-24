@@ -34,13 +34,12 @@ export function FrameViewport({
     ? clampFrameDimension(reportedWidth, MIN_WIDTH, MAX_WIDTH, MIN_WIDTH)
     : 0;
   const rawHeight = expanded ? naturalHeight : Math.min(naturalHeight, COMPACT_MAX_HEIGHT);
-  const scale = fit && naturalWidth > 0 && availableWidth > 0
+  // 只有当卡片显式溢出宿主列宽时才锁定固定画布宽并等比缩放；否则始终以 100% 铺满阅读区，避免 320px 锁死。
+  const overflowLayout = naturalWidth > 0 && availableWidth > 0 && naturalWidth > availableWidth + 4;
+  const scale = fit && overflowLayout
     ? Math.min(1, availableWidth / naturalWidth)
     : 1;
-  // Keep the document's measured layout width stable. Expanding it to the
-  // host width would make clientWidth feed back as a new natural width after
-  // fullscreen/sidebar resizes, progressively shrinking the card on return.
-  const layoutWidth = naturalWidth;
+  const layoutWidth = overflowLayout ? naturalWidth : 0;
   const visualWidth = layoutWidth > 0 ? layoutWidth * scale : availableWidth;
   const visualHeight = Math.max(MIN_HEIGHT * Math.min(1, scale), rawHeight * scale);
   const frameStyle = useMemo<React.CSSProperties>(() => ({
@@ -53,7 +52,10 @@ export function FrameViewport({
   useEffect(() => {
     const body = bodyRef.current;
     if (!body) return;
-    const measure = () => setAvailableWidth(body.clientWidth);
+    const measure = () => {
+      const nextWidth = body.clientWidth;
+      setAvailableWidth((prev) => (Math.abs(nextWidth - prev) > 1 ? nextWidth : prev));
+    };
     measure();
     const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
     observer?.observe(body);

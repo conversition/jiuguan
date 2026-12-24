@@ -4,7 +4,6 @@ import type { MaintenanceRuntimeObservation } from './maintenance-harness-servic
 import { MAINTENANCE_POLICY_VERSION, type MaintenanceTaskKind } from './maintenance-types.ts';
 import {
   MAINTENANCE_CAPABILITY_PROTOCOL_KILL_REASON,
-  MAINTENANCE_MULTI_TASK_PROTOCOL_KILL_REASON,
 } from './maintenance-protocol-reasons.ts';
 
 export {
@@ -27,11 +26,8 @@ const TASK_INCIDENT_GROUP: Readonly<Record<MaintenanceTaskKind, string>> = Objec
 });
 
 /**
- * Persists value-free diagnostics and applies a two-level circuit breaker:
- * one failed run stops only its task capabilities; two distinct incident
- * groups in one uninterrupted failed-run streak stop the whole Maintenance
- * Lane. A clean or self-corrected valid run resets that streak. Superseded
- * window completions remain auditable but cannot affect current controls.
+ * A short streak of unrecovered failures pauses only the affected capability.
+ * Clean runs reset the streak; old-window completions remain diagnostic only.
  */
 export function recordMaintenanceProtocolCircuit(
   store: AgentControlStore,
@@ -51,7 +47,7 @@ export function recordMaintenanceProtocolCircuit(
     outcome: input.outcome,
     rejections: input.rejections,
   });
-  if (!recorded.currentWindow || input.outcome !== 'failed') {
+  if (!recorded.currentWindow || input.outcome !== 'failed' || recorded.sameGroupFailureStreak < 3) {
     return Object.freeze({
       stoppedCapabilities: Object.freeze([]),
       failureStreakIncidentGroups: recorded.failureStreakIncidentGroups,
@@ -80,26 +76,9 @@ export function recordMaintenanceProtocolCircuit(
       if (store.capabilityControl(capabilityId).killedReason === null) throw error;
     }
   }
-  let laneEscalated = false;
-  if (recorded.failureStreakIncidentGroups.length >= 2) {
-    const current = store.get('maintenance');
-    if (current.desiredState !== 'killed') {
-      try {
-        store.killCas(
-          'maintenance', MAINTENANCE_MULTI_TASK_PROTOCOL_KILL_REASON, current.revision,
-        );
-        laneEscalated = true;
-      } catch (error) {
-        // An operator, safety circuit, or another protocol worker may win after
-        // our read. Never overwrite its reason and never turn that benign race
-        // into a failed Maintenance job; propagate only if the Lane is still live.
-        if (store.get('maintenance').desiredState !== 'killed') throw error;
-      }
-    }
-  }
   return Object.freeze({
     stoppedCapabilities: Object.freeze(stoppedCapabilities),
     failureStreakIncidentGroups: recorded.failureStreakIncidentGroups,
-    laneEscalated,
+    laneEscalated: false,
   });
 }

@@ -26,10 +26,11 @@ import {
 
 /** 会话默认有效期：30 天。计划未固定数值，作为常量与测试固定。 */
 export const DEFAULT_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-/** device claim 的显示名上限（与契约 isPairingDeviceClaim 的 120 一致）。 */
-const DISPLAY_NAME_MAX = 120;
-/** clientInstanceId 上限（与契约 isSafeOpaqueId(…,160) 一致）。 */
-const CLIENT_INSTANCE_ID_MAX = 160;
+/** device claim 的显示名上限（与 DB CHECK 及契约对齐为 64 字符）。 */
+const DISPLAY_NAME_MAX = 64;
+/** clientInstanceId 长度上下限（与 DB CHECK 8..64 对齐）。 */
+const CLIENT_INSTANCE_ID_MIN = 8;
+const CLIENT_INSTANCE_ID_MAX = 64;
 
 export interface PairServiceDeviceClaim {
   readonly displayName: string;
@@ -115,8 +116,8 @@ function requirePlatform(value: unknown): DevicePlatformValue {
 
 function requireClientInstanceId(value: unknown): string | null {
   if (value === undefined || value === null) return null;
-  if (typeof value !== 'string' || value.length === 0 || value.length > CLIENT_INSTANCE_ID_MAX) {
-    throw new AuthStorageError('invalid-layout', 'clientInstanceId 必须是 1..160 字符或省略');
+  if (typeof value !== 'string' || value.length < CLIENT_INSTANCE_ID_MIN || value.length > CLIENT_INSTANCE_ID_MAX) {
+    throw new AuthStorageError('invalid-layout', 'clientInstanceId 必须是 8..64 字符或省略');
   }
   return value;
 }

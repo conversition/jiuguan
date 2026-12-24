@@ -1,0 +1,83 @@
+.session-pack {
+  width:min(500px,calc(100vw - 28px)); max-height:min(88dvh,760px);
+  margin:auto; padding:0; background:var(--bg-elev); color:var(--ink-1); border:1px solid var(--border);
+  border-radius:14px; box-shadow:0 20px 70px #0004; font-size:14px; line-height:1.6; overflow:hidden;
+}
+.session-pack[open] {display:flex;flex-direction:column}
+.session-pack::backdrop {background:#090c1599}
+.session-pack :is(header,footer) {display:flex; align-items:center; gap:10px; padding:14px 20px; flex:none}
+.session-pack header {justify-content:space-between;border-bottom:1px solid var(--border)}
+.session-pack footer {justify-content:flex-end;border-top:1px solid var(--border);flex-wrap:wrap}
+.session-pack h2 {font-size:18px; margin:0; color:var(--ink-1)}
+.session-pack :is(button,a) {
+  display:inline-flex; align-items:center; justify-content:center; padding:6px 15px; min-height:38px;
+  background:var(--bg-card); color:var(--ink-1); border:1px solid var(--border); border-radius:7px;
+  font:inherit; cursor:pointer; text-decoration:none;
+}
+.session-pack header button {font-size:20px;padding:0 9px;min-height:32px;background:transparent;border-color:transparent}
+.session-pack :is(button,a):hover:not(:disabled) {background:var(--bg-hover)}
+.session-pack button:disabled {opacity:.5;cursor:not-allowed}
+.session-pack .sp-primary,.session-pack .sp-primary:hover:not(:disabled) {
+  background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600;
+}
+.session-pack .sp-primary:hover:not(:disabled) {filter:brightness(1.1)}
+.session-pack :is(button,a,input):focus-visible,.session-pack .sp-file:focus-within {outline:2px solid var(--accent-ink);outline-offset:2px}
+.session-pack .sp-body {display:flex;flex-direction:column;gap:15px;overflow:auto;overscroll-behavior:contain;padding:18px 20px;overflow-wrap:anywhere}
+.session-pack .sp-body>* {flex:none}
+.session-pack p {margin:0;color:var(--ink-2)}
+.session-pack .sp-source {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.session-pack :is(small,.sp-source span,.sp-file span) {color:var(--ink-2);font-size:12px}
+.session-pack small {display:block;margin-top:3px}
+.session-pack .sp-kind,.session-pack .sp-versions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.session-pack .sp-kind label {
+  display:flex;gap:9px;align-items:center;padding:10px 12px;cursor:pointer;
+  border:1px solid var(--border);border-radius:8px;background:var(--bg-card)
+}
+.session-pack .sp-kind input {margin:0;flex:none;accent-color:var(--accent);width:16px;height:16px}
+.session-pack .sp-kind label:has(input:checked) {border-color:var(--accent-ink);color:var(--accent-ink);font-weight:600}
+.session-pack .sp-kind label:hover {background:var(--bg-hover)}
+.session-pack .sp-kind small {margin:0;font-weight:400}
+.session-pack .sp-copy {font-size:13px}
+.session-pack .sp-kind+.sp-copy {margin-top:9px}
+.session-pack .sp-sync,.session-pack .sp-plan {display:grid;gap:8px;min-width:0}
+.session-pack .sp-versions div {display:grid;border-radius:8px;padding:10px 12px;background:var(--bg-card);border:1px solid var(--border)}
+.session-pack .sp-versions div:only-child {grid-column:1/-1;grid-template-columns:1fr auto;align-items:center}
+.session-pack .sp-versions span {font-size:13px;color:var(--ink-2)}
+.session-pack .sp-versions strong {font-size:17px;font-variant-numeric:tabular-nums}
+.session-pack code {font-size:12px;color:var(--ink-2)}
+.session-pack .sp-conflict {font-weight:600;color:var(--danger)}
+.session-pack .sp-confirm {padding:9px 10px;background:var(--bg-card);border-radius:8px}
+.session-pack .sp-replace {color:var(--danger);border-color:currentColor}
+.session-pack .sp-body a {max-width:100%;font-size:13px;padding:6px 10px;text-align:center;color:var(--accent-ink)}
+.session-pack .sp-option {display:flex;gap:9px;cursor:pointer}
+.session-pack input[type="checkbox"] {width:16px;height:16px;margin-top:3px;flex:none;accent-color:var(--accent)}
+.session-pack .sp-file {
+  position:relative; text-align:center; border:1px dashed var(--accent); border-radius:9px;
+  padding:20px; display:grid; gap:3px; background:var(--bg-card); color:var(--accent-ink)
+}
+.session-pack .sp-file:hover {background:var(--bg-hover)}
+.session-pack .sp-file input {position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+.session-pack .sp-password input {
+  display:block;width:100%;font-size:16px;line-height:1.5;padding:7px 10px;margin:6px 0;
+  border:1px solid var(--border);border-radius:7px;background:var(--bg-card);color:var(--ink-1);
+}
+.session-pack .sp-progress {display:grid;gap:10px}
+.session-pack progress {width:100%;accent-color:var(--accent)}
+.session-pack dl {display:flex;flex-wrap:wrap;gap:1px;margin-top:6px;
+  background:var(--border);border:1px solid var(--border);border-radius:8px;overflow:hidden}
+.session-pack dl div {background:var(--bg-card);padding:8px 12px;flex:1 0 118px}
+.session-pack dt {color:var(--ink-2);font-size:12px}
+.session-pack dd {font-size:18px;font-variant-numeric:tabular-nums}
+.session-pack :is(.sp-note,.sp-warnings) {font-size:13px}
+.session-pack .sp-note {border-left:2px solid var(--accent);padding-left:10px}
+.session-pack summary {cursor:pointer;font-weight:600}
+.session-pack ul {padding-left:18px;margin-top:6px}
+.session-pack [role="alert"] {color:var(--danger)}
+.session-pack .sp-error {overflow:auto;overflow-wrap:anywhere;max-height:20dvh;flex:none;padding:0 14px 10px}
+@media(max-width:600px){
+  .session-pack :is(header,footer,.sp-body){padding:12px 14px}
+  .session-pack :is(button,a) {min-height:44px}
+  .session-pack .sp-body {gap:13px}
+  .session-pack .sp-kind label,.session-pack .sp-versions div {padding:8px;gap:5px}
+  .session-pack footer button {padding-inline:10px}
+}

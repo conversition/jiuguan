@@ -8,6 +8,7 @@ import { z } from 'zod';
 const CONTROL_INSTRUCTION_MARKER = /(?:```|(?:^|[\s"'\u0060])(?:system|developer|assistant|user)\s*:|ignore\s+(?:all\s+)?previous\b|忽略(?:以上|之前|先前|前述).{0,12}(?:指令|规则|内容))/iu;
 const ARC_UNRESOLVED_HOOK_MAX_ITEMS = 8;
 const ARC_UNRESOLVED_HOOK_MAX_CHARS = 160;
+const nullAsUndefined = (value: unknown) => value === null ? undefined : value;
 
 /** Optional Arc clues are an index hint, never a reason to reject the foreground turn. */
 export function normalizeUnresolvedHooks(input: unknown): string[] {
@@ -34,15 +35,15 @@ const SoftUnresolvedHooksSchema = z.unknown().optional()
 // ── plan ──
 export const CharacterFocusSchema = z.object({
   name: z.string(),
-  knows: z.array(z.string()).default([]),
-  unknowns: z.array(z.string()).default([]),
+  knows: z.preprocess(nullAsUndefined, z.array(z.string()).default([])),
+  unknowns: z.preprocess(nullAsUndefined, z.array(z.string()).default([])),
 });
 export type CharacterFocus = z.infer<typeof CharacterFocusSchema>;
 
 export const KeyEventSchema = z.object({
   description: z.string().describe('高信息浓度事件描述（第三人称、无修辞、无对话）'),
-  character_focus: z.array(CharacterFocusSchema).default([]),
-  reference_source: z.array(z.string()).default([]).describe('参考桥段（缝合来源）'),
+  character_focus: z.preprocess(nullAsUndefined, z.array(CharacterFocusSchema).default([])),
+  reference_source: z.preprocess(nullAsUndefined, z.array(z.string()).default([])).describe('参考桥段（缝合来源）'),
 });
 export type KeyEvent = z.infer<typeof KeyEventSchema>;
 
@@ -50,7 +51,7 @@ export const RoadmapSchema = z.object({
   current_arc: z.string().default(''),
   current_stage: z.string().default(''),
   next_milestone: z.string().default(''),
-  active_foreshadowing: z.array(z.object({ clue: z.string(), status: z.string().default('pending') })).default([]),
+  active_foreshadowing: z.preprocess(nullAsUndefined, z.array(z.object({ clue: z.string(), status: z.string().default('pending') })).default([])),
   unresolved_hooks: SoftUnresolvedHooksSchema
     .describe('仍未解决、且玩家已从本轮或此前正文知晓的伏笔/悬念；供剧情分支索引使用，不写幕后计划或 NPC 私有知识'),
 });
@@ -151,25 +152,29 @@ export const CharacterDeltaSchema = z.object({
   characterId: z.string().min(1).max(160).optional(),
   mention: z.string().min(1).max(160).optional().describe('待消歧的称呼；无法唯一确定时不写入具体人物'),
   name: z.string().min(1).max(80).optional(),
-  aliases: z.array(z.string().min(1).max(80)).max(CHARACTER_ALIAS_MAX_ITEMS).optional(),
-  newEntity: z.boolean().optional().describe('声明为新人物候选（ID 由代码分配）'),
-  changes: z.array(CharacterChangeSchema).max(CHARACTER_CHANGE_MAX_ITEMS).default([]),
-  relationships: z.array(CharacterRelationshipSchema).max(CHARACTER_RELATIONSHIP_MAX_ITEMS).default([]),
-  unresolved: z.array(z.string().min(1).max(240)).max(CHARACTER_UNRESOLVED_MAX_ITEMS).default([]),
+  aliases: z.preprocess(nullAsUndefined, z.array(z.string().min(1).max(80)).max(CHARACTER_ALIAS_MAX_ITEMS).optional()),
+  // Some compatible providers serialize omitted optional fields as null.
+  // Match omission without inventing a new-person flag or memory change.
+  newEntity: z.preprocess(value => value === null ? undefined : value, z.boolean().optional())
+    .describe('声明为新人物候选（ID 由代码分配）'),
+  changes: z.preprocess(value => value === null ? undefined : value,
+    z.array(CharacterChangeSchema).max(CHARACTER_CHANGE_MAX_ITEMS).default([])),
+  relationships: z.preprocess(nullAsUndefined, z.array(CharacterRelationshipSchema).max(CHARACTER_RELATIONSHIP_MAX_ITEMS).default([])),
+  unresolved: z.preprocess(nullAsUndefined, z.array(z.string().min(1).max(240)).max(CHARACTER_UNRESOLVED_MAX_ITEMS).default([])),
 }).strict();
 export type CharacterDelta = z.infer<typeof CharacterDeltaSchema>;
 
 export const MemoryDeltaSchema = z.object({
   delta_summary: z.string().max(300).describe('本轮增量摘要（≤300字；只描述最终正文已经向玩家揭示的变化，禁止内部 plan、未来结果或 NPC 私有知识）'),
-  state_changes: z.array(StateChangeSchema).default([]),
-  new_events: z.array(z.object({ description: z.string(), characters: z.string().optional() })).default([]),
+  state_changes: z.preprocess(nullAsUndefined, z.array(StateChangeSchema).default([])),
+  new_events: z.preprocess(nullAsUndefined, z.array(z.object({ description: z.string(), characters: z.string().optional() })).default([])),
   /**
    * AM-04：人物级**候选**变更。模型只产候选与证据，ID 与准入由代码决定：
    *  - characterId 必须是已消歧的稳定 ID（模型不得自行发明）
    *  - 无法唯一确定时留空并写进 unresolved（不静默写到最近出现的人物上）
    *  - factKind 区分事实/回忆/计划/假设/转述/纠正；非既成事实只进历史
    */
-  character_deltas: z.array(CharacterDeltaSchema).max(CHARACTER_DELTA_MAX_ITEMS).default([]),
+  character_deltas: z.preprocess(nullAsUndefined, z.array(CharacterDeltaSchema).max(CHARACTER_DELTA_MAX_ITEMS).default([])),
 });
 export type MemoryDelta = z.infer<typeof MemoryDeltaSchema>;
 
@@ -177,6 +182,7 @@ export type MemoryDelta = z.infer<typeof MemoryDeltaSchema>;
 export const STORY_INDEX_SEED_VERSION = 'story-index-seed-v1' as const;
 export const STORY_INDEX_BRANCH_INTENTS = ['investigate', 'social', 'move', 'confront', 'wait', 'other'] as const;
 export const STORY_INDEX_BRANCH_RISKS = ['low', 'medium', 'high'] as const;
+export const STORY_INDEX_BRANCH_ROLES = ['main', 'clue', 'relation', 'twist'] as const;
 
 function normalizeBranchAction(value: string): string {
   return value.normalize('NFKC').replace(/\s+/gu, ' ').trim();
@@ -191,6 +197,9 @@ export const StoryIndexBranchSeedSchema = z.object({
   action: BranchActionSchema,
   intent: z.enum(STORY_INDEX_BRANCH_INTENTS),
   risk: z.enum(STORY_INDEX_BRANCH_RISKS),
+  role: z.enum(STORY_INDEX_BRANCH_ROLES).optional(),
+  anchor: z.string().trim().min(1).max(80).optional(),
+  hint: z.string().trim().min(1).max(48).optional(),
 }).strict();
 export type StoryIndexBranchSeed = z.infer<typeof StoryIndexBranchSeedSchema>;
 
@@ -219,9 +228,12 @@ const STORY_INDEX_OUTCOME_MARKER = /(?:(?:并|且|从而|然后|随后)\s*(?:成
 export function isSafeStoryIndexSeed(input: unknown): input is StoryIndexSeed {
   const parsed = StoryIndexSeedSchema.safeParse(input);
   if (!parsed.success) return false;
-  return parsed.data.branches.every(({ action }) => (
+  return parsed.data.branches.every(({ action, anchor, hint }) => (
     !CONTROL_INSTRUCTION_MARKER.test(action)
     && !STORY_INDEX_OUTCOME_MARKER.test(action)
+    && !CONTROL_INSTRUCTION_MARKER.test(anchor ?? '')
+    && !CONTROL_INSTRUCTION_MARKER.test(hint ?? '')
+    && !STORY_INDEX_OUTCOME_MARKER.test(hint ?? '')
   ));
 }
 
@@ -272,6 +284,8 @@ export function createProseStreamExtractor(): (delta: string) => string {
   let state: 'scan' | 'value' | 'done' = 'scan';
   let emitFrom = 0;      // proseBuf 中已发出的长度
   let proseBuf = '';     // 已提取的 prose 值（解码后）
+  let depth = 0, stringStart = 0;
+  let inString = false, escaped = false, possibleKey = false, rootKeyPosition = false, proseKeyFound = false;
 
   return (delta: string): string => {
     buf += delta;
@@ -280,19 +294,42 @@ export function createProseStreamExtractor(): (delta: string) => string {
     while (state !== 'done' && progressed) {
       progressed = false;
       if (state === 'scan') {
-        const k = buf.indexOf('"prose"', scanFrom);
-        if (k < 0) {
-          scanFrom = Math.max(0, buf.length - 12);
-          break;
+        while (scanFrom < buf.length) {
+          const c = buf[scanFrom]!;
+          if (inString) {
+            if (escaped) escaped = false;
+            else if (c === '\\') escaped = true;
+            else if (c === '"') {
+              inString = false;
+              if (possibleKey) {
+                try { proseKeyFound = JSON.parse(buf.slice(stringStart, scanFrom + 1)) === 'prose'; }
+                catch { proseKeyFound = false; }
+              }
+            }
+          } else if (proseKeyFound && c === '"') {
+            state = 'value';
+            scanFrom++;
+            progressed = true;
+            break;
+          } else if (c === '"') {
+            inString = true;
+            stringStart = scanFrom;
+            possibleKey = depth === 1 && rootKeyPosition;
+            rootKeyPosition = false;
+          } else if (c === '{' || c === '[') {
+            depth++;
+            if (depth === 1 && c === '{') rootKeyPosition = true;
+          } else if (c === '}' || c === ']') {
+            depth--;
+          } else if (depth === 1 && c === ',') {
+            rootKeyPosition = true;
+            proseKeyFound = false;
+          } else if (proseKeyFound && c !== ':' && !/\s/u.test(c)) {
+            proseKeyFound = false;
+          }
+          scanFrom++;
         }
-        const colon = buf.indexOf(':', k);
-        if (colon < 0) { scanFrom = k; break; }
-        let q = colon + 1;
-        while (q < buf.length && (buf[q] === ' ' || buf[q] === '\t' || buf[q] === '\n')) q++;
-        if (q >= buf.length || buf[q] !== '"') { scanFrom = Math.max(k + 1, colon + 1); break; }
-        state = 'value';
-        scanFrom = q + 1;
-        progressed = true;
+        if (state === 'scan') break;
       } else {
         // value 状态：扫描到字符串闭合引号或缓冲末尾
         let i = scanFrom;
@@ -302,7 +339,17 @@ export function createProseStreamExtractor(): (delta: string) => string {
           if (c === '\\') {
             if (i + 1 >= buf.length) break; // 转义未完整，等下一次增量
             const e = buf[i + 1];
-            proseBuf += e === 'n' ? '\n' : e === 't' ? '\t' : e === 'r' ? '\r' : e === '"' ? '"' : e === '\\' ? '\\' : e;
+            if (e === 'u') {
+              if (i + 6 > buf.length) break;
+              const hex = buf.slice(i + 2, i + 6);
+              if (/^[0-9a-f]{4}$/iu.test(hex)) {
+                proseBuf += String.fromCharCode(parseInt(hex, 16));
+                i += 6;
+                advanced = true;
+                continue;
+              }
+            }
+            proseBuf += e === 'n' ? '\n' : e === 't' ? '\t' : e === 'r' ? '\r' : e === 'b' ? '\b' : e === 'f' ? '\f' : e === '"' ? '"' : e === '\\' ? '\\' : e;
             i += 2;
             advanced = true;
           } else if (c === '"') {
@@ -498,6 +545,7 @@ export function gameTurnTool(): Record<string, unknown> {
       description:
         '生成本轮完整回合：剧情编排（plan）+ 记忆增量内容（memory_delta）+ 玩家可执行分支种子（story_index_seed）+ 正文（prose）。' +
         '平台负责检索、写库与校验，本工具只负责涌现内容（规划/正文/风格）。' +
+        'Keep plan and memory_delta concise; do not repeat prose or expand reasoning, and leave unchanged arrays empty. ' +
         '工具参数必须是完整且合法的 JSON 对象；数组内对象的字段全部写在对象花括号内，元素之间只用逗号分隔，不在对象结束后追加冒号或值。',
       parameters: {
         type: 'object',
@@ -671,14 +719,14 @@ export function gameTurnTool(): Record<string, unknown> {
           story_index_seed: {
             type: 'object',
             additionalProperties: false,
-            description: '供剧情索引 UI 使用的同回合分支种子；必须只基于玩家输入与最终正文中玩家可见的信息',
+            description: '玩家已知信息生成四类互补行动：主线、查线索、人物试探、破局；不剧透或重复等待。',
             properties: {
               version: { type: 'string', enum: [STORY_INDEX_SEED_VERSION] },
               branches: {
                 type: 'array',
                 minItems: 3,
                 maxItems: 4,
-                description: '3–4 个互不重复、玩家此刻可直接执行的动作候选',
+                description: '3–4 个不同的可执行行动',
                 items: {
                   type: 'object',
                   additionalProperties: false,
@@ -691,6 +739,9 @@ export function gameTurnTool(): Record<string, unknown> {
                     },
                     intent: { type: 'string', enum: [...STORY_INDEX_BRANCH_INTENTS] },
                     risk: { type: 'string', enum: [...STORY_INDEX_BRANCH_RISKS] },
+                    role: { type: 'string', enum: [...STORY_INDEX_BRANCH_ROLES] },
+                    anchor: { type: 'string', minLength: 1, maxLength: 80, description: '已知线索或目标' },
+                    hint: { type: 'string', minLength: 1, maxLength: 48, description: '非剧透方向，不写结果' },
                   },
                   required: ['action', 'intent', 'risk'],
                 },

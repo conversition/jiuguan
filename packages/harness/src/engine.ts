@@ -374,6 +374,7 @@ export async function runBoundedLoop(input: HarnessLoopInput): Promise<HarnessRe
     if (!validated.ok) {
       invalidSteps += 1;
       const rejectionCode = safeToolRejectionCode(validated.rejectionCode);
+      const rejectionHint = safeToolRejectionCode(validated.rejectionHint);
       trace.push({
         kind: 'tool-invalid',
         detail: rejectionCode
@@ -382,7 +383,7 @@ export async function runBoundedLoop(input: HarnessLoopInput): Promise<HarnessRe
       });
       messages.push({
         role: 'tool',
-        content: `UNTRUSTED_TOOL_RESULT\n${rejectionCode ?? 'schema-rejected'}`,
+        content: `UNTRUSTED_TOOL_RESULT\n${rejectionCode ?? 'schema-rejected'}${rejectionHint ? `\n${rejectionHint}` : ''}`,
         toolCallId: tool.name,
       });
       if (invalidSteps > maxInvalid) {

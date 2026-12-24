@@ -50,6 +50,7 @@ export type TurnJobValue = {
 };
 
 export interface CreateServerTurnJobInput {
+  recoverCandidateRunId?: string;
   sessionId: string;
   action: TurnJobAction;
   requestId: string;
@@ -77,6 +78,8 @@ export interface TurnJobServiceOptions {
   randomId?: () => string;
   leaseDurationMs?: number;
   heartbeatIntervalMs?: number;
+  /** Explicit opt-in; only a trusted host may supply a persisted 32-byte key. */
+  durableCheckpointKey?: Uint8Array;
   /** P11-09：host release drain 后拒绝所有新旧 HTTP 入口创建任务。 */
   admissionOpen?: () => boolean;
   /**
@@ -174,6 +177,7 @@ export class TurnJobService {
       dataDir: options.dataDir,
       ...(options.now ? { now: options.now } : {}),
       ...(options.randomId ? { randomId: options.randomId } : {}),
+      ...(options.durableCheckpointKey === undefined ? {} : { durableCheckpointKey: options.durableCheckpointKey }),
     });
     this.runner = new TurnJobRunner<TurnJobValue>(this.manager, {
       ownerInstanceId: options.serverInstanceId,
@@ -201,6 +205,7 @@ export class TurnJobService {
     const requestBody = input.action === 'turn'
       ? {
           input: input.input ?? '',
+          ...(input.recoverCandidateRunId ? { recoverCandidateRunId: input.recoverCandidateRunId } : {}),
           contentMode: input.contentMode ?? 'nsfw',
           attachments: input.attachments ?? [],
           ...(input.branchSelection ? { branchSelection: input.branchSelection } : {}),
@@ -540,6 +545,7 @@ export class TurnJobService {
         sessionId: context.record.job.sessionId,
         action: context.record.job.action,
         acquire: () => { context.acquireCommitFence(); },
+        checkpoint: (binding) => context.checkpoint(binding),
       };
       try {
         if (context.record.job.action === 'turn') {
@@ -565,6 +571,16 @@ export class TurnJobService {
             ))) {
             throw new Error('turn job 请求载荷已损坏');
           }
+          let savedBody: TurnCommitControl['savedBody'];
+          const sourceId = context.record.requestBody.recoverCandidateRunId;
+          if (sourceId !== undefined) {
+            const source = this.manager.latestBodyCandidate(context.record.job.sessionId, context.record.originDeviceId,
+              context.record.job.round ?? -1, runId);
+            if (!source || source.runId !== sourceId || source.input !== input || source.body.contentMode !== contentMode
+              || JSON.stringify(source.body.branchSelection) !== JSON.stringify(branchSelection) || attachments.length || nsfwState !== undefined)
+              throw new Error('候选对应的回合已变化');
+            savedBody = { prose: source.prose, round: source.round, sourceRunId: source.runId };
+          }
           await session.turn(
             input,
             contentMode,
@@ -572,7 +588,7 @@ export class TurnJobService {
             context.signal,
             attachments as ImageAttachment[],
             runId,
-            control,
+            savedBody ? { ...control, savedBody } : control,
             branchSelection as BranchSelectionReference | undefined,
             nsfwState,
           );

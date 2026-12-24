@@ -17,6 +17,7 @@ import {
   type LearningHydrationSnapshot,
 } from '../../packages/agent-policy/src/learning-hydration.ts';
 import {
+  AGENT_LANE_QUALITY_KILL_REASONS,
   AGENT_ROLLOUT_THRESHOLDS,
   evaluateAgentLaneRollout,
   type AgentLaneEvidence,
@@ -25,7 +26,7 @@ import {
 import { agentAdmissionAllowsSession, parseAgentAdmissionRuntimeConfig } from './agent-admission-runtime-config.ts';
 import type { AgentAdmissionLedger, AgentRuntimeLeaseRow } from './agent-admission-ledger.ts';
 import { buildAgentControlReadModel, type AgentCapabilityGate } from './agent-control-read-model.ts';
-import type { AgentControlStore } from './agent-control-store.ts';
+import { AGENT_QUALITY_RECOVERY_COOLDOWN_MS, type AgentControlStore } from './agent-control-store.ts';
 import type { StyleProposal } from '../../packages/core/src/learned-style-store.ts';
 import type { PreferenceLearningEvidenceState } from '../../packages/memory/src/learning-outbox.ts';
 import {
@@ -34,7 +35,7 @@ import {
   parseAgentLaneRuntimeConfig,
 } from './agent-lane-runtime-config.ts';
 import { isCanonicalManagedLocalSessionId } from './managed-local-session-scope.ts';
-import { contextCompilerAllowsSession, contextCompilerAllowsShadowSession, parseContextCompilerRuntimeConfig } from './context-compiler-runtime-config.ts';
+import { contextCompilerAllowsSession, parseContextCompilerRuntimeConfig } from './context-compiler-runtime-config.ts';
 import { parseInteractiveRuntimeConfig } from './interactive-runtime-config.ts';
 import { parseLearningTextRuntimeConfig } from './learning-text-runtime-config.ts';
 import {
@@ -64,7 +65,6 @@ export interface ReadSessionAgentControlInput {
   readonly admissionLedger: AgentAdmissionLedger | null;
   readonly env?: Readonly<Record<string, string | undefined>>;
   /** Host-evaluated Canary binding; this read model does not infer Provider authority. */
-  readonly contextCompilerCanaryAllowed?: boolean;
   readonly now?: Date;
   readonly allowedActions?: Partial<PublicAgentControlReadModel['allowedActions']>;
   readonly styleProposals?: readonly StyleProposal[];
@@ -412,14 +412,8 @@ export function readSessionAgentControl(input: ReadSessionAgentControlInput): Pu
   let compilerReason = 'context-compiler-off';
   try {
     const compiler = parseContextCompilerRuntimeConfig(env);
-    compilerEnabled = compiler.mode === 'canary'
-      ? input.contextCompilerCanaryAllowed === true && compiler.canaryScope?.sessionId === input.rawSessionId
-      : contextCompilerAllowsSession(compiler, input.rawSessionId);
-    compilerReason = contextCompilerAllowsShadowSession(compiler, input.rawSessionId)
-      ? 'context-compiler-shadow-observation-only'
-      : compiler.mode === 'canary' && compiler.canaryScope?.sessionId === input.rawSessionId
-        ? 'context-compiler-canary-binding-unavailable'
-        : compiler.enabled ? 'context-compiler-session-not-allowed' : 'context-compiler-off';
+    compilerEnabled = contextCompilerAllowsSession(compiler, input.rawSessionId);
+    compilerReason = compiler.enabled ? 'context-compiler-session-not-allowed' : 'context-compiler-off';
   } catch { compilerReason = 'context-compiler-config-invalid'; }
 
   let maintenanceEnabled = false;
@@ -515,6 +509,22 @@ export function readSessionAgentControl(input: ReadSessionAgentControlInput): Pu
   };
   const effectiveLearning = input.preferenceSyncState === 'pending' || input.effectiveLearning === undefined
     ? null : toPublicEffectiveLearningSummary(input.effectiveLearning, input.opaqueSessionId);
+  // Style compilation uses only this session's weak samples, never the card fallback.
+  const styles = input.effectiveLearning?.styles;
+  const styleCollection = effectiveLearning && styles
+    && input.effectiveLearning?.version === LEARNING_HYDRATION_VERSION
+    && (styles.scope !== 'session' || styles.profiles.every((profile) => (
+      validProfileOwner('session', profile, input.effectiveLearning!)
+      && Number.isSafeInteger(profile.weakSampleCount) && profile.weakSampleCount >= 0
+    )))
+    ? (styles.scope === 'session' ? styles.profiles.map((profile) => profile.weakSampleCount).sort((a, b) => b - a).slice(0, 100) : [])
+    : undefined;
+  const laneRecoveryAt = Object.fromEntries(lanes.flatMap((lane) => {
+    const current = input.controlStore.get(lane);
+    if (current.desiredState !== 'killed' || !current.killedReason
+      || !AGENT_LANE_QUALITY_KILL_REASONS.includes(current.killedReason as typeof AGENT_LANE_QUALITY_KILL_REASONS[number])) return [];
+    return [[lane, new Date(Date.parse(current.revision) + AGENT_QUALITY_RECOVERY_COOLDOWN_MS).toISOString()]];
+  }));
   const sessionRuntimeLeases = runtimeLeases(
     input.admissionLedger, input.rawSessionId, input.opaqueSessionId,
   );
@@ -530,6 +540,8 @@ export function readSessionAgentControl(input: ReadSessionAgentControlInput): Pu
         dailyBudgetLimit: maintenanceDailyBudgetLimit,
       });
   return {
+    ...(styleCollection === undefined ? {} : { styleCollection: Object.freeze(styleCollection) }),
+    laneRecoveryAt: Object.freeze(laneRecoveryAt),
     ...buildAgentControlReadModel({
     sessionId: input.opaqueSessionId,
     generatedAt,

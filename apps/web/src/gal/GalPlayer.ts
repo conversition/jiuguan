@@ -89,8 +89,8 @@ export function useGalPlayer(script: string): GalPlayerResult {
     setAt((prev) => {
       if (prev <= 0) return prev;
       let n = prev - 1;
-      while (n > 0 && instructions[n].kind !== 'line' && instructions[n].kind !== 'choice') n--;
-      return n;
+      while (n >= 0 && instructions[n].kind !== 'line' && instructions[n].kind !== 'choice') n--;
+      return n >= 0 ? n : prev;
     });
   }, [instructions]);
   const replay = useCallback(() => setAt(landUp(-1)), [landUp]);

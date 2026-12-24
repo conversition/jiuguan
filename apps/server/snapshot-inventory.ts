@@ -13,26 +13,21 @@ import type { SnapshotComponentRole } from './snapshot-manifest.ts';
 import { TURN_JOB_DB_FILE } from './turn-job-manager.ts';
 import {
   MAINTENANCE_JOB_DB_FILE,
-  MAINTENANCE_JOB_APPLICATION_ID,
-  MAINTENANCE_JOB_SCHEMA_VERSION,
 } from './maintenance-job-manager.ts';
 import { INTERACTIVE_LEDGER_DB_FILE } from './interactive-call-ledger.ts';
 import { MODEL_USAGE_DB_FILE } from './model-usage-ledger.ts';
 import { AGENT_ADMISSION_DB_FILE } from './agent-admission-ledger.ts';
 import { AGENT_LEARNING_DB_FILE } from './agent-learning-ledger.ts';
 import { ARC_PROJECTION_DB_FILE } from './arc-projection-store.ts';
-import { AGENT_LOOP_PROJECTION_DB_FILE } from './agent-loop-projection-store.ts';
 import { AGENT_CONTROL_DB_FILE } from './agent-control-store.ts';
 import { WORLDBOOK_REPAIR_DB_FILE } from './worldbook-repair-control.ts';
 import { AGENT_CLOSURE_DB_FILE } from './agent-closure-store.ts';
 import { AGENT_EVIDENCE_DB_FILE } from './agent-evidence-ledger.ts';
 import { DIRECTOR_CREATIVE_DB_FILE } from './director-creative-store.ts';
+import { SCREENPLAY_DB_FILE } from './screenplay.ts';
+import { ART_DB_FILE } from './art-history.ts';
+import { CHARACTER_LEARNING_DB_FILE } from './character-learning/store.ts';
 import { AGENT_SKILL_CANDIDATE_DB_FILE } from './agent-skill-candidate-store.ts';
-import { SKILL_COMPILE_DB_FILE } from './skill-compile-store.ts';
-import { SKILL_EVALUATE_DB_FILE } from './skill-evaluate-store.ts';
-import { SKILL_SAMPLE_DB_FILE } from './skill-sample-store.ts';
-import { SKILL_QUALITY_DB_FILE } from './skill-quality-store.ts';
-import { SKILL_PACKAGE_PIN_DB_FILE } from './skill-package-pin-store.ts';
 import { STYLE_COMPILE_JOB_DATA_DIRECTORY, STYLE_COMPILE_JOB_DB_FILE } from './skill-hub/style-compile-job-store.ts';
 
 export interface DefaultSnapshotInventory {
@@ -43,6 +38,7 @@ export interface DefaultSnapshotInventory {
 const ROOT_CONFIGURATION_FILES = [
   'content-modes.json',
   'provider-history.json',
+  'voice-director-provider.json',
   'regex-rules.json',
 ] as const;
 // P14 operational replay packages contain only strict, prose-incapable synthetic evidence
@@ -88,44 +84,6 @@ function readSqliteSchemaVersion(path: string): number {
 /** A route-owned Manager history cannot be restored without its AL authority
  * ledger. Check only this dependency, not receipt JSON or execution liveness.
  * Full SQLite schema/integrity validation still belongs to the original adapter. */
-function assertNoAgentLoopManagerDependency(root: string): void {
-  const path = join(root, MAINTENANCE_JOB_DB_FILE);
-  const entry = lstatSync(path, { throwIfNoEntry: false });
-  if (!entry) return;
-  for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    const stats = suffix === '' ? entry : lstatSync(path + suffix, { throwIfNoEntry: false });
-    if (stats && (!stats.isFile() || stats.isSymbolicLink())) throw new Error('inventory Maintenance SQLite 必须是普通文件');
-  }
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    const applicationId = db.prepare('PRAGMA application_id').get()?.application_id;
-    const version = db.prepare('PRAGMA user_version').get()?.user_version;
-    if (applicationId !== MAINTENANCE_JOB_APPLICATION_ID
-      || ![4, 5, 6, 7, MAINTENANCE_JOB_SCHEMA_VERSION].includes(Number(version))) {
-      throw new Error('inventory Maintenance 依赖来源版本非法');
-    }
-    const table = db.prepare("SELECT type FROM sqlite_master WHERE name='maintenance_job'").get();
-    const columns = db.prepare('PRAGMA table_info(maintenance_job)').all();
-    // The original job header is unchanged in v4..current except v5's appended route.
-    const expected = ['run_id', 'session_id', 'task_kind', 'source_revision', 'policy_version', 'parent_run_id',
-      'trigger_kind', 'mode', 'status', 'attempt', 'created_at', 'updated_at', 'started_at', 'finished_at',
-      'cancel_requested_at', 'lease_owner_instance_id', 'lease_expires_at', 'error_code', 'budget_json',
-      'proposal_digest', 'proposal_disposition', 'diff_json', ...(version === 4 ? [] : ['executor_route'])];
-    if (table?.type !== 'table' || JSON.stringify(columns.map(column => column.name)) !== JSON.stringify(expected)) {
-      throw new Error('inventory Maintenance 依赖来源列非法');
-    }
-    if (version === 4) return; // Authentic pre-route legacy history requires no AL ledger.
-    const route = columns.at(-1)!;
-    if (route.type !== 'TEXT' || route.notnull !== 1 || route.dflt_value !== "'legacy'" || route.pk !== 0
-      || db.prepare("SELECT 1 FROM maintenance_job WHERE executor_route IS NULL OR executor_route NOT IN ('legacy','agent-loop') LIMIT 1").get()) {
-      throw new Error('inventory Maintenance executor route 非法');
-    }
-    if (db.prepare("SELECT 1 FROM maintenance_job WHERE executor_route='agent-loop' LIMIT 1").get()) {
-      throw new Error('inventory Maintenance AL 历史缺少 AgentLoop 数据库');
-    }
-  } finally { db.close(); }
-}
-
 function walkPlainFiles(root: string, relativeDir: string): string[] {
   const start = resolve(root, ...relativeDir.split('/'));
   if (!existsSync(start)) return [];
@@ -177,10 +135,17 @@ function pluginRecords(root: string): Array<{ id: string; version: string; enabl
   }).sort((a, b) => a.id.localeCompare(b.id));
 }
 
-export function buildDefaultSnapshotInventory(dataDir: string): DefaultSnapshotInventory {
+export function buildDefaultSnapshotInventory(dataDir: string, voiceDataDir: string = dataDir): DefaultSnapshotInventory {
   const root = resolve(dataDir);
+  const voiceRoot = resolve(voiceDataDir);
   const rootStats = lstatSync(root);
   if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) throw new Error('dataDir 必须是普通目录');
+  const voiceRootStats = lstatSync(voiceRoot);
+  if (!voiceRootStats.isDirectory() || voiceRootStats.isSymbolicLink()) throw new Error('voiceDataDir 必须是普通目录');
+  const voiceDir=join(voiceRoot,'voice'),voiceEntry=lstatSync(voiceDir,{throwIfNoEntry:false});
+  if(voiceEntry&&(!voiceEntry.isDirectory()||voiceEntry.isSymbolicLink()))throw new Error('voice 数据目录必须是普通目录');
+  if(voiceRoot!==root&&existsSync(join(root,'voice'))&&!voiceEntry)throw new Error('外置 voice 数据缺失，拒绝生成不完整快照');
+  if(voiceRoot!==root&&existsSync(join(root,'voice','voice.sqlite'))&&!existsSync(join(voiceRoot,'voice','voice.sqlite')))throw new Error('外置 voice 数据库缺失，拒绝生成不完整快照');
   const components: SnapshotComponentPlan[] = [];
   const add = (
     role: SnapshotComponentRole,
@@ -232,28 +197,6 @@ export function buildDefaultSnapshotInventory(dataDir: string): DefaultSnapshotI
   // SQLite entry BEFORE opening it; existsSync alone hides dangling links and
   // checking only the final file would follow a nested junction outside root.
   // Do not instantiate the Store: inventory must neither create nor migrate it.
-  const agentLoopDirectory = join(root, 'agent-loop-projection');
-  const agentLoopDirectoryStats = lstatSync(agentLoopDirectory, { throwIfNoEntry: false });
-  let hasAgentLoopProjection = false;
-  if (agentLoopDirectoryStats) {
-    if (!agentLoopDirectoryStats.isDirectory() || agentLoopDirectoryStats.isSymbolicLink()) {
-      throw new Error('inventory AgentLoop 目录必须是普通目录');
-    }
-    const agentLoopRelativePath = 'agent-loop-projection/' + AGENT_LOOP_PROJECTION_DB_FILE;
-    const agentLoopPath = join(agentLoopDirectory, AGENT_LOOP_PROJECTION_DB_FILE);
-    const agentLoopStats = lstatSync(agentLoopPath, { throwIfNoEntry: false });
-    for (const suffix of ['', '-wal', '-shm', '-journal']) {
-      const stats = suffix === '' ? agentLoopStats : lstatSync(agentLoopPath + suffix, { throwIfNoEntry: false });
-      if (stats && (!stats.isFile() || stats.isSymbolicLink())) {
-        throw new Error('inventory AgentLoop SQLite 必须是普通文件');
-      }
-    }
-    if (agentLoopStats) {
-      add('control-db', agentLoopRelativePath, 'sqlite-online', readSqliteSchemaVersion(agentLoopPath));
-      hasAgentLoopProjection = true;
-    }
-  }
-  if (!hasAgentLoopProjection) assertNoAgentLoopManagerDependency(root);
   if (existsSync(maintenanceJobPath)) {
     add('control-db', MAINTENANCE_JOB_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(maintenanceJobPath));
   }
@@ -273,6 +216,50 @@ export function buildDefaultSnapshotInventory(dataDir: string): DefaultSnapshotI
   const agentEvidencePath = join(root, AGENT_EVIDENCE_DB_FILE);
   const creativePath = join(root, DIRECTOR_CREATIVE_DB_FILE);
   if (existsSync(creativePath)) add('control-db', DIRECTOR_CREATIVE_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(creativePath));
+  const scriptPath = join(root, SCREENPLAY_DB_FILE);
+  if (existsSync(scriptPath)) add('control-db', SCREENPLAY_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(scriptPath));
+  const mediaIndex='media-assets/index.sqlite';
+  if(existsSync(join(root,mediaIndex))){
+    add('control-db',mediaIndex,'sqlite-online',readSqliteSchemaVersion(join(root,mediaIndex)));
+    // No temporary jobs, partial writes or account-bound secrets in snapshots.
+    for(const dir of ['character','outfit','scene','keyframe','video','audio']){
+      for(const file of walkPlainFiles(root,'media-assets/'+dir)){
+        if(/[a-f0-9-]{36}\.(png|jpe?g|webp|mp4|webm|wav|mp3)$/.test(file))add('asset-content',file);
+      }
+    }
+  }
+  const artPath = join(root, ART_DB_FILE);
+  if (existsSync(artPath)) add('control-db', ART_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(artPath));
+  const characterLearningPath = join(root, CHARACTER_LEARNING_DB_FILE);
+  if (existsSync(characterLearningPath)) add('control-db', CHARACTER_LEARNING_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(characterLearningPath));
+  const voiceDatabasePath = join(voiceRoot, 'voice', 'voice.sqlite');
+  if (existsSync(voiceDatabasePath)) add('control-db', 'voice/voice.sqlite', 'sqlite-online', readSqliteSchemaVersion(voiceDatabasePath));
+  const voiceAutoPath = join(voiceRoot, 'voice', 'voice-auto.sqlite');
+  if (existsSync(voiceAutoPath)) add('control-db', 'voice/voice-auto.sqlite', 'sqlite-online', readSqliteSchemaVersion(voiceAutoPath));
+  const voiceImportPath = join(voiceRoot, 'voice', 'upload-staging', 'admission.sqlite');
+  if (existsSync(voiceImportPath)) add('control-db', 'voice/upload-staging/admission.sqlite', 'sqlite-online', readSqliteSchemaVersion(voiceImportPath));
+  const voiceSpeakerPath = join(voiceRoot, 'voice', 'upload-staging', 'speaker-jobs.sqlite');
+  if (existsSync(voiceSpeakerPath)) add('control-db', 'voice/upload-staging/speaker-jobs.sqlite', 'sqlite-online', readSqliteSchemaVersion(voiceSpeakerPath));
+  const voiceMappingPath = join(voiceRoot, 'voice', 'upload-staging', 'role-mappings.sqlite');
+  if (existsSync(voiceMappingPath)) add('control-db', 'voice/upload-staging/role-mappings.sqlite', 'sqlite-online', readSqliteSchemaVersion(voiceMappingPath));
+  const voiceTranscriptPath = join(voiceRoot, 'voice', 'upload-staging', 'transcript-jobs.sqlite');
+  if (existsSync(voiceTranscriptPath)) add('control-db', 'voice/upload-staging/transcript-jobs.sqlite', 'sqlite-online', readSqliteSchemaVersion(voiceTranscriptPath));
+  const voiceBatchPath = join(voiceRoot, 'voice', 'upload-staging', 'batch-preparation.sqlite');
+  if (existsSync(voiceBatchPath)) add('control-db', 'voice/upload-staging/batch-preparation.sqlite', 'sqlite-online', readSqliteSchemaVersion(voiceBatchPath));
+  if (existsSync(join(voiceRoot, 'voice', 'rvc-registry.json'))) add('configuration', 'voice/rvc-registry.json');
+  if (existsSync(join(voiceRoot, 'voice', 'profile-language-modes.json'))) add('configuration', 'voice/profile-language-modes.json');
+  for (const dir of ['voice/sources', 'voice/renders', 'voice/segments', 'voice/folder-sources', 'voice/training-inputs']) {
+    for (const path of walkPlainFiles(voiceRoot, dir)) {
+      if (/^voice\/sources\/library\/\.[^/]+\.tmp$/u.test(path.replace(/\\/gu, '/'))) continue;
+      add('asset-content', path);
+    }
+  }
+  // Only published content-addressed originals belong to snapshots. In-flight
+  // upload assembly files are temporary and do not represent complete assets.
+  for (const path of walkPlainFiles(voiceRoot, 'voice/originals')) {
+    const normalized = path.replace(/\\/gu, '/');
+    if (/^voice\/originals\/[a-f0-9]{64}$/u.test(normalized)) add('asset-content', path);
+  }
   if (existsSync(agentEvidencePath)) {
     add('control-db', AGENT_EVIDENCE_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(agentEvidencePath));
   }
@@ -282,11 +269,6 @@ export function buildDefaultSnapshotInventory(dataDir: string): DefaultSnapshotI
       add('control-db', AGENT_SKILL_CANDIDATE_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(skillCandidatesPath));
   }
 
-  const skillCompilePath = join(root, SKILL_COMPILE_DB_FILE);
-  if (existsSync(skillCompilePath)) {
-      add('control-db', SKILL_COMPILE_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(skillCompilePath));
-  }
-
   // Style intent delivery is not completion: preserve its execution/unknown ledger on restore.
   const styleCompileRelativePath = `${STYLE_COMPILE_JOB_DATA_DIRECTORY}/${STYLE_COMPILE_JOB_DB_FILE}`;
   const styleCompilePath = join(root, styleCompileRelativePath);
@@ -294,22 +276,6 @@ export function buildDefaultSnapshotInventory(dataDir: string): DefaultSnapshotI
       add('control-db', styleCompileRelativePath, 'sqlite-online', readSqliteSchemaVersion(styleCompilePath));
   }
 
-  const skillEvaluatePath = join(root, SKILL_EVALUATE_DB_FILE);
-  if (existsSync(skillEvaluatePath)) {
-      add('control-db', SKILL_EVALUATE_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(skillEvaluatePath));
-  }
-
-  const skillSamplePath = join(root, SKILL_SAMPLE_DB_FILE);
-  if (existsSync(skillSamplePath)) {
-      add('control-db', SKILL_SAMPLE_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(skillSamplePath));
-  }
-
-  const skillQualityPath = join(root, SKILL_QUALITY_DB_FILE);
-  const skillPinPath = join(root, SKILL_PACKAGE_PIN_DB_FILE);
-  if (existsSync(skillPinPath)) add('control-db', SKILL_PACKAGE_PIN_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(skillPinPath));
-  if (existsSync(skillQualityPath)) {
-      add('control-db', SKILL_QUALITY_DB_FILE, 'sqlite-online', readSqliteSchemaVersion(skillQualityPath));
-  }
 
   const securityDir = join(root, 'security');
   if (existsSync(join(securityDir, 'active-generation'))) {

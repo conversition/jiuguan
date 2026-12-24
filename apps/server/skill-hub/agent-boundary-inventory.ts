@@ -47,7 +47,7 @@ import {
 import {
   SERVER_AGENT_SKILL_ADMISSION_CONTEXT_VERSION,
   SERVER_AGENT_SKILL_PROFILE_ADMISSION_HANDLE_VERSION,
-} from './profile-admission-service.ts';
+} from './live-admission.ts';
 import { SERVER_AGENT_SKILL_PROMPT_RECEIPT_VERSION } from './prompt-consumer.ts';
 import { SERVER_MODEL_TOOL_SURFACES, modelToolSurfaceFor } from './model-tool-surfaces.ts';
 import { NSFW_SCENE_SKILL_SOURCE_VERSION, NSFW_SCENE_SKILL_RECEIPT_VERSION }

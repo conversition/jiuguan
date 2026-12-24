@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { authFetch } from './authClient.ts';
+import { parseSsePreloadStream } from './components/AssetPreloadPrompt.tsx';
 
 interface PresetInfo { id: string; assetId: string; name: string }
 interface PresetDetail { name: string; promptCount: number; prompts: { index: number; role: string; name: string; enabled: boolean; contentLen: number; preview: string }[] }
 interface LoreEntry { id: number; book: string; comment: string; key: string; useRegex: boolean; probability: number; active: boolean; preview: string }
-interface AssetStatus { total: number; cachedCount: number; failedCount: number; diskBytes: number; scannedAt: string; byKind: Record<string, number> }
+interface AssetListItem { id?: string; assetId?: string; url?: string; kind: string; name?: string; displayName?: string; cached: boolean; failed?: string; sourceCard?: string }
+interface AssetStatus { total: number; cachedCount: number; failedCount: number; diskBytes: number; scannedAt: string; byKind: Record<string, number>; overrides?: Record<string, string>; entries?: AssetListItem[] }
 interface CardItem { assetId: string; name: string }
 
 interface PreloadState { running: boolean; progress: number; done: number; total: number; failed: number; last: string }
@@ -31,6 +33,8 @@ export function AssetsPanel({ sessionId }: { sessionId: string | null }) {
   const [galCard, setGalCard] = useState('');
   const [galStatus, setGalStatus] = useState<AssetStatus | null>(null);
   const [preload, setPreload] = useState<PreloadState>({ running: false, progress: 0, done: 0, total: 0, failed: 0, last: '' });
+  const [overrideKey, setOverrideKey] = useState('');
+  const [overrideUrl, setOverrideUrl] = useState('');
 
   const loadPresets = async () => {
     setBusy(true);
@@ -123,46 +127,54 @@ export function AssetsPanel({ sessionId }: { sessionId: string | null }) {
     setBusy(false);
   };
 
-  const preloadAssets = async () => {
+  const preloadAssets = async (retryUrls?: string[]) => {
     if (!galCard || preload.running) return;
     setError('');
-    setPreload({ running: true, progress: 0, done: 0, total: 0, failed: 0, last: '开始预载…' });
-    let failN = 0;
+    setPreload({ running: true, progress: 0, done: 0, total: retryUrls?.length ?? 0, failed: 0, last: '开始预载…' });
     try {
+      const payload: Record<string, unknown> = { card: galCard };
+      if (retryUrls && retryUrls.length > 0) payload.retryUrls = retryUrls;
       const res = await authFetch('/api/assets/preload', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-        body: JSON.stringify({ card: galCard }),
+        body: JSON.stringify(payload),
       });
-      if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split('\n');
-        buf = lines.pop() ?? '';
-        for (const line of lines) {
-          const t = line.trim();
-          if (!t.startsWith('data:')) continue;
-          try {
-            const ev = JSON.parse(t.slice(5).trim()) as Record<string, unknown>;
-            if (ev.type === 'progress') {
-              if (ev.ok === false) failN++;
-              const done = Number(ev.done ?? 0);
-              const total = Number(ev.total ?? 0);
-              setPreload({ running: true, progress: total ? done / total : 0, done, total, failed: failN, last: String(ev.name ?? ev.url ?? '') });
-            } else if (ev.type === 'done') {
-              const failed = Array.isArray(ev.failed) ? ev.failed.length : Number(ev.failed ?? 0);
-              setPreload({ running: false, progress: 1, done: Number(ev.done ?? 0), total: Number(ev.total ?? 0), failed, last: '预载完成' });
-            }
-          } catch { /* 忽略坏块 */ }
-        }
-      }
+      await parseSsePreloadStream(
+        res,
+        (ev) => setPreload({
+          running: true,
+          progress: ev.total ? ev.done / ev.total : 0,
+          done: ev.done,
+          total: ev.total,
+          failed: ev.failed,
+          last: ev.last,
+        }),
+        (summary) => {
+          setPreload({ running: false, progress: 1, done: summary.done, total: summary.total, failed: summary.failedCount, last: '预载完成' });
+          window.dispatchEvent(new CustomEvent('jg-assets-updated'));
+        },
+      );
     } catch (e) { setError((e as Error).message); setPreload((p) => ({ ...p, running: false })); }
     refreshGal();
+  };
+
+  const saveOverride = async (key: string, targetUrl: string | null) => {
+    if (!key.trim()) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await authFetch('/api/assets/override', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: key.trim(), url: targetUrl }),
+      });
+      const d = await res.json();
+      if (!res.ok) throw new Error(d.error ?? `HTTP ${res.status}`);
+      if (targetUrl !== null) { setOverrideKey(''); setOverrideUrl(''); }
+      window.dispatchEvent(new CustomEvent('jg-assets-updated'));
+      await refreshGal();
+    } catch (e) { setError((e as Error).message); }
+    setBusy(false);
   };
 
   const clearCache = async () => {
@@ -290,9 +302,15 @@ export function AssetsPanel({ sessionId }: { sessionId: string | null }) {
             {cards.map((c) => <option key={c.assetId} value={c.assetId}>{c.name.replace(/\.json$/, '')}</option>)}
           </select>
           <button onClick={scanAssets} disabled={busy || !galCard || preload.running}>扫描并建索引</button>
-          <button onClick={preloadAssets} disabled={preload.running || !galCard || busy} className={preload.running ? 'btn-stop' : ''}>
+          <button onClick={() => void preloadAssets()} disabled={preload.running || !galCard || busy} className={preload.running ? 'btn-stop' : ''}>
             {preload.running ? '预载中…' : '预载全部资源'}
           </button>
+          {(galStatus?.entries?.some((e) => Boolean(e.failed) && Boolean(e.url))) && (
+            <button
+              onClick={() => void preloadAssets((galStatus?.entries ?? []).filter((e) => e.failed && e.url).map((e) => String(e.url)))}
+              disabled={preload.running || !galCard || busy}
+            >重试失败项</button>
+          )}
           <button onClick={clearCache} disabled={busy || preload.running}>清空缓存</button>
           <button onClick={refreshGal} disabled={busy || preload.running}>刷新状态</button>
         </div>
@@ -322,6 +340,32 @@ export function AssetsPanel({ sessionId }: { sessionId: string | null }) {
         {!preload.running && preload.total > 0 && (
           <p className="console-meta">预载完成：{preload.done}/{preload.total}，失败 {preload.failed}（可再次预载重试失败项）</p>
         )}
+        {galStatus?.entries && galStatus.entries.some((e) => e.failed) && (
+          <div className="asset-failed-block">
+            <p className="console-meta">失败明细（展示前 20 条）：</p>
+            <ul className="console-hits">
+              {galStatus.entries.filter((e) => e.failed).slice(0, 20).map((e, idx) => (
+                <li key={e.id ?? e.assetId ?? idx} className="hit">
+                  <span className="hit-tag">[{galKindLabel[e.kind] ?? e.kind}]</span>
+                  <span className="hit-content">{e.name ?? e.displayName ?? e.url ?? e.assetId} — {e.failed}</span>
+                  {e.url && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => void preloadAssets([String(e.url)])}
+                      disabled={preload.running || !galCard || busy}
+                    >重抓</button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        <div className="console-search" style={{ marginTop: 10 }}>
+          <input value={overrideKey} onChange={(e) => setOverrideKey(e.target.value)} placeholder="覆盖键（如 bg:教室 或原 URL）" />
+          <input value={overrideUrl} onChange={(e) => setOverrideUrl(e.target.value)} placeholder="替换为可用公网 https:// URL" />
+          <button onClick={() => void saveOverride(overrideKey, overrideUrl)} disabled={busy || !overrideKey || !overrideUrl}>设置映射覆盖</button>
+        </div>
       </section>
 
       {error && <p className="error">{error}</p>}

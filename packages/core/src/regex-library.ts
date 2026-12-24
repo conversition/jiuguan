@@ -88,6 +88,7 @@ export class RegexLibrary {
           && existing.enabled === rule.enabled && existing.scope === rule.scope && existing.inject === rule.inject) {
           skipped++; continue;
         }
+        if (existing.id !== rule.id) this.userRules.delete(existing.id);
         this.userRules.set(rule.id, rule);
         imported++;
         continue;

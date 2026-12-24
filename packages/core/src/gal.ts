@@ -81,6 +81,26 @@ function collectAssetHints(line: string, hints: { sprites: string[]; cgs: string
 /** 对话行内联指令（如 "叶梦|呀吼～[action|叶梦|jump_up]"）→ 追加指令并从展示文本剥离 */
 const INLINE_CMD_RE = /\[([a-zA-Z_]+)\|([^\]]*)\]/g;
 
+function indexOfTopLevelPipe(line: string): number {
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '[') depth++;
+    else if (ch === ']' && depth > 0) depth--;
+    else if (ch === '|' && depth === 0) return i;
+  }
+  return -1;
+}
+
+function stripInlineCommands(raw: string, inline: GalInstruction[], warnings: string[]): string {
+  let disp = raw;
+  for (const mm of raw.matchAll(INLINE_CMD_RE)) {
+    disp = disp.replace(mm[0], '');
+    applyCmd(mm[1], mm[2].trim(), inline, warnings);
+  }
+  return disp.trim();
+}
+
 /** 解析一段可能含 <gal_inface> 包裹的文本为场景脚本（正文既有块可整体解析，也可直接给块内内容） */
 export function parseGalInfaceScene(text: string): GalScene {
   const normalized = String(text ?? '').replace(/\r\n?/g, '\n');
@@ -98,41 +118,34 @@ export function parseGalInfaceScene(text: string): GalScene {
   const assetHints = { sprites: [] as string[], cgs: [] as string[] };
   const warnings: string[] = [];
 
-  for (const rawLine of body.split('\n')) {
+  const bodyWithoutComments = body.replace(/<!--[\s\S]*?-->/g, (comment) => {
+    collectAssetHints(comment, assetHints);
+    return '';
+  });
+
+  for (const rawLine of bodyWithoutComments.split('\n')) {
     const line = rawLine.trim();
     if (!line) continue;
-    if (line.startsWith('<!--')) { collectAssetHints(line, assetHints); continue; }
     // 整行指令（带参 [cmd|a|b] 或无参 [cmd]，如 [hide_cg]）
     const cmd = /^\[([a-zA-Z_]+)\|([\s\S]*)\]$/.exec(line);
-    if (cmd) {
-      applyCmd(cmd[1], cmd[2], instructions, warnings);
-      continue;
-    }
+    if (cmd) { applyCmd(cmd[1], cmd[2], instructions, warnings); continue; }
     const cmdNoBody = /^\[([a-zA-Z_]+)\]$/.exec(line);
-    if (cmdNoBody) {
-      applyCmd(cmdNoBody[1], '', instructions, warnings);
-      continue;
-    }
-    // 对话行（speaker|text）；无 | 的整行按旁白台词处理
-    if (line.includes('|')) {
-      const idx = line.indexOf('|');
-      const speaker = line.slice(0, idx).trim();
-      let text = line.slice(idx + 1).trim();
+    if (cmdNoBody) { applyCmd(cmdNoBody[1], '', instructions, warnings); continue; }
+
+    // 对话行（speaker|text）；仅把括号外的 | 视作说话人分隔，避免拆坏内联 [action|a|b]
+    const pipeIdx = indexOfTopLevelPipe(line);
+    const inline: GalInstruction[] = [];
+    if (pipeIdx !== -1) {
+      const speaker = line.slice(0, pipeIdx).trim();
       const role: GalSpeakerRole = speaker === '旁白' ? 'narration'
         : (speaker === '<user>' || speaker.includes('<user>')) ? 'user' : 'char';
-      const inline: GalInstruction[] = [];
-      let disp = text;
-      for (const mm of text.matchAll(INLINE_CMD_RE)) {
-        disp = disp.replace(mm[0], '');
-        applyCmd(mm[1], mm[2].trim(), inline, warnings);
-      }
-      const clean = disp.trim();
-      if (clean || inline.length > 0) {
-        if (clean) instructions.push({ kind: 'line', speaker, text: clean, role });
-        instructions.push(...inline);
-      }
+      const clean = stripInlineCommands(line.slice(pipeIdx + 1).trim(), inline, warnings);
+      if (clean) instructions.push({ kind: 'line', speaker, text: clean, role });
+      instructions.push(...inline);
     } else {
-      instructions.push({ kind: 'line', speaker: '', text: line, role: 'narration' });
+      const clean = stripInlineCommands(line, inline, warnings);
+      if (clean) instructions.push({ kind: 'line', speaker: '', text: clean, role: 'narration' });
+      instructions.push(...inline);
     }
   }
   return { instructions, assetHints, warnings, present };

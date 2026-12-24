@@ -435,25 +435,30 @@ export function SkillsPanel() {
     setFilters((current) => ({ ...current, [key]: value }));
   };
 
-  const load = async () => {
+  const mountAbortRef = React.useRef<AbortController | null>(null);
+
+  const load = async (signal = mountAbortRef.current?.signal) => {
     setBusy(true);
     setError('');
     try {
-      const response = await authFetch('/api/skills');
+      const response = await authFetch('/api/skills', signal ? { signal } : undefined);
       const payload = await response.json();
+      if (signal?.aborted) return;
       if (!response.ok) throw new Error(payload.error ?? `HTTP ${response.status}`);
       setRepository(normalizeAgentSkillRepository(payload));
     } catch (reason) {
+      if (signal?.aborted || (reason as { name?: string }).name === 'AbortError') return;
       setError(reason instanceof Error ? reason.message : 'Skill 仓库读取失败');
     } finally {
-      setBusy(false);
+      if (!signal?.aborted) setBusy(false);
     }
   };
 
-  const loadShadowStatus = async () => {
+  const loadShadowStatus = async (signal = mountAbortRef.current?.signal) => {
     try {
-      const response = await authFetch('/api/skills/shadow-metrics');
+      const response = await authFetch('/api/skills/shadow-metrics', signal ? { signal } : undefined);
       const payload = await response.json().catch(() => null);
+      if (signal?.aborted) return;
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const normalized = normalizeSkillShadowStatus(payload);
       if (!normalized) throw new Error('响应格式无效');
@@ -461,6 +466,7 @@ export function SkillsPanel() {
       setShadowStatusError('');
       setShadowStatusUpdatedAt(new Date().toLocaleTimeString());
     } catch (reason) {
+      if (signal?.aborted || (reason as { name?: string }).name === 'AbortError') return;
       setShadowStatus(null);
       setShadowStatusUpdatedAt(null);
       setShadowStatusError(reason instanceof Error ? reason.message : '未知错误');
@@ -468,10 +474,16 @@ export function SkillsPanel() {
   };
 
   useEffect(() => {
-    void load();
-    void loadShadowStatus();
+    const controller = new AbortController();
+    mountAbortRef.current = controller;
+    void load(controller.signal);
+    void loadShadowStatus(controller.signal);
     const timer = window.setInterval(() => { void loadShadowStatus(); }, 15_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      controller.abort();
+      if (mountAbortRef.current === controller) mountAbortRef.current = null;
+      window.clearInterval(timer);
+    };
   }, []);
 
   /** 从文风库导入作者风格 skill（幂等可重复）。 */

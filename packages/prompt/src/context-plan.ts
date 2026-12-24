@@ -98,6 +98,54 @@ export interface ContextBudgetPlan {
   readonly reasonCodes: readonly string[];
 }
 
+/** A full-context plan never authorizes applying the partial plan on overflow. */
+export interface FullContextBudgetPlan {
+  readonly plan: ContextBudgetPlan;
+  readonly requiredInputTokens: number;
+  readonly availableInputTokens: number;
+  readonly excessInputTokens: number;
+  readonly fits: boolean;
+}
+
+/**
+ * Plan a previously selected complete snapshot. Selection and serialization
+ * must be verified by the caller: this planner only receives token counts and
+ * digests and cannot prove that a caller selected untruncated source material.
+ */
+export function planFullTurnContextBudget(
+  snapshot: ContextPlanSnapshot,
+  profile: ContextModelProfile,
+  skills: ContextPlanSkills,
+): FullContextBudgetPlan {
+  const fullSnapshot: ContextPlanSnapshot = {
+    ...snapshot,
+    blocks: snapshot.blocks.map((block) => ({
+      ...block,
+      minTokens: block.tokens,
+      preferredTokens: block.tokens,
+      required: true,
+    })),
+  };
+  // Reuse the ordinary planner's validation (including duplicate IDs and
+  // inconsistent Skill digests), but never expose its partial allocation as
+  // permission to send an incomplete snapshot.
+  const plan = planTurnContextBudget(fullSnapshot, profile, skills);
+  const bySkillDigest = new Map(skills.admitted.map((skill) => [skill.digest, skill.tokens]));
+  const requiredInputTokens = [snapshot.toolSchemaTokens,
+    ...snapshot.pinnedBlocks.map((block) => block.tokens),
+    ...snapshot.blocks.map((block) => block.tokens),
+    ...bySkillDigest.values(),
+  ].reduce((total, value) => {
+    const sum = total + value;
+    if (!Number.isSafeInteger(sum)) throw new TypeError('full-context-token-total-invalid');
+    return sum;
+  }, 0);
+  const availableInputTokens = plan.inputBudgetTokens;
+  const excessInputTokens = Math.max(0, requiredInputTokens - availableInputTokens);
+  const fits = excessInputTokens === 0 && plan.decisions.every((entry) => entry.action === 'keep');
+  return Object.freeze({ plan, requiredInputTokens, availableInputTokens, excessInputTokens, fits });
+}
+
 function integer(value: number, label: string, minimum = 0): number {
   if (!Number.isSafeInteger(value) || value < minimum) {
     throw new TypeError(`${label} must be a safe integer >= ${minimum}`);

@@ -16,7 +16,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, extname, join, relative, resolve, sep } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AssetIdentityRegistry } from '../../packages/core/src/asset-identity.ts';
 import { buildDefaultSnapshotInventory } from './snapshot-inventory.ts';
@@ -49,6 +49,86 @@ const STAGE_DIR = 'stage';
 const PRE_DIR = 'pre-restore';
 const FAILED_DIR = 'failed-restored';
 const SNAPSHOT_ID_RE = /^[a-f0-9]{24}$/;
+const VOICE_JOURNAL = '.snapshot-voice-restore.json';
+
+type VoicePhase='building'|'built'|'old-moved'|'active';
+type VoiceRestoreJournal={version:1;restoreId:string;snapshotId:string;hadVoice:boolean;phase:VoicePhase|'committed'|'rolling-back'|'rolled-back';rollbackFrom?:VoicePhase};
+function voiceRestorePaths(root:string,id:string){
+  if(!SNAPSHOT_ID_RE.test(id))throw new SnapshotRestoreError('restore-invalid','voice restore ID 非法');
+  return {active:join(root,'voice'),stage:join(root,`.snapshot-voice-stage-${id}`),old:join(root,`.snapshot-voice-pre-${id}`),journal:join(root,VOICE_JOURNAL)};
+}
+function readVoiceJournal(root:string):VoiceRestoreJournal|null{
+  const path=join(root,VOICE_JOURNAL);if(!existsSync(path))return null;
+  const st=lstatSync(path);if(!st.isFile()||st.isSymbolicLink())throw new SnapshotRestoreError('restore-invalid','voice restore journal 非法');
+  let v:unknown;try{v=JSON.parse(readFileSync(path,'utf8'));}catch{throw new SnapshotRestoreError('restore-invalid','voice restore journal 非法');}
+  const rollback=!!v&&typeof v==='object'&&['rolling-back','rolled-back'].includes(String((v as Record<string,unknown>).phase));
+  if(!exactObject(v,['version','restoreId','snapshotId','hadVoice','phase',...(rollback?['rollbackFrom']:[])])||v.version!==1||typeof v.restoreId!=='string'||!SNAPSHOT_ID_RE.test(v.restoreId)||typeof v.snapshotId!=='string'||!SNAPSHOT_ID_RE.test(v.snapshotId)||typeof v.hadVoice!=='boolean'||!['building','built','old-moved','active','committed','rolling-back','rolled-back'].includes(String(v.phase))||rollback&&!['building','built','old-moved','active'].includes(String(v.rollbackFrom)))throw new SnapshotRestoreError('restore-invalid','voice restore journal 字段非法');
+  return v as unknown as VoiceRestoreJournal;
+}
+function voiceRootCheck(root:string,lock:ServerProcessLock|undefined){
+  if(!lock||resolve(lock.dataDir)!==resolve(root))throw new SnapshotRestoreError('restore-invalid','voice restore 锁不匹配');
+  lock.assertOwned();const st=lstatSync(root);if(!st.isDirectory()||st.isSymbolicLink())throw new SnapshotRestoreError('restore-invalid','voice restore 根非法');
+}
+function distinctRoots(data:string,voice:string){
+  if(data===voice)return;
+  const nested=(a:string,b:string)=>{const r=relative(a,b);return !r||r!=='..'&&!r.startsWith(`..${sep}`)&&!isAbsolute(r);};
+  if(nested(data,voice)||nested(voice,data))throw new SnapshotRestoreError('restore-invalid','voice restore 根不能与主数据根嵌套');
+}
+/** Restore targets are derived solely from the configured, locked root and a
+ * validated restore id; the journal never supplies a filesystem path. */
+function prepareExternalVoice(root:string,lock:ServerProcessLock,stageDir:string,manifest:JiuguanSnapshotManifest,restoreId:string,crash:(stage:SnapshotRestoreCrashStage)=>void,assertMain:()=>void):boolean{
+  const components=manifest.components.filter(c=>c.sourceRelativePath.startsWith('voice/'));if(!components.length)return false;
+  assertMain();voiceRootCheck(root,lock);const p=voiceRestorePaths(root,restoreId);
+  if(existsSync(p.journal)||existsSync(p.stage)||existsSync(p.old))throw new SnapshotRestoreError('restore-conflict','voice restore 目标已存在');
+  let hadVoice=false;if(existsSync(p.active)){const st=lstatSync(p.active);if(!st.isDirectory()||st.isSymbolicLink())throw new SnapshotRestoreError('restore-invalid','voice 目录非法');hadVoice=true;}
+  let journal:VoiceRestoreJournal={version:1,restoreId,snapshotId:manifest.snapshotId,hadVoice,phase:'building'};
+  writeDurable(p.journal,JSON.stringify(journal)+'\n',true);crash('after-voice-journal');mkdirSync(p.stage,{mode:0o700});
+  for(const c of components){assertMain();voiceRootCheck(root,lock);const source=contained(stageDir,c.sourceRelativePath),target=contained(p.stage,c.sourceRelativePath);
+    mkdirSync(dirname(target),{recursive:true,mode:0o700});copyFileSync(source,target,COPYFILE_EXCL);assertComponentFile(target,c);
+    const fd=openSync(target,'r+');try{fsyncSync(fd);}finally{closeSync(fd);}syncDirectory(dirname(target));
+    if(c.captureMode==='sqlite-online')verifySnapshotSqliteFile({id:c.id,role:c.role,captureMode:c.captureMode,sourceRelativePath:c.sourceRelativePath,schemaVersion:c.schemaVersion},target);
+  }
+  assertMain();voiceRootCheck(root,lock);journal={...journal,phase:'built'};replaceDurable(p.journal,JSON.stringify(journal)+'\n');
+  if(hadVoice)renameSync(p.active,p.old);syncDirectory(root);
+  crash('after-voice-old-rename');
+  journal={...journal,phase:'old-moved'};replaceDurable(p.journal,JSON.stringify(journal)+'\n');
+  crash('after-voice-old-moved');
+  assertMain();voiceRootCheck(root,lock);
+  renameSync(join(p.stage,'voice'),p.active);syncDirectory(root);
+  crash('after-voice-new-rename');
+  journal={...journal,phase:'active'};replaceDurable(p.journal,JSON.stringify(journal)+'\n');crash('after-voice-active');return true;
+}
+function finishExternalVoice(root:string,lock:ServerProcessLock,restoreId:string,committed:boolean,snapshotId:string,inject?:(point:string)=>void){
+  voiceRootCheck(root,lock);let j=readVoiceJournal(root);if(!j){if(committed)throw new SnapshotRestoreError('restore-recovery-required','voice restore 提交日志缺失');return;}
+  if(j.restoreId!==restoreId||j.snapshotId!==snapshotId)throw new SnapshotRestoreError('restore-invalid','voice restore ID 不匹配');
+  const p=voiceRestorePaths(root,restoreId),active=existsSync(p.active),old=existsSync(p.old),stage=existsSync(p.stage);
+  for(const dir of [p.active,p.old,p.stage])if(existsSync(dir)){const st=lstatSync(dir);if(!st.isDirectory()||st.isSymbolicLink())throw new SnapshotRestoreError('restore-invalid','voice restore 路径非法');}
+  if(j.phase==='building'&&old||j.hadVoice&&!old&&['old-moved','active','committed'].includes(j.phase)||!j.hadVoice&&old||!j.hadVoice&&['active','committed'].includes(j.phase)&&!active)throw new SnapshotRestoreError('restore-recovery-required','voice restore 文件状态不一致');
+  if(committed){if(!['active','committed'].includes(j.phase)||!active||(j.hadVoice&&!old))throw new SnapshotRestoreError('restore-recovery-required','voice restore 提交状态不一致');}
+  else {
+    if(j.phase==='committed')throw new SnapshotRestoreError('restore-recovery-required','voice restore 已提交不能回滚');
+    if(j.phase!=='rolling-back'&&j.phase!=='rolled-back'){
+      j={...j,rollbackFrom:j.phase,phase:'rolling-back'};replaceDurable(p.journal,JSON.stringify(j)+'\n');
+      inject?.('after-rollback-journal');
+    }
+    if(j.phase==='rolling-back'){
+      if(j.rollbackFrom==='building'&&old)throw new SnapshotRestoreError('restore-recovery-required','voice restore 回滚前状态不一致');
+      if(old){if(active){const failed=join(p.stage,'voice');if(!stage)mkdirSync(p.stage,{mode:0o700});if(existsSync(failed))throw new SnapshotRestoreError('restore-recovery-required','voice restore 暂存冲突');renameSync(p.active,failed);inject?.('after-rollback-active-moved');}renameSync(p.old,p.active);syncDirectory(root);inject?.('after-rollback-original-restored');}
+      else if(!j.hadVoice&&active){if(!['old-moved','active'].includes(j.rollbackFrom??''))throw new SnapshotRestoreError('restore-recovery-required','voice restore 出现未知声音库');const failed=join(p.stage,'voice');if(!stage)mkdirSync(p.stage,{mode:0o700});if(existsSync(failed))throw new SnapshotRestoreError('restore-recovery-required','voice restore 暂存冲突');renameSync(p.active,failed);syncDirectory(root);}
+      else if(j.hadVoice&&!active)throw new SnapshotRestoreError('restore-recovery-required','voice restore 原库缺失');
+      else if(j.hadVoice&&['old-moved','active'].includes(j.rollbackFrom??'')&&!existsSync(join(p.stage,'voice')))throw new SnapshotRestoreError('restore-recovery-required','voice restore 回滚证据缺失');
+      j={...j,phase:'rolled-back'};replaceDurable(p.journal,JSON.stringify(j)+'\n');inject?.('after-rollback-complete');
+    }else if(existsSync(p.old)||j.hadVoice!==existsSync(p.active))throw new SnapshotRestoreError('restore-recovery-required','voice restore 回滚状态不一致');
+  }
+  if(existsSync(p.stage))rmSync(p.stage,{recursive:true,force:true});
+  if(committed)replaceDurable(p.journal,JSON.stringify({...j,phase:'committed'})+'\n');else rmSync(p.journal);
+  syncDirectory(root);
+}
+function clearCommittedVoiceJournal(root:string,lock:ServerProcessLock,restoreId:string,snapshotId:string){
+  voiceRootCheck(root,lock);const j=readVoiceJournal(root);if(!j)return;
+  if(j.phase!=='committed'||j.restoreId!==restoreId||j.snapshotId!==snapshotId)throw new SnapshotRestoreError('restore-recovery-required','voice restore 提交日志不一致');
+  rmSync(join(root,VOICE_JOURNAL));syncDirectory(root);
+}
 
 export type SnapshotRestorePhase =
   | 'staging'
@@ -63,9 +143,16 @@ export type SnapshotRestorePhase =
 export type SnapshotRestoreCrashStage =
   | 'after-stage'
   | 'after-dry-run'
+  | 'after-voice-journal'
+  | 'after-voice-old-rename'
+  | 'after-voice-old-moved'
+  | 'after-voice-new-rename'
+  | 'after-voice-active'
   | 'after-active-moved'
   | 'after-stage-activated'
-  | 'after-pre-preserved';
+  | 'after-pre-preserved'
+  | 'after-voice-committed'
+  | 'after-workspace-cleanup';
 
 interface RestoreOwner {
   readonly version: 1;
@@ -81,6 +168,7 @@ interface RestoreIntent {
   readonly phase: SnapshotRestorePhase;
   readonly createdAt: string;
   readonly preRestoreName: string;
+  readonly voiceDataDir?: string;
 }
 
 export interface SnapshotRestorePendingMarker {
@@ -90,6 +178,7 @@ export interface SnapshotRestorePendingMarker {
   readonly restoredAt: string;
   readonly preRestoreName: string;
   readonly authRotationRequired: true;
+  readonly voiceDataDir?: string;
 }
 
 export class SnapshotRestoreError extends Error {
@@ -146,14 +235,15 @@ function parseOwner(raw: string): RestoreOwner {
 function parseIntent(raw: string): RestoreIntent {
   let value: unknown;
   try { value = JSON.parse(raw); } catch { throw new SnapshotRestoreError('restore-invalid', 'restore intent 非法'); }
-  if (!exactObject(value, ['version', 'restoreId', 'snapshotId', 'phase', 'createdAt', 'preRestoreName'])
+  if (!exactObject(value, ['version', 'restoreId', 'snapshotId', 'phase', 'createdAt', 'preRestoreName',...(value&&typeof value==='object'&&Object.hasOwn(value,'voiceDataDir')?['voiceDataDir']:[])])
     || value.version !== 1
     || typeof value.restoreId !== 'string' || !SNAPSHOT_ID_RE.test(value.restoreId)
     || typeof value.snapshotId !== 'string' || !SNAPSHOT_ID_RE.test(value.snapshotId)
     || typeof value.phase !== 'string'
     || !(['staging', 'staged', 'prepared', 'switching', 'active-moved', 'stage-activated', 'preserving-pre', 'pre-preserved'] as string[]).includes(value.phase)
     || typeof value.createdAt !== 'string' || typeof value.preRestoreName !== 'string'
-    || value.preRestoreName !== '.pre-restore-' + value.restoreId) {
+    || value.preRestoreName !== '.pre-restore-' + value.restoreId
+    || !(value.voiceDataDir===undefined||typeof value.voiceDataDir==='string'&&isAbsolute(value.voiceDataDir)&&resolve(value.voiceDataDir)===value.voiceDataDir)) {
     throw new SnapshotRestoreError('restore-invalid', 'restore intent 字段非法');
   }
   return {
@@ -163,18 +253,20 @@ function parseIntent(raw: string): RestoreIntent {
     phase: value.phase as SnapshotRestorePhase,
     createdAt: canonicalIso(value.createdAt),
     preRestoreName: value.preRestoreName,
+    ...(value.voiceDataDir===undefined?{}:{voiceDataDir:value.voiceDataDir as string}),
   };
 }
 
 export function parseSnapshotRestorePendingMarker(raw: string): SnapshotRestorePendingMarker {
   let value: unknown;
   try { value = JSON.parse(raw); } catch { throw new SnapshotRestoreError('restore-invalid', 'restore marker 非法'); }
-  if (!exactObject(value, ['version', 'restoreId', 'snapshotId', 'restoredAt', 'preRestoreName', 'authRotationRequired'])
+  if (!exactObject(value, ['version', 'restoreId', 'snapshotId', 'restoredAt', 'preRestoreName', 'authRotationRequired',...(value&&typeof value==='object'&&Object.hasOwn(value,'voiceDataDir')?['voiceDataDir']:[])])
     || value.version !== 1 || value.authRotationRequired !== true
     || typeof value.restoreId !== 'string' || !SNAPSHOT_ID_RE.test(value.restoreId)
     || typeof value.snapshotId !== 'string' || !SNAPSHOT_ID_RE.test(value.snapshotId)
     || typeof value.restoredAt !== 'string' || typeof value.preRestoreName !== 'string'
-    || value.preRestoreName !== '.pre-restore-' + value.restoreId) {
+    || value.preRestoreName !== '.pre-restore-' + value.restoreId
+    || !(value.voiceDataDir===undefined||typeof value.voiceDataDir==='string'&&isAbsolute(value.voiceDataDir)&&resolve(value.voiceDataDir)===value.voiceDataDir)) {
     throw new SnapshotRestoreError('restore-invalid', 'restore marker 字段非法');
   }
   return Object.freeze({
@@ -184,6 +276,7 @@ export function parseSnapshotRestorePendingMarker(raw: string): SnapshotRestoreP
     restoredAt: canonicalIso(value.restoredAt),
     preRestoreName: value.preRestoreName,
     authRotationRequired: true,
+    ...(value.voiceDataDir===undefined?{}:{voiceDataDir:value.voiceDataDir as string}),
   });
 }
 
@@ -409,7 +502,7 @@ function defaultIsProcessAlive(pid: number): boolean {
 
 function assertMarker(path: string, intent: RestoreIntent): SnapshotRestorePendingMarker {
   const marker = readSnapshotRestorePendingMarker(path);
-  if (!marker || marker.restoreId !== intent.restoreId || marker.snapshotId !== intent.snapshotId) {
+  if (!marker || marker.restoreId !== intent.restoreId || marker.snapshotId !== intent.snapshotId || marker.voiceDataDir!==intent.voiceDataDir) {
     throw new SnapshotRestoreError('restore-invalid', 'restored active marker 与 intent 不一致');
   }
   return marker;
@@ -430,11 +523,17 @@ function rollbackActivated(workspace: string, dataDir: string, preDir: string, i
 
 export function recoverSnapshotRestoreBeforeServerLock(options: {
   dataDir: string;
+  voiceDataDir?: string;
+  voiceLock?: ServerProcessLock;
+  injectVoiceRecoveryCrashAt?: string;
   isProcessAlive?: (pid: number) => boolean;
 }): 'none' | 'rolled-back' | 'committed' {
   const dataDir = resolve(options.dataDir);
+  const voiceRoot=resolve(options.voiceDataDir??dataDir),external=voiceRoot!==dataDir;
+  distinctRoots(dataDir,voiceRoot);
+  if(external)voiceRootCheck(voiceRoot,options.voiceLock);
   const workspace = snapshotRestoreWorkspacePath(dataDir);
-  if (!existsSync(workspace)) return 'none';
+  if (!existsSync(workspace)) {const marker=readSnapshotRestorePendingMarker(dataDir);if(marker?.voiceDataDir&&(!external||marker.voiceDataDir!==voiceRoot))throw new SnapshotRestoreError('restore-recovery-required','voice restore 配置根与待恢复记录不一致');if(external){const j=readVoiceJournal(voiceRoot);if(j){if(j.phase!=='committed'||!marker||marker.restoreId!==j.restoreId||marker.snapshotId!==j.snapshotId)throw new SnapshotRestoreError('restore-recovery-required','voice restore journal 缺少主恢复记录');clearCommittedVoiceJournal(voiceRoot,options.voiceLock!,j.restoreId,j.snapshotId);return 'committed';}}return 'none';}
   const workspaceStats = lstatSync(workspace);
   if (!workspaceStats.isDirectory() || workspaceStats.isSymbolicLink()) {
     throw new SnapshotRestoreError('restore-invalid', 'restore workspace 类型非法');
@@ -445,6 +544,8 @@ export function recoverSnapshotRestoreBeforeServerLock(options: {
   }
   const intent = parseIntent(readFileSync(join(workspace, INTENT_FILE), 'utf8'));
   if (owner.restoreId !== intent.restoreId) throw new SnapshotRestoreError('restore-invalid', 'restore owner/intent 不匹配');
+  if(intent.voiceDataDir!==undefined&&(!external||intent.voiceDataDir!==voiceRoot))throw new SnapshotRestoreError('restore-recovery-required','voice restore 配置根与原恢复记录不一致');
+  const finishVoice=(committed:boolean)=>{if(external&&intent.voiceDataDir)finishExternalVoice(voiceRoot,options.voiceLock!,intent.restoreId,committed,intent.snapshotId,point=>{if(point===options.injectVoiceRecoveryCrashAt)throw new SnapshotRestoreCrashSimulationError('模拟 voice 恢复再次崩溃');});};
   const preDir = join(workspace, PRE_DIR);
   const permanentPre = snapshotPreRestorePath(dataDir, intent.restoreId);
   const activeExists = existsSync(dataDir);
@@ -453,14 +554,15 @@ export function recoverSnapshotRestoreBeforeServerLock(options: {
 
   if (intent.phase === 'staging' || intent.phase === 'staged' || intent.phase === 'prepared') {
     if (!activeExists || preExists || permanentExists) throw new SnapshotRestoreError('restore-recovery-required', 'pre-switch 恢复状态不一致');
-    rmSync(workspace, { recursive: true, force: true });
+    finishVoice(false);rmSync(workspace, { recursive: true, force: true });
     return 'rolled-back';
   }
   if (intent.phase === 'switching' && activeExists && !preExists) {
-    rmSync(workspace, { recursive: true, force: true });
+    finishVoice(false);rmSync(workspace, { recursive: true, force: true });
     return 'rolled-back';
   }
   if ((intent.phase === 'switching' || intent.phase === 'active-moved') && !activeExists && preExists) {
+    finishVoice(false);
     renameSync(preDir, dataDir);
     syncDirectory(dirname(dataDir));
     syncDirectory(workspace);
@@ -470,11 +572,12 @@ export function recoverSnapshotRestoreBeforeServerLock(options: {
   if (permanentExists && activeExists
     && (intent.phase === 'stage-activated' || intent.phase === 'preserving-pre' || intent.phase === 'pre-preserved')) {
     assertMarker(dataDir, intent);
-    rmSync(workspace, { recursive: true, force: true });
+    finishVoice(true);rmSync(workspace, { recursive: true, force: true });if(external&&intent.voiceDataDir)clearCommittedVoiceJournal(voiceRoot,options.voiceLock!,intent.restoreId,intent.snapshotId);
     return 'committed';
   }
   if (activeExists && preExists
     && (intent.phase === 'active-moved' || intent.phase === 'stage-activated' || intent.phase === 'preserving-pre')) {
+    assertMarker(dataDir,intent);finishVoice(false);
     rollbackActivated(workspace, dataDir, preDir, intent);
     rmSync(workspace, { recursive: true, force: true });
     return 'rolled-back';
@@ -513,6 +616,8 @@ export class NodeSnapshotRestoreDryRunAdapter implements SnapshotRestoreDryRunAd
 
 export class SnapshotRestoreCoordinator {
   readonly #dataDir: string;
+  readonly #voiceDataDir: string;
+  readonly #voiceLock: ServerProcessLock;
   readonly #serverLock: ServerProcessLock;
   readonly #dryRun: SnapshotRestoreDryRunAdapter;
   readonly #now: () => string;
@@ -521,11 +626,17 @@ export class SnapshotRestoreCoordinator {
   constructor(options: {
     dataDir: string;
     serverLock: ServerProcessLock;
+    voiceDataDir?: string;
+    voiceLock?: ServerProcessLock;
     dryRun?: SnapshotRestoreDryRunAdapter;
     now?: () => string;
     restoreIdFactory?: () => string;
   }) {
     this.#dataDir = resolve(options.dataDir);
+    this.#voiceDataDir=resolve(options.voiceDataDir??options.dataDir);
+    distinctRoots(this.#dataDir,this.#voiceDataDir);
+    this.#voiceLock=options.voiceLock??options.serverLock;
+    if(resolve(this.#voiceLock.dataDir)!==this.#voiceDataDir)throw new SnapshotRestoreError('restore-invalid','restore voice 锁不匹配');
     if (resolve(options.serverLock.dataDir) !== this.#dataDir) {
       throw new SnapshotRestoreError('restore-invalid', 'restore dataDir 与 process lock 不一致');
     }
@@ -537,6 +648,7 @@ export class SnapshotRestoreCoordinator {
 
   restore(options: { snapshotId: string; injectCrashAt?: SnapshotRestoreCrashStage }): SnapshotRestoreResult {
     this.#serverLock.assertOwned();
+    this.#voiceLock.assertOwned();
     if (!SNAPSHOT_ID_RE.test(options.snapshotId)) throw new SnapshotRestoreError('restore-invalid', 'snapshotId 非法');
     const restoreId = this.#restoreIdFactory();
     if (!SNAPSHOT_ID_RE.test(restoreId)) throw new SnapshotRestoreError('restore-invalid', 'restoreIdFactory 非法');
@@ -559,6 +671,7 @@ export class SnapshotRestoreCoordinator {
       restoredAt: createdAt,
       preRestoreName,
       authRotationRequired: true,
+      ...(this.#voiceDataDir!==this.#dataDir&&manifest.components.some(c=>c.sourceRelativePath.startsWith('voice/'))?{voiceDataDir:this.#voiceDataDir}:{}),
     });
     let intent: RestoreIntent = {
       version: 1,
@@ -567,6 +680,7 @@ export class SnapshotRestoreCoordinator {
       phase: 'staging',
       createdAt,
       preRestoreName,
+      ...(this.#voiceDataDir!==this.#dataDir&&manifest.components.some(c=>c.sourceRelativePath.startsWith('voice/'))?{voiceDataDir:this.#voiceDataDir}:{}),
     };
     let switched = false;
     const crash = (stage: SnapshotRestoreCrashStage): void => {
@@ -589,6 +703,8 @@ export class SnapshotRestoreCoordinator {
       intent = { ...intent, phase: 'prepared' };
       persist();
       crash('after-dry-run');
+
+      if(this.#voiceDataDir!==this.#dataDir)prepareExternalVoice(this.#voiceDataDir,this.#voiceLock,stageDir,manifest,restoreId,crash,()=>this.#serverLock.assertOwned());
 
       this.#serverLock.assertOwned();
       intent = { ...intent, phase: 'switching' };
@@ -620,11 +736,15 @@ export class SnapshotRestoreCoordinator {
       persist();
       crash('after-pre-preserved');
 
+      if(this.#voiceDataDir!==this.#dataDir&&intent.voiceDataDir)finishExternalVoice(this.#voiceDataDir,this.#voiceLock,restoreId,true,options.snapshotId);
+      crash('after-voice-committed');
       rmSync(workspace, { recursive: true, force: true });
+      crash('after-workspace-cleanup');
+      if(this.#voiceDataDir!==this.#dataDir&&intent.voiceDataDir)clearCommittedVoiceJournal(this.#voiceDataDir,this.#voiceLock,restoreId,options.snapshotId);
       return { restoreId, snapshotId: options.snapshotId, dataDir: this.#dataDir, preRestoreDir: permanentPre, marker };
     } catch (error) {
       if (error instanceof SnapshotRestoreCrashSimulationError) throw error;
-      if (!switched && existsSync(workspace)) rmSync(workspace, { recursive: true, force: true });
+      if (!switched && existsSync(workspace)) {if(this.#voiceDataDir!==this.#dataDir)finishExternalVoice(this.#voiceDataDir,this.#voiceLock,restoreId,false,options.snapshotId);rmSync(workspace, { recursive: true, force: true });}
       if (switched) {
         throw new SnapshotRestoreError('restore-recovery-required', 'restore 切换中断，保留 workspace 等待启动恢复', { cause: error });
       }

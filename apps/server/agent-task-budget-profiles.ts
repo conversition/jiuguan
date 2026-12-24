@@ -8,7 +8,7 @@ import { resolveSafePromptInputBudget } from '../../packages/prompt/src/assembly
 import type { ModelRuntimeProfile } from '../../packages/prompt/src/model-runtime-profile.ts';
 
 type CalibratedTaskKind = Extract<AgentTaskKind,
-  'interactive_prelude' | 'critic_revision' | 'preference_extract' | 'style_compile' | 'skill_compile'
+  'interactive_prelude' | 'worldbook_preparation' | 'critic_revision' | 'preference_extract' | 'style_compile' | 'skill_compile'
   | 'skill_evaluate' | 'skill_sample' | 'skill_quality' | 'aql_replan'>;
 
 function optionalPositiveRate(value: string | undefined, name: string): number | undefined {
@@ -79,7 +79,17 @@ const TASK_SPEC: Readonly<Record<CalibratedTaskKind, Readonly<{
     lane: 'interactive', inputTokens: 28_000, outputTokens: 4_000,
     // The shared turn budget reserves two calls for final generation/repair,
     // leaving two calls for evidence acquisition and an optional Director plan.
-    maxModelCalls: 4, maxSteps: 6, maxWallMs: 120_000, floorCostMicrousd: 1_500_000,
+    maxModelCalls: 4, maxSteps: 5, maxWallMs: 60_000, floorCostMicrousd: 1_500_000,
+  }),
+  worldbook_preparation: Object.freeze({
+    // 输出只含 sourceId + status + 坐标后，单批 8 条远小于 4k；
+    // 但 20 条世界书原文（实测 ≈56k t）按 28k 输入分批需 2–3 批，
+    // 旧 maxModelCalls=2 + output 4k 会截断或把第三批永久留作 pending。
+    lane: 'interactive', inputTokens: 28_000, outputTokens: 8_000,
+    // 分批器每批至多 8 条（candidate.length > 8 才切），20 条 = 3 批；
+    // 第 4 次留给单批重试。曾按「每条一批」放到 20 次/300s，是把
+    // 「单条原文超出窗口」这个应被拒绝的输入当成了正常排队。
+    maxModelCalls: 4, maxSteps: 4, maxWallMs: 180_000, floorCostMicrousd: 1_500_000,
   }),
   critic_revision: Object.freeze({
     lane: 'critic', inputTokens: 24_000, outputTokens: 6_000,
@@ -115,6 +125,22 @@ const TASK_SPEC: Readonly<Record<CalibratedTaskKind, Readonly<{
   }),
 });
 
+/** Prelude limits; the shared ledger also reserves two calls/steps for final prose. */
+export function interactivePreludeLimits(env: Readonly<Record<string, string | undefined>>) {
+  const positive = (key: string, fallback: number, max: number): number => {
+    const raw = env[key];
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new Error(`${key}-invalid`);
+    return value;
+  };
+  return {
+    maxModelCalls: positive('JG_INTERACTIVE_PRELUDE_MAX_MODEL_CALLS', 2, 98) + 2,
+    maxSteps: positive('JG_INTERACTIVE_PRELUDE_MAX_STEPS', 3, 98) + 2,
+    maxWallMs: positive('JG_INTERACTIVE_PRELUDE_MAX_WALL_MS', TASK_SPEC.interactive_prelude.maxWallMs, 1_200_000),
+  };
+}
+
 /** Request-only work can reuse task ceilings without inheriting final prose reserves. */
 export function agentTaskRequestCeilings(taskKind: CalibratedTaskKind) {
   return TASK_SPEC[taskKind];
@@ -128,6 +154,7 @@ export function agentTaskBudgetProfile(
   runtimeProfile?: ModelRuntimeProfile,
 ): AgentBudgetProfileV2 {
   const spec = TASK_SPEC[taskKind];
+  const limits = taskKind === 'interactive_prelude' ? interactivePreludeLimits(env) : spec;
   const context = resolveSafePromptInputBudget(env, runtimeProfile);
   const requestedOutput = overrides.maxOutputTokens ?? spec.outputTokens;
   if (!Number.isSafeInteger(requestedOutput) || requestedOutput < 1
@@ -137,8 +164,8 @@ export function agentTaskBudgetProfile(
   return normalizeAgentBudgetProfile({
     autonomyProfile: 'quality-beta',
     lane: spec.lane,
-    maxSteps: spec.maxSteps,
-    maxModelCalls: spec.maxModelCalls,
+    maxSteps: limits.maxSteps,
+    maxModelCalls: limits.maxModelCalls,
     maxToolCalls: taskKind === 'interactive_prelude' ? 12 : 0,
     maxWrites: 0,
     agentInputBudgetTokens: inputTokens,
@@ -152,7 +179,7 @@ export function agentTaskBudgetProfile(
       spec.floorCostMicrousd,
       env,
     ),
-    maxWallMs: spec.maxWallMs,
+    maxWallMs: limits.maxWallMs,
     maxToolResultChars: taskKind === 'interactive_prelude' ? toolResultCharCeiling(inputTokens) : 0,
     maxFinalChars: taskKind === 'style_compile' || taskKind === 'critic_revision' ? 32_768 : 8_192,
     maxTraceSteps: taskKind === 'interactive_prelude' ? 96 : 8,

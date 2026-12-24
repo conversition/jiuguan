@@ -60,7 +60,7 @@ export type {
   AgentSkillValidatorPlanEntryV1,
   CompiledAgentSkillArtifactV1,
 } from './agent-skill-compiler.ts';
-export { planTurnContextBudget, CONTEXT_BUDGET_PLAN_VERSION } from './context-plan.ts';
+export { planTurnContextBudget, planFullTurnContextBudget, CONTEXT_BUDGET_PLAN_VERSION } from './context-plan.ts';
 export type {
   ContextModelProfile,
   ContextPlanBlock,
@@ -69,7 +69,12 @@ export type {
   ContextPlanAction,
   ContextBudgetDecision,
   ContextBudgetPlan,
+  FullContextBudgetPlan,
 } from './context-plan.ts';
+export { createFullContextSnapshot, assertFullContextSnapshotCurrent } from './full-context-snapshot.ts';
+export type { FullContextSource, FullContextSnapshot } from './full-context-snapshot.ts';
+export { createFullContextConsumptionReceipt, assertFullContextConsumptionCurrent } from './full-context-consumption.ts';
+export type { FullContextConsumptionReceipt, OriginalTextMessage, OriginalTextPlacement } from './full-context-consumption.ts';
 export {
   MODEL_RUNTIME_PROFILE_VERSION,
   DEFAULT_CONSERVATIVE_CONTEXT_TOKENS,

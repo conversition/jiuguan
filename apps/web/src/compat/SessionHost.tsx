@@ -25,10 +25,12 @@ export function SessionHost({
   sessionId,
   sessionRunId,
   bundle,
+  drawerOpen = false,
 }: {
   sessionId: string | null;
   sessionRunId: string;
   bundle: SharedScriptBundle;
+  drawerOpen?: boolean;
 }) {
   const ref = useRef<HTMLIFrameElement>(null);
   const anchorRef = useRef<HTMLDivElement>(null);
@@ -130,8 +132,8 @@ export function SessionHost({
 
   if (!plan.needed || !srcDoc) return null;
   return (
-    // 隐藏锚点：iframe 的"原位"。面板打开时被 SurfaceHost 临时移动到可见容器，关闭时移回这里。
-    <div ref={anchorRef} className="jg-session-host-anchor" data-scope="session-anchor" aria-hidden="true">
+    // 隐藏锚点：iframe 的"原位"。固定保留在 .jg-surface-stage 内，开关只切换外层抽屉视觉状态。
+    <div ref={anchorRef} className="jg-session-host-anchor" data-scope="session-anchor" aria-hidden={!drawerOpen}>
       <iframe
         ref={ref}
         className="jg-session-host"
@@ -139,10 +141,12 @@ export function SessionHost({
         data-scope="session"
         data-session-run={sessionRunId}
         data-ready={ready ? '1' : '0'}
-        aria-hidden="true"
+        aria-hidden={!drawerOpen}
         sandbox="allow-scripts"
         srcDoc={srcDoc}
-        style={{ position: 'absolute', width: 1, height: 1, left: -9999, top: 0, border: 0, opacity: 0 }}
+        style={drawerOpen
+          ? { position: 'relative', width: '100%', height: '100%', minHeight: 360, border: 0, opacity: 1 }
+          : { position: 'absolute', width: 1, height: 1, left: -9999, top: 0, border: 0, opacity: 0 }}
       />
     </div>
   );

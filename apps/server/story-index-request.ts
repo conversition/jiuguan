@@ -1,3 +1,5 @@
+import type { ChatSession } from '../../packages/session/public/session.ts';
+
 export type StoryIndexRequestParseResult =
   | { ok: true; round: number; force: boolean }
   | { ok: false; error: string };
@@ -21,4 +23,25 @@ export function parseStoryIndexPostBody(value: unknown): StoryIndexRequestParseR
     return { ok: false, error: 'force 必须是布尔值' };
   }
   return { ok: true, round: value.round, force: value.force === true };
+}
+/** Keep the existing response contract while forwarding optional compass data. */
+export function storyIndexResponse(r: Awaited<ReturnType<ChatSession['generateStoryIndex']>>) {
+  return {
+    content: r.content,
+    ...(r.pending !== undefined ? { pending: r.pending } : {}),
+    ...(r.directorCue ? { directorCue: {
+      cameraFocus: r.directorCue.cameraFocus, characterSubtext: r.directorCue.characterSubtext,
+      pacingRule: r.directorCue.pacingRule, skillName: r.directorCue.skillName,
+    } } : {}),
+    branches: r.branches ?? [],
+    branchIds: r.branchIds ?? [],
+    branchDetails: r.branchDetails ?? [],
+    clues: r.clues ?? [],
+    round: r.round,
+    fromCache: r.fromCache,
+    stale: r.stale,
+    sourceRound: r.sourceRound,
+    ...(r.failureCode ? { failureCode: r.failureCode } : {}),
+    ...(r.retryAfterSeconds ? { retryAfterSeconds: r.retryAfterSeconds } : {}),
+  };
 }

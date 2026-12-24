@@ -31,6 +31,15 @@
 > 这是 `v0.2.0` 公开预览版。仓库不附带角色卡、世界书、预设、Skill、会话、学习记录、
 > API Key 或任何个人运行数据；首次启动看到空资产库是正常现象。
 
+## 源码版更新
+
+新增会话导入导出、剧本与分镜编辑、素材管理、音画制作及可选的本地引擎接口。首次启动请先执行 `pnpm install --frozen-lockfile` 和 `pnpm build`。Windows 启动脚本默认使用 %LOCALAPPDATA%\Jiuguan\public-data。升级后不会自动读取旧目录，建议先备份并用会话包迁移。请勿同时运行占用相同端口的版本。
+
+- 图片服务使用本机 art-library/config.json，按需配置 enabled、port、comfyRoot 和 python。H3 通过 JG_H3_TEMPLATE 指定自备的兼容 API JSON，要求双采节点、INT8 和 Turbo v4。素材文件夹可通过 JG_MEDIA_ROOTS 配置。
+- 声音服务可将 tools/voice/config.example.json 复制为同目录的 config.local.json 并填写实际引擎路径。启动主对话无需安装绘图和语音引擎。
+- [第三方声明](THIRD_PARTY.md) · [发布清单](CLEAN_RELEASE_MANIFEST.md)
+
+
 ## ✨ 它是什么
 
 Jiuguan 是一个 **Windows 优先、本地优先** 的角色扮演对话宿主。它沿用酒馆玩家熟悉的

@@ -6,7 +6,8 @@ import {
   type AgentBudgetProfileV2,
 } from '../../packages/agent-policy/src/budget-profile.ts';
 import { resolveSafePromptInputBudget } from '../../packages/prompt/src/assembly.ts';
-import type { ModelRuntimeProfile } from '../../packages/prompt/src/model-runtime-profile.ts';
+import { resolveModelRuntimeProfile, type ModelRuntimeProfile } from '../../packages/prompt/src/model-runtime-profile.ts';
+import { interactivePreludeLimits } from './agent-task-budget-profiles.ts';
 
 export interface InteractiveRuntimeConfig {
   readonly lane: 'off' | 'shadow' | 'on';
@@ -15,6 +16,7 @@ export interface InteractiveRuntimeConfig {
   readonly outputMicrousdPerMillionTokens?: number;
   readonly variableSpecs: readonly InteractiveVariableSpec[];
   readonly budgetProfile?: AgentBudgetProfileV2;
+  readonly finalWallReserveMs?: number;
 }
 
 /** Q1 only defines the host ceilings. Q3 will select a non-legacy profile per admitted session. */
@@ -23,10 +25,15 @@ export function interactiveBudgetProfileForAutonomy(
   env: Readonly<Record<string, string | undefined>> = process.env,
   runtimeProfile?: ModelRuntimeProfile,
 ): AgentBudgetProfileV2 {
-  const finalBudget = resolveSafePromptInputBudget(env, runtimeProfile);
+  const resolvedProfile = runtimeProfile ?? resolveModelRuntimeProfile({
+    providerId: env.JG_PROVIDER_ID ?? 'builtin.openai',
+    modelId: env.JG_MODEL ?? 'unregistered-model', env,
+  });
+  const finalBudget = resolveSafePromptInputBudget(env, resolvedProfile);
   const quality = autonomyProfile === 'quality-beta';
+  const limits = interactivePreludeLimits(env);
   const finalOutputReserveTokens = quality
-    ? Math.max(6_144, Math.ceil(finalBudget.modelContextTokens * 0.25))
+    ? Math.min(resolvedProfile.maxOutputTokens, Math.max(6_144, Math.ceil(finalBudget.modelContextTokens * 0.25)))
     : finalBudget.reservedOutputTokens;
   // Interactive Prelude 与最终正文是两次独立请求，但 Prelude 自身的输入+输出
   // 仍必须落在 Provider context window 内。默认 32K context 不能硬塞 32K+4K，
@@ -38,10 +45,10 @@ export function interactiveBudgetProfileForAutonomy(
   return normalizeAgentBudgetProfile({
     autonomyProfile,
     lane: 'interactive',
-    maxSteps: quality ? 6 : INTERACTIVE_POLICY.maxSteps,
+    maxSteps: quality ? limits.maxSteps : INTERACTIVE_POLICY.maxSteps,
     // Two bounded Prelude calls (evidence + optional Director plan) plus the
     // first final game_turn and its single contract-repair retry.
-    maxModelCalls: quality ? 4 : INTERACTIVE_POLICY.maxModelCalls,
+    maxModelCalls: quality ? limits.maxModelCalls : INTERACTIVE_POLICY.maxModelCalls,
     maxToolCalls: quality ? 12 : INTERACTIVE_POLICY.maxToolCalls,
     maxWrites: INTERACTIVE_POLICY.maxWrites,
     // The legacy pair sums to the former 16K shared ledger, preserving P13-C requests.
@@ -51,7 +58,7 @@ export function interactiveBudgetProfileForAutonomy(
     finalOutputReserveTokens,
     providerContextWindowTokens: finalBudget.modelContextTokens,
     maxCostMicrousd: quality ? 250_000 : INTERACTIVE_POLICY.maxCostMicrousd,
-    maxWallMs: quality ? 120_000 : INTERACTIVE_POLICY.maxWallMs,
+    maxWallMs: limits.maxWallMs,
     maxToolResultChars: quality ? 24_576 : INTERACTIVE_POLICY.maxToolResultChars,
     maxFinalChars: INTERACTIVE_POLICY.maxFinalChars,
     maxTraceSteps: quality ? 96 : INTERACTIVE_POLICY.maxTraceSteps,
@@ -81,6 +88,7 @@ export function foregroundSummaryBudgetProfile(
     maxModelCalls: 1,
     maxToolCalls: 0,
     maxWrites: 0,
+    maxWallMs: 120_000,
     agentInputBudgetTokens: Math.min(base.agentInputBudgetTokens, 12_000),
     agentOutputBudgetTokens: Math.min(base.agentOutputBudgetTokens, 700),
     // 当前测试会话费率下硬上界为 635K microusd；保留固定余量，并在费率
@@ -95,6 +103,16 @@ function positiveRate(value: string | undefined, name: string): number {
     throw new Error(`${name} 必须是 1..1000000000 的微美元/百万 token 整数`);
   }
   return parsed;
+}
+
+function finalWallReserve(raw: string | undefined, maxWallMs: number): number {
+  if (raw === undefined || raw.trim() === '') return 0;
+  if (!/^(0|[1-9]\d*)$/u.test(raw.trim())) throw new Error('JG_HARNESS_FINAL_WALL_RESERVE_MS 必须为非负整数');
+  const value = Number(raw.trim());
+  // All configured profile variants must leave at least one millisecond for Prelude.
+  if (!Number.isSafeInteger(value) || value >= maxWallMs)
+    throw new Error('JG_HARNESS_FINAL_WALL_RESERVE_MS 超出共享时间预算');
+  return value;
 }
 
 function variablePolicy(raw: string | undefined): readonly InteractiveVariableSpec[] {
@@ -173,6 +191,7 @@ export function parseInteractiveRuntimeConfig(
       'JG_HARNESS_OUTPUT_MICROUSD_PER_MTOK',
     ),
     variableSpecs: variablePolicy(env.JG_HARNESS_VARIABLE_POLICY_JSON),
+    finalWallReserveMs: finalWallReserve(env.JG_HARNESS_FINAL_WALL_RESERVE_MS, interactivePreludeLimits(env).maxWallMs),
     // Existing P13-C switches stay legacy until Q3 adds Router + session allowlist enforcement.
     budgetProfile: interactiveBudgetProfileForAutonomy('legacy', env),
   });

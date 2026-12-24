@@ -200,6 +200,14 @@ export class DirectorCreativeStore {
             this.#permit(owner); return session;
         });
     }
+    listIds(owner: string): string[] {
+        creativeToken.parse(owner);
+        this.#permit(owner);
+        const ids = this.#db.prepare('SELECT id FROM creative_session WHERE owner=? ORDER BY rowid DESC LIMIT 100').all(owner)
+            .map(row => creativeToken.parse(row.id));
+        this.#permit(owner);
+        return ids;
+    }
     read(owner: string, id: string, revision?: number) {
         return sqliteTransaction(this.#db, () => {
             const session = this.#read(owner, id), version = this.#revision(session, revision);

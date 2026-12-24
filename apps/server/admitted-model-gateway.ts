@@ -28,6 +28,7 @@ import {
   type ModelCallLane,
 } from '../../packages/proxy/src/client.ts';
 import {
+  ProviderRegistryError,
   providerFailureDiagnosticCode,
   type ProviderFailureDiagnosticCode,
 } from '../../packages/proxy/src/provider-registry.ts';
@@ -160,6 +161,11 @@ export interface AdmittedModelLeaseSnapshot {
   readonly authorizationCallsUsed: number;
   /** Non-cancellation Provider failures, including transient failures before a later success. */
   readonly providerErrorAttemptsUsed: number;
+  readonly transientErrorAttemptsUsed?: number;
+  /** Worldbook failures with adapter-reported status 409; charged as attempts, excluded from lane quality. */
+  readonly worldbookConflictAttemptsUsed?: number;
+  /** Adapter-reported 409 or explicit content-policy rejection on an interactive lane; charged normally. */
+  readonly interactiveRequestRejectionsUsed?: number;
   readonly inputTokensUsed: number;
   readonly outputTokensUsed: number;
   readonly costMicrousdUsed: number;
@@ -197,6 +203,8 @@ export interface AdmittedModelLeaseAudit extends AdmittedModelLeaseSnapshot {
 }
 
 export interface AdmittedModelGatewayOptions {
+  /** A single schema correction may use a complete, already charged response even if usage exceeds its reservation. */
+  readonly acceptCompletedResponseOverrun?: boolean;
   readonly nowMs?: () => number;
   /** Must price the same normalized Provider usage observed by ObservedChatCompletionClient. */
   readonly estimateCostMicrousd?: (usage: ChatUsage, call: ChatProviderCall) => number | undefined;
@@ -249,6 +257,7 @@ function providerLane(binding: AdmittedModelBinding): ModelCallLane {
   if (binding.taskKind === 'rp_child_analysis') return 'rp_child_analysis';
   if (binding.taskKind === 'interactive_prelude') return 'interactive_prelude';
   if (binding.taskKind === 'context_compiler') return 'context_compiler';
+  if (binding.taskKind === 'worldbook_preparation') return 'worldbook_preparation';
   if (binding.taskKind === 'style_compile') return 'style_compile';
   if (binding.taskKind === 'skill_compile') return 'skill_compile';
   if (binding.taskKind === 'skill_evaluate') return 'skill_evaluate';
@@ -263,7 +272,7 @@ function providerLane(binding: AdmittedModelBinding): ModelCallLane {
 }
 
 function expectedBudgetLane(taskKind: AgentTaskKind): AgentBudgetProfileInput['lane'] {
-  if (taskKind === 'interactive_prelude' || taskKind === 'context_compiler' || taskKind === 'aql_replan') return 'interactive';
+  if (taskKind === 'interactive_prelude' || taskKind === 'context_compiler' || taskKind === 'worldbook_preparation' || taskKind === 'aql_replan') return 'interactive';
   if (taskKind === 'memory_consolidation' || taskKind === 'preference_extract') return 'preference';
   if (taskKind === 'rolling_summary' || taskKind === 'style_compile' || taskKind === 'skill_compile'
     || taskKind === 'skill_evaluate' || taskKind === 'skill_sample' || taskKind === 'skill_quality') return 'style';
@@ -322,6 +331,9 @@ export class AdmittedModelLease {
   #modelCallsUsed = 0;
   #authorizationCallsUsed = 0;
   #providerErrorAttemptsUsed = 0;
+  #transientErrorAttemptsUsed = 0;
+  #worldbookConflictAttemptsUsed = 0;
+  #interactiveRequestRejectionsUsed = 0;
   #inputTokensUsed = 0;
   #outputTokensUsed = 0;
   #costMicrousdUsed = 0;
@@ -354,6 +366,9 @@ export class AdmittedModelLease {
       modelCallsUsed: this.#modelCallsUsed,
       authorizationCallsUsed: this.#authorizationCallsUsed,
       providerErrorAttemptsUsed: this.#providerErrorAttemptsUsed,
+      ...(this.#transientErrorAttemptsUsed ? { transientErrorAttemptsUsed: this.#transientErrorAttemptsUsed } : {}),
+      ...(this.#worldbookConflictAttemptsUsed ? { worldbookConflictAttemptsUsed: this.#worldbookConflictAttemptsUsed } : {}),
+      ...(this.#interactiveRequestRejectionsUsed ? { interactiveRequestRejectionsUsed: this.#interactiveRequestRejectionsUsed } : {}),
       inputTokensUsed: this.#inputTokensUsed,
       outputTokensUsed: this.#outputTokensUsed,
       costMicrousdUsed: this.#costMicrousdUsed,
@@ -474,7 +489,8 @@ export class AdmittedModelLease {
       // A reserved attempt becomes an authorized call only after the Provider returns a
       // result. Transport failures and local aborts never consume the authorization window.
       this.#authorizationCallsUsed += 1;
-      this.#settle(response.usage, call, reservedOutput);
+      this.#settle(response.usage, call, reservedOutput,
+        this.options.acceptCompletedResponseOverrun === true && response.finishReason === 'stop');
       if (externalSignal?.aborted) {
         this.#close('cancelled', 'gateway-provider-call-cancelled');
         throw new AbortTurnError();
@@ -523,6 +539,13 @@ export class AdmittedModelLease {
         const terminal = providerFailureDiagnosticCode(error);
         discard(terminal);
         this.#providerErrorAttemptsUsed += 1;
+        if (['provider-rate-limited', 'provider-timeout', 'provider-upstream-unavailable', 'provider-transport-failed', 'provider-stream-failed'].includes(terminal)) this.#transientErrorAttemptsUsed += 1;
+        if (this.#lane === 'worldbook_preparation' && error instanceof ProviderRegistryError
+          && error.upstreamStatus === 409 && terminal === 'provider-request-invalid') this.#worldbookConflictAttemptsUsed += 1;
+        if ((this.binding.lane === 'interactive' || this.binding.lane === 'critic')
+          && error instanceof ProviderRegistryError && terminal === 'provider-request-invalid'
+          && (error.upstreamStatus === 409 || error.requestFailureReason === 'content-policy'))
+          this.#interactiveRequestRejectionsUsed += 1;
         this.#providerDiagnosticCode = terminal;
         if (this.#modelCallsUsed >= this.admission.limits.maxModelCalls) {
           this.#close('provider_error', 'gateway-provider-call-failed');
@@ -605,7 +628,7 @@ export class AdmittedModelLease {
     return { signal: deadlineSignal(externalSignal, remainingMs), call, reservedOutput: request.max_tokens! };
   }
 
-  #settle(rawUsage: ChatResponse['usage'], call: ChatProviderCall, reservedOutput: number): void {
+  #settle(rawUsage: ChatResponse['usage'], call: ChatProviderCall, reservedOutput: number, acceptCompletedOverrun: boolean): void {
     const usage = safeUsage(rawUsage);
     if (!usage) {
       this.#close('usage_unavailable', rawUsage ? 'gateway-provider-usage-invalid' : 'gateway-provider-usage-unavailable');
@@ -640,19 +663,23 @@ export class AdmittedModelLease {
       || usage.prompt_tokens + usage.completion_tokens + this.requestBounds.requestSafetyMarginTokens
         > this.requestBounds.providerContextWindowTokens)) {
       this.#close('budget_exhausted', 'gateway-request-window-exceeded');
+      if (acceptCompletedOverrun) return;
       throw new AdmittedModelGatewayError('gateway-request-window-exceeded');
     }
     if (nextInput > this.admission.limits.maxInputTokens) {
       this.#close('budget_exhausted', 'gateway-input-budget-exhausted');
+      if (acceptCompletedOverrun) return;
       throw new AdmittedModelGatewayError('gateway-input-budget-exhausted');
     }
     if (usage.completion_tokens > reservedOutput
       || nextOutput > this.admission.limits.maxOutputTokens) {
       this.#close('budget_exhausted', 'gateway-output-budget-exhausted');
+      if (acceptCompletedOverrun) return;
       throw new AdmittedModelGatewayError('gateway-output-budget-exhausted');
     }
     if (nextCost > this.admission.limits.maxCostMicrousd) {
       this.#close('budget_exhausted', 'gateway-cost-budget-exhausted');
+      if (acceptCompletedOverrun) return;
       throw new AdmittedModelGatewayError('gateway-cost-budget-exhausted');
     }
   }
@@ -712,8 +739,10 @@ export class AdmittedModelGateway {
     const budgetProfile = isV3
       ? normalizeAgentGatewayBudgetProfileV3(profileInput as AgentGatewayBudgetProfileV3)
       : normalizeAgentBudgetProfile(profileInput as AgentBudgetProfileInput);
-    if (isV3 && (input.binding.taskKind !== 'context_compiler'
-      || input.binding.policyVersion !== 'p14-q9r-context-compiler-v2')) {
+    if (isV3 && !((input.binding.taskKind === 'context_compiler'
+      && input.binding.policyVersion === 'p14-q9r-context-compiler-v2')
+      || (input.binding.taskKind === 'worldbook_preparation'
+      && input.binding.policyVersion === 'worldbook-preparation-v1'))) {
       throw new AdmittedModelGatewayError('gateway-budget-lane-mismatch');
     }
     const limits = isV3

@@ -13,7 +13,7 @@ import { assertForegroundSourcePacketSize } from './foreground-source-packet.ts'
 import type {
     AgentSkillConsumptionOutboxPayloadV1,
 } from '../../../packages/memory/public/agent-skill-consumption-outbox.ts';
-import { POLICY_ROUTER_VERSION, POLICY_ROUTER_LEGACY_VERSION, DIRECTOR_CRITIC_SHADOW_VERSION }
+import { INTERACTIVE_PRELUDE_POLICY_VERSIONS }
     from '../../../packages/agent-policy/public/interactive-policy.ts';
 import { agentSkillLiveEnabled, createServerAgentSkillLiveCallGroup } from './live-request.ts';
 
@@ -22,8 +22,7 @@ export function preludeSkillLiveEnabled(env: Readonly<Record<string, string | un
 }
 
 export function preludeSkillPolicyAllowed(policyVersion: string): boolean {
-    return [POLICY_ROUTER_VERSION, POLICY_ROUTER_LEGACY_VERSION, DIRECTOR_CRITIC_SHADOW_VERSION]
-        .some((version) => version === policyVersion);
+    return INTERACTIVE_PRELUDE_POLICY_VERSIONS.includes(policyVersion);
 }
 
 export interface PreludeSkillIdentity {

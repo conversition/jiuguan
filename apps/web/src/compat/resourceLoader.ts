@@ -453,6 +453,7 @@ export function buildScriptRestoreSnippet(): string {
     preludeStarted = true;
     seq(snapshot(PRELUDE), function(){
       preludeDone = true;
+      try { if (typeof window.__jgPatchJqLoad === 'function') window.__jgPatchJqLoad(); } catch (e) {}
       var ws = waiters; waiters = [];
       for (var i = 0; i < ws.length; i++) { try { ws[i](); } catch (e) {} }
     });

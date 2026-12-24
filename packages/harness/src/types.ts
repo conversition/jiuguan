@@ -49,6 +49,8 @@ export interface HarnessTool<S = unknown> {
        * The Harness still validates its syntax and falls back to `schema-rejected`.
        */
       readonly rejectionCode?: string;
+      /** Optional fixed, value-free detail for the next model attempt, never a raw exception. */
+      readonly rejectionHint?: string;
     };
   execute(value: S, context: ToolContext): Promise<ToolOutcome>;
 }

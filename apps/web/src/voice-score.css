@@ -1,0 +1,76 @@
+/* Only mounted in a saved act. Match the current reading palette. */
+.vs-score {
+  --track:color-mix(in srgb,var(--accent) 15%,var(--bg-card));
+  display:flex; flex-direction:column; min-height:420px; flex:1; min-width:0;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+.vs-score :is(input,select,textarea,audio) { width:100%; min-width:0; max-width:100%; }
+.vs-score :is(button,select) { max-width:100%; text-overflow:ellipsis; overflow:hidden; }
+.vs-score label { display:grid; gap:4px; color:var(--ink-2); min-width:0; }
+.vs-score textarea { resize:vertical; min-height:76px; }
+.vs-score audio { display:block; height:38px; }
+.vs-score a { color:var(--accent-ink); text-underline-offset:4px; }
+.vs-score strong { color:var(--ink-1); font-weight:600; }
+.vs-score small[role="alert"] { color:var(--danger); }
+.vs-score .vs-top {
+  display:flex; gap:7px 16px; justify-content:space-between; align-items:center;
+  padding:12px 16px; border-bottom:1px solid var(--border); flex-wrap:wrap;
+}
+.vs-top>div:first-child { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.vs-top>small,.vs-mix { flex:1 0 100%; min-width:0; }
+.vs-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; min-width:0; }
+.vs-actions select { flex:1 1 172px; }
+.vs-mix audio { flex:1 1 250px; }
+.vs-body { display:grid; grid-template-columns:clamp(168px,19%,290px) minmax(0,1fr) clamp(262px,24%,340px); min-height:0; flex:1; }
+.vs-body>:is(nav,main,aside) { min-width:0; padding:18px; overflow:auto; scrollbar-width:thin; }
+.vs-body>nav { padding:8px; border-right:1px solid var(--border); }
+.vs-body>nav button {
+  display:grid; text-align:left; white-space:normal; gap:3px; width:100%; padding:10px;
+  background:transparent; border:1px solid transparent; margin-bottom:4px;
+}
+.vs-body>nav button[aria-current] { background:var(--bg-card); border-color:var(--border); box-shadow:inset 3px 0 var(--accent); }
+.vs-body>nav button[aria-current] strong { color:var(--accent-ink); }
+.vs-body>nav span { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.vs-body>main,.vs-body>aside { display:flex; flex-direction:column; gap:14px; }
+.vs-body>main>* , .vs-body>aside>* { flex-shrink:0; }
+.vs-body>aside { background:var(--bg-card); border-left:1px solid var(--border); gap:11px; }
+.vs-body>main { padding:22px clamp(16px,2.3cqw,42px) 36px; }
+.vs-body blockquote { margin:0; color:var(--ink-1); font-size:18px; line-height:1.85; white-space:pre-wrap; }
+.vs-body .vs-grid { display:grid; grid-auto-flow:column; grid-auto-columns:minmax(0,1fr); gap:8px; }
+.vs-empty { padding:18px; gap:12px; overflow:auto; }
+.vs-reference {
+  display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap;
+  border:1px solid var(--border); border-radius:8px; padding:10px; background:var(--bg-card);
+}
+.vs-reference > div { display:grid; gap:5px; flex:1 1 210px; min-width:0; }
+.vs-reference > button { flex:1 1 132px; max-width:240px; padding:5px; font-size:12px; white-space:normal; }
+.vs-reference > button small { display:block; }
+.vs-reference .sc-thumbnail { width:100%; height:110px; margin-bottom:4px; }
+.vs-reference .sc-thumbnail img { object-fit:contain; }
+.vs-reference [role="status"] { color:var(--accent-ink); }
+.vs-track {
+  position:relative; overflow:hidden; height:82px; border-radius:8px; border:1px solid var(--border);
+  background:repeating-linear-gradient(90deg,var(--border) 0 1px,transparent 1px 10%),var(--bg-card);
+}
+.vs-track i { position:absolute; inset-block:0; background:var(--track); border-left:1px dashed var(--accent); }
+.vs-track button {
+  display:flex; align-items:center; position:absolute; inset-block:13px; min-width:8px; border:none;
+  background:var(--accent); color:white; touch-action:none; cursor:grab; padding:4px 2px; gap:1px;
+}
+.vs-track button:active { cursor:grabbing; }
+.vs-track svg { width:100%; height:100%; fill:currentColor; opacity:.9; }
+@container rehearsal (max-width:900px) {
+  .vs-score { flex:none; min-height:auto; }
+  .vs-body { grid-template-columns:minmax(0,1fr) 256px; }
+  .vs-body>nav { grid-column:1/-1; display:flex; border-bottom:1px solid var(--border); scroll-snap-type:x proximity; }
+  .vs-body>nav button { flex:0 0 184px; margin:0; scroll-snap-align:start; }
+}
+@container rehearsal (max-width:640px) {
+  .vs-body { display:block; }
+  .vs-body>aside { border-top:1px solid var(--border); border-left:0; padding-bottom:72px; }
+  .vs-body>main,.vs-score .vs-top { padding:12px; }
+  .vs-top .vs-actions button { flex:1; padding-inline:6px; }
+  .vs-body>nav button { flex-basis:156px; padding:6px 9px; }
+  .vs-body>nav span { -webkit-line-clamp:1; }
+  .vs-body .vs-grid { gap:5px; }
+}

@@ -29,7 +29,7 @@ function parseArgs(argv: readonly string[]): CliArgs {
     throw new Error('usage: repair:story-index -- --session session-<digits> [--apply] [--data-root <path>]');
   }
   const defaultRoot = process.env.JG_USER_DATA_DIR
-    || (process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Jiuguan', 'a9-private-data') : '');
+    || (process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'Jiuguan', 'public-data') : '');
   const dataRoot = resolve(rootAt >= 0 ? argv[rootAt + 1] ?? '' : defaultRoot);
   if (!dataRoot || !existsSync(dataRoot)) throw new Error('story-index-repair-data-root-not-found');
   return { sessionId, apply, dataRoot };

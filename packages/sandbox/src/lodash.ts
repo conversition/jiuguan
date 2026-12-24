@@ -6,6 +6,17 @@
 
 type Obj = Record<string, unknown>;
 
+const FORBIDDEN_PATH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** 校验路径段不包含原型链关键属性，防止宿主原型污染 */
+export function assertSafePathSegments(segs: readonly string[]): void {
+  for (const seg of segs) {
+    if (FORBIDDEN_PATH_SEGMENTS.has(seg)) {
+      throw new Error(`invalid path segment: ${seg}`);
+    }
+  }
+}
+
 function getPathSegs(path: string | string[]): string[] {
   if (Array.isArray(path)) return path.map(String);
   return String(path).split('.').filter((s) => s.length > 0);
@@ -13,10 +24,13 @@ function getPathSegs(path: string | string[]): string[] {
 
 /** _.get(obj, 'a.b.c' | ['a','b','c'], def?) */
 export function lodashGet(obj: unknown, path: string | string[], def?: unknown): unknown {
+  const segs = getPathSegs(path);
+  assertSafePathSegments(segs);
   let cur: unknown = obj;
-  for (const seg of getPathSegs(path)) {
+  for (const seg of segs) {
     if (cur === null || cur === undefined) return def;
     if (typeof cur !== 'object') return def;
+    if (!Object.prototype.hasOwnProperty.call(cur, seg)) return def;
     cur = (cur as Obj)[seg];
   }
   return cur === undefined ? def : cur;
@@ -26,11 +40,12 @@ export function lodashGet(obj: unknown, path: string | string[], def?: unknown):
 export function lodashSet(obj: Obj, path: string | string[], value: unknown): Obj {
   const segs = getPathSegs(path);
   if (segs.length === 0) return obj;
+  assertSafePathSegments(segs);
   let cur: Obj = obj;
   for (let i = 0; i < segs.length - 1; i++) {
     const seg = segs[i];
-    const next = cur[seg];
-    if (next === null || typeof next !== 'object') {
+    const next = Object.prototype.hasOwnProperty.call(cur, seg) ? cur[seg] : undefined;
+    if (next === null || next === undefined || typeof next !== 'object') {
       const isArr = /^\d+$/.test(segs[i + 1]);
       cur[seg] = isArr ? [] : {};
     }
@@ -82,6 +97,34 @@ export function lodashRandom(min: number, max: number): number {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
+/** _.clamp(number, lower?, upper)：数值夹紧 */
+export function lodashClamp(num: number, lower: number, upper?: number): number {
+  const n = Number(num);
+  if (Number.isNaN(n)) return NaN;
+  const lo = upper === undefined ? -Infinity : Number(lower);
+  const hi = upper === undefined ? Number(lower) : Number(upper);
+  const minVal = Math.min(lo, hi);
+  const maxVal = Math.max(lo, hi);
+  if (n < minVal) return minVal;
+  if (n > maxVal) return maxVal;
+  return n;
+}
+
+/** _.pickBy(obj, predicate)：按谓词筛选对象键 */
+export function lodashPickBy<T extends Record<string, unknown>>(
+  obj: T | null | undefined,
+  predicate: (value: unknown, key: string) => unknown = Boolean,
+): Record<string, unknown> {
+  if (!obj || typeof obj !== 'object') return {};
+  const result: Record<string, unknown> = {};
+  for (const key of Object.keys(obj)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const val = obj[key];
+    if (predicate(val, key)) result[key] = val;
+  }
+  return result;
+}
+
 /** 完整 mock 对象（注入沙箱 global 名 `_`） */
 export function makeLodashMock(): Record<string, unknown> {
   return {
@@ -92,5 +135,7 @@ export function makeLodashMock(): Record<string, unknown> {
     uniq: lodashUniq,
     sample: lodashSample,
     random: lodashRandom,
+    clamp: lodashClamp,
+    pickBy: lodashPickBy,
   };
 }

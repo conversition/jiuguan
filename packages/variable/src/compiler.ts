@@ -12,7 +12,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { parseExpr } from './dsl.ts';
 import { validateManifest } from './manifest.ts';
 import type { VariableManifest } from './manifest.ts';
@@ -37,6 +37,37 @@ export type CompileFn = (spec: CardVariableSpec, lastError?: string) => Promise<
 
 const MAX_COMPILE_ATTEMPTS = 2;
 const MVU_SCRIPT_MIN = 10 * 1024; // 监控器脚本判定阈值（>10KB）
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+function isSafeCacheSegment(cardId: string): boolean {
+  if (!cardId || cardId.length > 120) return false;
+  if (cardId === '.' || cardId === '..') return false;
+  if (/[<>:"/\\|?*\u0000-\u001f\u007f]/.test(cardId)) return false;
+  if (cardId.endsWith('.') || cardId.endsWith(' ')) return false;
+  return !WINDOWS_RESERVED_NAME_RE.test(cardId);
+}
+
+/** 把任意 cardId 映射到严格受限于 cacheDir 内的缓存文件路径 */
+function resolveCacheFile(cacheDir: string, cardId: string): string {
+  const root = resolve(cacheDir);
+  let fileName: string;
+  if (isSafeCacheSegment(cardId)) {
+    fileName = `${cardId}.json`;
+  } else {
+    const slug = cardId.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'card';
+    const digest = createHash('sha256').update(cardId).digest('hex').slice(0, 16);
+    fileName = `${slug}-${digest}.json`;
+  }
+  const target = resolve(root, fileName);
+  const expectedPrefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  const sameCase = process.platform === 'win32';
+  const normalizedTarget = sameCase ? target.toLowerCase() : target;
+  const normalizedPrefix = sameCase ? expectedPrefix.toLowerCase() : expectedPrefix;
+  if (!normalizedTarget.startsWith(normalizedPrefix)) {
+    throw new Error('变量缓存路径越界');
+  }
+  return target;
+}
 
 /** 卡片文本指纹（缓存失效判断：内容变则重编） */
 export function hashCard(text: string): string {
@@ -77,7 +108,7 @@ export class VariableCompiler {
   /** 本轮编译是否命中缓存（供日志/监管） */
   wasCacheHit(): boolean { return this.cacheHit; }
 
-  private cacheFile(): string { return join(this.cacheDir, `${this.cardId}.json`); }
+  private cacheFile(): string { return resolveCacheFile(this.cacheDir, this.cardId); }
 
   /** 编译入口：缓存命中直取；否则走 compileFn（≤MAX 次，校验通过即 Active） */
   async compile(spec: CardVariableSpec): Promise<{ manifest: VariableManifest | null; state: CompileState; cacheHit: boolean }> {

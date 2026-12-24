@@ -78,6 +78,7 @@ export const ASSET_BASE = testAssetBaseOverride()
 export const ASSET_PRESET_DIR = resolve(ASSET_BASE, '预设');
 export const ASSET_WORLDBOOK_DIR = resolve(ASSET_BASE, '世界书');
 export const ASSET_CARD_DIR = resolve(ASSET_BASE, '角色卡');
+
 export const USER_PRESET_DIR = resolve(USER_DATA_DIR, 'presets');
 export const USER_WORLDBOOK_DIR = resolve(USER_DATA_DIR, 'worldbooks');
 export const USER_CARD_DIR = resolve(USER_DATA_DIR, 'cards');
@@ -421,7 +422,7 @@ export function saveAssetBuffer(kind: AssetKind, file: string, buf: Buffer): str
 
 // ── 角色卡资产族（用户层 + PNG 元数据解包）──
 
-export interface CardInfo { file: string; name: string; format: 'json' | 'png'; source: 'user' | 'asset' }
+export interface CardInfo { formats?: ('png' | 'json')[]; pairedFile?: string; file: string; name: string; format: 'json' | 'png'; source: 'user' | 'asset' }
 
 /** 解析卡文件路径（用户层优先；.json/.png 均可） */
 export function resolveCard(file: string): { path: string; source: 'user' | 'asset'; format: 'json' | 'png' } | null {
@@ -464,7 +465,21 @@ export function listCards(sortByLatest = false): CardInfo[] {
       }
     }
   }
-  return out;
+  // Pair only visible siblings. Keep the editable JSON as the primary identity.
+  const byStem = new Map<string, CardInfo>();
+  return out.filter(card => {
+    const key = card.source + '/' + card.name;
+    const primary = byStem.get(key);
+    if (!primary || primary.format === card.format) {
+      byStem.set(key, card);
+      return true;
+    }
+    const png = card.format === 'png' ? card.file : primary.file;
+    if (card.format === 'json') Object.assign(primary, card);
+    primary.formats = ['json', 'png'];
+    primary.pairedFile = png;
+    return false;
+  });
 }
 
 /** 读取卡为 JSON 文本（PNG 自动解包 chara tEXt → base64 解码 → JSON） */
@@ -477,4 +492,42 @@ export function readCardText(file: string): { path: string; source: 'user' | 'as
     return { path: r.path, source: r.source, format: 'png', raw: pngPayloadToJson(payload) };
   }
   return { path: r.path, source: r.source, format: 'json', raw: readFileSync(r.path, 'utf8') };
+}
+
+
+/** Shared asset projection for file editing and session-local character books. */
+export type WorldbookAssetEntry = Record<string, unknown>;
+export const selectiveModes = ['AND_ANY', 'NOT_ALL', 'NOT_ANY', 'AND_ALL'] as const;
+export function selectiveMode(value: unknown): number {
+  const name = String(value).toUpperCase().replace(/[ -]/g, '_');
+  return /^[0-3]$/.test(name) ? Number(name) : selectiveModes.findIndex(mode => mode === name);
+}
+
+export function projectWorldbookEntry(raw: WorldbookAssetEntry, index: number) {
+  const ext = (raw.extensions ?? {}) as WorldbookAssetEntry;
+  const strings = (v: unknown) => Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string')
+    : typeof v === 'string' && v ? [v] : [];
+  const uid = raw.uid ?? raw.id;
+  return {
+    uid: uid == null || uid === '' ? 'idx-' + index : String(uid),
+    name: String(raw.name ?? raw.comment ?? ''),
+    key: strings(raw.key ?? raw.keys),
+    content: String(raw.content ?? ''),
+    enabled: raw.enabled !== false && raw.disable !== true,
+    constant: !!raw.constant, selective: !!raw.selective,
+    selectiveLogic: Math.max(0, selectiveMode(raw.selectiveLogic ?? ext.selectiveLogic)),
+    secondary_keys: strings(raw.secondary_keys ?? raw.keysecondary),
+    use_regex: !!raw.use_regex,
+    case_sensitive: !!(raw.case_sensitive ?? raw.caseSensitive ?? ext.case_sensitive ?? ext.caseSensitive),
+    match_whole_words: !!(raw.match_whole_words ?? raw.matchWholeWords ?? ext.match_whole_words ?? ext.matchWholeWords),
+    position: raw.position ?? ext.position ?? 0,
+    depth: Number(raw.depth ?? ext.depth ?? 0),
+    order: Number(raw.order ?? raw.insertion_order ?? 100),
+    probability: Number(ext.probability ?? raw.probability ?? 100),
+    useProbability: !!(ext.useProbability ?? raw.useProbability),
+    sceneTags: strings(ext.jiuguanSceneTags ?? raw.sceneTags),
+    precondition: String(ext.jiuguanPrecondition ?? raw.precondition ?? ''),
+    poolRole: ext.jiuguanRole ?? raw.poolRole ?? null,
+    triggers: raw.triggers ?? [],
+  };
 }

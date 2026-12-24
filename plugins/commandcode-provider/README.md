@@ -21,7 +21,7 @@ an offline registry update. `--data-dir` is offline-only and is refused while
 the configured server is live.
 
 The repository one-click private launcher builds and performs an offline sync
-into `%LOCALAPPDATA%\\Jiuguan\\a9-private-data` before backend startup. A sync
+into `%LOCALAPPDATA%\\Jiuguan\\public-data` before backend startup. A sync
 failure blocks startup and is written to
 `.workbuddy/runtime/private-commandcode-provider-sync.log`; the launcher never
 continues with a stale or partially updated first-party plugin.
@@ -37,7 +37,7 @@ inside the host credential resolver. It is never copied into the plugin,
 browser, or APK.
 
 Optional host-only runtime settings live in
-`a9-private-data/plugins/.data/commandcode-provider/config.json`. The file has a
+`public-data/plugins/.data/commandcode-provider/config.json`. The file has a
 strict allowlist: `apiBase` (string), `upstreamProxy` (string), `zdr`
 (boolean), `streamIdleTimeoutMs`, and `nonStreamIdleTimeoutMs` (integer,
 1,000–7,200,000 ms). Unknown keys—including `apiKey`—make plugin activation
@@ -55,7 +55,7 @@ unavailable; it never silently falls back to a different Provider.
 To migrate only those non-secret fields from the legacy standalone proxy, run:
 
 ```powershell
-pnpm commandcode:provider:migrate-config -- --source "<legacy-config.json>" --data-dir "$env:LOCALAPPDATA\Jiuguan\a9-private-data"
+pnpm commandcode:provider:migrate-config -- --source "<legacy-config.json>" --data-dir "$env:LOCALAPPDATA\Jiuguan\public-data"
 ```
 
 The migration copies the two optional idle timeout fields in addition to the

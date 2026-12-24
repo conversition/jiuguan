@@ -16,9 +16,6 @@ import {
     candidateStaticValidationClaimDigest, normalizeCandidateStaticValidationReceipt,
     readCandidateStaticValidationProof, type CandidateStaticValidationReceipt,
 } from './agent-skill-candidate-static-validator.ts';
-import {
-    readSkillCandidateAdoptionReceipt, type SkillCandidateAdoptionReceipt,
-} from './skill-candidate-adoption-store.ts';
 
 export const AGENT_SKILL_CANDIDATE_DB_FILE = 'agent-skill-candidates.sqlite';
 export const AGENT_SKILL_CANDIDATE_SCHEMA_VERSION = 3;
@@ -839,56 +836,6 @@ export class AgentSkillCandidateStore {
     }
 
     /**
-     * D-Q3a2c：原子消费采用回执。要求记录当前为 validated/rev1 且校验证据与回执一致，
-     * 以 adoption 事件推进到 revision=2（state 不变），同事务写回执并回读。
-     * 已消费且回执摘要相同 ⇒ 幂等返回；摘要不同 ⇒ 冲突。
-     */
-    consumeAdoptionReceipt(input: unknown): StoredAgentSkillCandidate {
-        const receipt = this.#adoptionReceipt(input);
-        const now = timestamp(this.#now());
-        return this.#transaction(() => {
-            const source = this.#readCandidate(receipt.candidateId);
-            if (!source) throw new Error('candidate-adoption-record-missing');
-            const existing = this.#adoptionRow(receipt.candidateId);
-            if (source.candidate.revision === 2 && existing?.receipt_digest === receipt.adoptionDigest) {
-                return this.#readCandidate(receipt.candidateId)!;
-            }
-            if (source.candidate.revision === 2 || existing) {
-                throw new Error('candidate-adoption-revision-conflict');
-            }
-            if (source.candidate.state !== 'validated' || source.candidate.revision !== 1
-                || source.candidate.validationEvidenceDigest
-                !== receipt.candidateValidationEvidenceDigest) {
-                throw new Error('candidate-adoption-binding-mismatch');
-            }
-            if (now < receipt.adoptedAt) throw new Error('candidate-adoption-clock-regressed');
-            const candidate = transitionAgentSkillCandidate(source.candidate, {
-                eventVersion: AGENT_SKILL_CANDIDATE_EVENT_VERSION, type: 'adoption',
-                expectedRevision: 1, occurredAt: receipt.adoptedAt,
-                evidenceDigest: receipt.adoptionDigest,
-            });
-            const changed = this.#db.prepare(`UPDATE skill_candidate_record
-                SET record_json=?,record_digest=?,revision=?,state=?
-                WHERE candidate_id=? AND revision=? AND record_digest=?`)
-                .run(boundedJson(candidate, MAX_RECORD_CHARS), hash(candidate), candidate.revision, candidate.state,
-                    candidate.candidateId, source.candidate.revision, hash(source.candidate));
-            if (Number(changed.changes) !== 1) throw new Error('candidate-revision-conflict');
-            this.#db.prepare(`INSERT INTO skill_candidate_adoption_receipt
-                (candidate_id,receipt_json,receipt_digest,consumed_at) VALUES(?,?,?,?)`)
-                .run(receipt.candidateId, boundedJson(receipt, MAX_RECORD_CHARS), receipt.adoptionDigest, now);
-            const stored = this.#readCandidate(receipt.candidateId);
-            const storedReceipt = this.#adoptionRow(receipt.candidateId);
-            const last = stored?.candidate.history.at(-1);
-            if (!stored || stored.candidate.revision !== 2 || stored.candidate.state !== 'validated'
-                || !storedReceipt || storedReceipt.receipt_digest !== receipt.adoptionDigest
-                || last?.eventType !== 'adoption' || last?.evidenceDigest !== receipt.adoptionDigest) {
-                throw new Error('candidate-adoption-write-mismatch');
-            }
-            return stored;
-        });
-    }
-
-    /**
      * 失败只 Kill 当前 Candidate：`validated`（rev1 或 rev2）→ `killed`。
      *
      * 边界：
@@ -943,35 +890,6 @@ export class AgentSkillCandidateStore {
             }
             return stored;
         });
-    }
-
-    /** 只读采用回执；损坏即 fail closed。 */
-    readAdoptionReceipt(candidateIdInput: unknown): SkillCandidateAdoptionReceipt | null {
-        if (typeof candidateIdInput !== 'string' || !HASH.test(candidateIdInput)) {
-            throw new Error('candidate-id-invalid');
-        }
-        return this.#transaction(() => {
-            const row = this.#adoptionRow(candidateIdInput);
-            if (!row) return null;
-            const receipt = this.#adoptionReceipt(JSON.parse(String(row.receipt_json)));
-            if (JSON.stringify(receipt) !== row.receipt_json
-                || receipt.adoptionDigest !== row.receipt_digest
-                || receipt.candidateId !== candidateIdInput) {
-                throw new Error('candidate-adoption-receipt-invalid');
-            }
-            return receipt;
-        }, false);
-    }
-
-    #adoptionReceipt(input: unknown): SkillCandidateAdoptionReceipt {
-        try { return readSkillCandidateAdoptionReceipt(input); }
-        catch { throw new Error('candidate-adoption-receipt-invalid'); }
-    }
-
-    #adoptionRow(candidateId: string): SqlRow | undefined {
-        return this.#db.prepare(
-            'SELECT * FROM skill_candidate_adoption_receipt WHERE candidate_id=?',
-        ).get(candidateId) as SqlRow | undefined;
     }
 
     /** Only expired pure work may be requeued; exhaustion is a job failure, not fabricated validator evidence. */

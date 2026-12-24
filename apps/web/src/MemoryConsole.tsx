@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { authFetch } from './authClient.ts';
+import { VisualTable } from './VisualTable.tsx';
 import {
   MemoryPanelSync, type MemoryPanelData, type MemoryPanelPhase,
 } from './compat/memoryPanelSync.ts';
@@ -81,6 +82,7 @@ const loadMemoryPanelData = async (sessionId: string, signal?: AbortSignal): Pro
     getJson<{ decls?: VarDecl[]; values?: Record<string, string | number | boolean>; layers?: string[][]; headVersion?: number }>(`${base}/variables`, signal),
     getJson<{
       characters?: CharacterProjection[]; pending?: string[];
+      visuals?: MemoryPanelData['visuals'];
       pool?: { threshold?: number; entries?: PoolEntry[] }; headVersion?: number;
     }>(`${base}/characters`, signal),
   ]);
@@ -95,6 +97,7 @@ const loadMemoryPanelData = async (sessionId: string, signal?: AbortSignal): Pro
     turnState: turnState.state ?? null,
     variables: { decls: variables.decls ?? [], values: variables.values ?? {}, layers: variables.layers ?? [] },
     characters: chars.characters ?? [],
+    visuals: chars.visuals,
     headVersion,
     pending: chars.pending ?? [],
     // 后端没给（旧版本服务端）就当空池，**不伪造**阈值
@@ -386,6 +389,7 @@ export function MemoryConsole({
 
       <section className="console-section">
         <h3>回合状态（剧情热度槽 / 主角投影 / 事件）</h3>
+        {sessionId && data?.visuals && <VisualTable key={sessionId} sessionId={sessionId} rows={data.visuals} refresh={()=>sync.refreshManually()}/>}
         {turnState && (
           <div className="turn-state">
             <div className="bars">

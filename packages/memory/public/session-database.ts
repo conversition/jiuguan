@@ -8,12 +8,14 @@ export { computeSessionDatabaseSnapshot, aggregateSessionSnapshot,
 export {
   inspectSessionAuthoritySchema,
   inspectSessionPredecessorV16Storage,
+  inspectSessionPredecessorV17Storage,
   validateSessionAuthorityForOwnedAdapter,
   type SessionAuthorityCoordinate,
 } from '../src/session-authority.ts';
 export {
   SESSION_DIRECTOR_STORAGE_REQUIRED_COLUMNS,
   SESSION_STORAGE_PREDECESSOR_VERSION,
+  SESSION_V17_PREDECESSOR_VERSION,
   SESSION_V16_STORAGE_REQUIRED_COLUMNS,
 } from '../src/session-storage-contract.ts';
 export { DIRECTOR_CONTINUITY_SQL } from '../src/schema.ts';

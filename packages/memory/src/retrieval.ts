@@ -30,13 +30,21 @@ const DECAY_ENABLED = !['0', 'false', 'off'].includes((process.env.JG_MEMORY_DEC
 const ENV_DECAY_LAMBDA = Number(process.env.JG_MEMORY_DECAY_LAMBDA ?? DECAY_LAMBDA_DEFAULT);
 const ENV_ACCESS_BOOST = Number(process.env.JG_MEMORY_ACCESS_BOOST ?? ACCESS_BOOST_DEFAULT);
 
-export interface RecallQuery {
+export interface SemanticContext {
+  recentSceneSnippet?: string;
+  activeEntities?: readonly string[];
+  activeClues?: readonly string[];
+}
+
+export interface RecallQuery extends SemanticContext {
   /** 场景关键词（含人物/地点/事件/物品/任务要素） */
   query: string;
   /** 预见查询（下轮预检索，可选） */
   foreseeQuery?: string;
   /** 注入预算上限（Token），超出截断 */
   budgetTokens?: number;
+  /** Maximum hits retained after ranking; omitted for unbounded callers. */
+  maxHits?: number;
   /** 当前轮次（recency 计算基准） */
   round?: number;
   /** 权重覆盖 */
@@ -85,6 +93,17 @@ export interface RecallHit {
   reasons?: string[];
   /** UP-07: approximate injected cost for final accounting. */
   injectedTokens?: number;
+}
+
+/** Full stored text selected before output budgeting, not necessarily original chat. */
+export interface OriginalRecallSelection {
+  readonly hits: readonly Readonly<RecallHit & {
+    readonly sourceKind: 'original-lore-entry' | 'persisted-derived-memory';
+    readonly sourceLabel: string | null;
+    readonly sourceLabels: Readonly<Record<string, string | null>>;
+  }>[];
+  readonly matchedCount: number;
+  readonly excludedByCount: number;
 }
 
 export interface RecallStructuredContext {
@@ -143,6 +162,27 @@ function uniqueParts(parts: (string | undefined)[], maxChars: number): string {
     used = next;
   }
   return out.join(' ');
+}
+
+/** Only for embedding. Keep literal searches and alias matching on their original text. */
+export function buildEnrichedSemanticQuery(input: SemanticContext & { currentInput: string }): string {
+  const clean = (s: string) => s.replace(/<(script|style|think)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
+    .replace(/<[^>]+>|&nbsp;/giu, ' ').replace(/\s+/gu, ' ').trim()
+    .replace(/^(?:好的|当然可以|请继续(?:剧情|故事)?|继续剧情|以下是正文)(?:[，。！：,:!\s]+|$)/u, '');
+  const scene = clean(input.recentSceneSnippet ?? '').slice(-150).replace(/^[\uDC00-\uDFFF]/u, '');
+  const parts = [clean(input.currentInput), ...(input.activeEntities ?? []).slice(0, 8).map(clean),
+    ...(input.activeClues ?? []).slice(0, 5).map(clean), scene];
+  return [...new Set(parts.filter(Boolean))].join(' ').slice(0, 320).replace(/[\uD800-\uDBFF]$/u, '').trim();
+}
+
+function vectorQuery(q: RecallQuery): string {
+  const s = q.structured;
+  return buildEnrichedSemanticQuery({
+    currentInput: s?.currentInput || q.query,
+    activeEntities: q.activeEntities ?? s?.resolvedEntities,
+    activeClues: q.activeClues ?? [...(s?.sceneFacts ?? []), ...(s?.memoryHints ?? [])],
+    recentSceneSnippet: q.recentSceneSnippet ?? s?.recentDialogueHints?.slice(-2).join(' '),
+  });
 }
 
 function synthesizeQuery(q: RecallQuery): string {
@@ -340,6 +380,12 @@ export function renderRecallBlock(hits: RecallHit[], truncate = 240): string {
   return `<记忆召回>\n${lines.join('\n')}\n</记忆召回>`;
 }
 
+const MAX_EMBED_CACHE = 512;
+
+function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&');
+}
+
 export class RetrievalEngine {
   /** 注入的 embedding provider（真实语义向量；缺省用内置 hash） */
   private embedProvider: { embed: (t: string) => Promise<number[]> } | null = null;
@@ -352,6 +398,7 @@ export class RetrievalEngine {
   /** 注入真实 embedding provider（bge 等；recallAsync 使用） */
   setEmbeddingProvider(provider: { embed: (t: string) => Promise<number[]> }): void {
     this.embedProvider = provider;
+    this.embedCache.clear();
   }
 
   /**
@@ -397,6 +444,7 @@ export class RetrievalEngine {
       decay: false,
       trackAccess: false,
       budgetTokens: Number.MAX_SAFE_INTEGER,
+      maxHits: undefined,
     });
     const ns = q.namespace ?? '';
     // 强信号（alias/vec）合并表：命中已存在时**就地升级**而非跳过。
@@ -420,39 +468,46 @@ export class RetrievalEngine {
     // 通道0：PG 别名/职位简写确定性命中（最高优先）—— 解决 2 字词（"会长"）FTS 失效
     let aliasAdded = 0;
     if (channels.entity && this.pgStore) {
-      for (const tok of queryText.split(/[\s,，、;；]+/)) {
-        if (!tok || aliasAdded >= 6) continue;
-        const aliasHits = await this.pgStore.queryByAlias(ns, tok, 3);
-        for (const a of aliasHits) {
-          // 反查该实体的 lorebook_entry.rowId：优先 comment 精确含实体名（角色本体设），退而 content 含
-          const entity = a.entityName.replace(/[%_\]]/g, ' ').trim();
-          // 仅启用条目：废弃（active=0）旧档案不得进入召回（0.9.x RAG 卫生）
-          const rows = this.mem.db.prepare(
-            `SELECT id AS rowId, CASE WHEN comment LIKE ?1 COLLATE NOCASE THEN 0 ELSE 1 END AS rank
-             FROM lorebook_entry WHERE active = 1 AND (comment LIKE ?1 OR content LIKE ?2)
-             ORDER BY rank ASC, id ASC LIMIT 6`
-          ).all(`%${entity}%`, `%${entity}%`) as { rowId: number; rank: number }[];
-          for (const { rowId } of rows.slice(0, 2)) {
-            const h = this.hitFromRowId(rowId, 'lore', ns);
-            if (!h) continue;
-            if (byKey.get(h.recordKey)?.source === 'alias') continue; // 已升级过，避免重复计数
-            promoteStrong(h, 0.99 - aliasAdded * 0.005, 'alias');
-            aliasAdded++;
+      try {
+        for (const tok of queryText.split(/[\s,，、;；]+/)) {
+          if (!tok || aliasAdded >= 6) continue;
+          const aliasHits = await this.pgStore.queryByAlias(ns, tok, 3);
+          for (const a of aliasHits) {
+            // 反查该实体的 lorebook_entry.rowId：优先 comment 精确含实体名（角色本体设），退而 content 含
+            const entity = a.entityName.trim();
+            if (!entity) continue;
+            const escapedEntity = `%${escapeLikePattern(entity)}%`;
+            // 仅启用条目：废弃（active=0）旧档案不得进入召回（0.9.x RAG 卫生）
+            const rows = this.mem.db.prepare(
+              `SELECT id AS rowId, CASE WHEN comment LIKE ?1 ESCAPE '\\' COLLATE NOCASE THEN 0 ELSE 1 END AS rank
+               FROM lorebook_entry WHERE active = 1 AND (comment LIKE ?1 ESCAPE '\\' OR content LIKE ?2 ESCAPE '\\')
+               ORDER BY rank ASC, id ASC LIMIT 6`,
+            ).all(escapedEntity, escapedEntity) as { rowId: number; rank: number }[];
+            for (const { rowId } of rows.slice(0, 2)) {
+              const h = this.hitFromRowId(rowId, 'lore', ns);
+              if (!h) continue;
+              if (byKey.get(h.recordKey)?.source === 'alias') continue; // 已升级过，避免重复计数
+              promoteStrong(h, 0.99 - aliasAdded * 0.005, 'alias');
+              aliasAdded++;
+            }
           }
         }
+      } catch {
+        // PG 别名查询失败时静默降级为 SQLite 基础召回，不阻断当前回合。
       }
     }
 
     // 通道B：PG 真向量 ANN（lore_chunk），退回落 SQLite vec_memory
     if (channels.vec && this.embedProvider) {
-      const qv = await this.embedQuery(queryText);
+      const semanticText = vectorQuery(q);
+      const qv = semanticText ? await this.embedQuery(semanticText) : [];
       if (qv.length > 0) {
         const rows = this.mem.db.prepare("SELECT source, row_id, dims, embedding FROM vec_memory WHERE active = 1 AND source IN ('lore','arc','summary','event')").all() as {
           source: RecallCategory; row_id: number; dims: number; embedding: Uint8Array;
         }[];
         const scored: { source: RecallCategory; rowId: number; sim: number }[] = [];
         for (const r of rows) {
-          if (r.dims !== qv.length) continue;
+          if (r.dims !== qv.length || r.embedding.byteLength !== r.dims * 4) continue;
           const sim = cosine(qv, decodeF32(Buffer.from(r.embedding)));
           if (sim > 0.5) scored.push({ source: r.source, rowId: r.row_id, sim });
         }
@@ -463,11 +518,15 @@ export class RetrievalEngine {
         }
         // PG 真向量 ANN：lore_id → SQLite lorebook_entry.id
         if (this.pgStore) {
-          const pgHits = await this.pgStore.query(ns, qv, 10, Number(process.env.JG_VEC_THRESHOLD ?? 0.4));
-          for (const pg of pgHits) {
-            const h = this.hitFromRowId(pg.loreId, 'lore', ns);
-            if (!h) continue;
-            promoteStrong(h, pg.sim, 'vec');
+          try {
+            const pgHits = await this.pgStore.query(ns, qv, 10, Number(process.env.JG_VEC_THRESHOLD ?? 0.4));
+            for (const pg of pgHits) {
+              const h = this.hitFromRowId(pg.loreId, 'lore', ns);
+              if (!h) continue;
+              promoteStrong(h, pg.sim, 'vec');
+            }
+          } catch {
+            // PG ANN 查询失败时保留 SQLite vec_memory 与文本召回结果。
           }
         }
       }
@@ -483,7 +542,7 @@ export class RetrievalEngine {
     const pri: Record<string, number> = { alias: 0, vec: 1, am: 2, entity: 2, bm25: 3, like: 3 };
     this.rerank(base.hits, q.structured, pri);
     base.hits.sort((a, b) => (pri[a.source] ?? 9) - (pri[b.source] ?? 9) || b.score - a.score);
-    const budgeted = this.applyBudget(base.hits, q.budgetTokens ?? 600);
+    const budgeted = this.applyBudget(base.hits, q.budgetTokens ?? 600, q.maxHits);
     base.hits = budgeted.final;
     base.codes = base.hits.map((h) => h.code).filter(Boolean);
     base.injectedBlock = this.renderBlock(base.hits);
@@ -500,11 +559,71 @@ export class RetrievalEngine {
     return base;
   }
 
+  /**
+   * Count-bound selection of full stored DB text; never marks a hit as injected.
+   * Ranking still uses the existing excerpt-based matching policy. Memory arc,
+   * summary, event and state are persisted derived records, not original chat.
+   * Assembly and source binding are the caller's responsibility.
+   */
+  async selectOriginalHits(q: Omit<RecallQuery, 'budgetTokens' | 'trackAccess'> & {
+    readonly maxEntries?: number;
+  }): Promise<OriginalRecallSelection> {
+    if (q.maxEntries !== undefined && (!Number.isSafeInteger(q.maxEntries) || q.maxEntries < 0 || q.maxEntries > 10_000)) {
+      throw new TypeError('original-recall-max-entries-invalid');
+    }
+    const dbVersion = () => JSON.stringify([
+      this.mem.db.prepare('PRAGMA data_version').get(),
+      this.mem.db.prepare('SELECT total_changes() AS changes').get(),
+    ]);
+    const before = dbVersion();
+    const { maxEntries, ...query } = q;
+    const result = await this.recallAsync({ ...query, budgetTokens: Number.MAX_SAFE_INTEGER, trackAccess: false });
+    const hits = (maxEntries === undefined ? result.hits : result.hits.slice(0, maxEntries)).map((hit) => {
+      const table = FTS_TABLES[hit.category].srcTable;
+      const row = this.mem.db.prepare(`SELECT * FROM ${table} WHERE id = ? ${hit.category === 'lore' ? 'AND active = 1' : ''} LIMIT 1`)
+        .get(hit.rowId) as Record<string, unknown> | undefined;
+      if (!row) throw new Error('original-recall-source-missing');
+      const contentField: Record<RecallHit['category'], string> = {
+        arc: 'summary', summary: 'delta', event: 'description', state: 'state_json', lore: 'content',
+      };
+      const labelFields: Record<RecallHit['category'], readonly string[]> = {
+        arc: ['code', 'chapter', 'title'], summary: ['code', 'scene'], event: ['code'],
+        state: ['entity_type', 'entity_id', 'name'], lore: ['uid', 'book', 'comment'],
+      };
+      const primaryLabel: Record<RecallHit['category'], string> = {
+        arc: 'title', summary: 'scene', event: 'code', state: 'name', lore: 'comment',
+      };
+      const content = row[contentField[hit.category]];
+      // Empty lore is a valid stored structural entry; retain its exact value.
+      if (typeof content !== 'string' || (hit.category !== 'lore' && content.trim().length === 0)) throw new Error('original-recall-source-invalid');
+      const labels: Record<string, string | null> = {};
+      for (const key of labelFields[hit.category]) {
+        const value = row[key];
+        if (value !== null && typeof value !== 'string') throw new Error('original-recall-label-invalid');
+        labels[key] = value;
+      }
+      return Object.freeze({ ...hit, content, sourceLabel: labels[primaryLabel[hit.category]]!,
+        sourceLabels: Object.freeze(labels), sourceKind: hit.category === 'lore'
+          ? 'original-lore-entry' as const : 'persisted-derived-memory' as const });
+    });
+    if (dbVersion() !== before) throw new Error('original-recall-source-drift');
+    return Object.freeze({ hits: Object.freeze(hits), matchedCount: result.hits.length,
+      excludedByCount: Math.max(0, result.hits.length - hits.length) });
+  }
+
   private async embedQuery(text: string): Promise<number[]> {
     const cached = this.embedCache.get(text);
-    if (cached) return cached;
+    if (cached) {
+      this.embedCache.delete(text);
+      this.embedCache.set(text, cached);
+      return cached;
+    }
     if (!this.embedProvider) return [];
     const v = await this.embedProvider.embed(text);
+    if (this.embedCache.size >= MAX_EMBED_CACHE) {
+      const oldest = this.embedCache.keys().next().value;
+      if (oldest !== undefined) this.embedCache.delete(oldest);
+    }
     this.embedCache.set(text, v);
     return v;
   }
@@ -574,13 +693,14 @@ export class RetrievalEngine {
 
     // 通道B：向量余弦（BLOB 全扫，万级毫秒级）
     if (channels.vec) {
-      const qv = this.embed(queryText);
+      const qv = this.embed(vectorQuery(q));
       if (qv.length > 0) {
         const rows = this.mem.db.prepare("SELECT source, row_id, dims, embedding FROM vec_memory WHERE active = 1 AND source IN ('lore','arc','summary','event')").all() as {
           source: RecallCategory; row_id: number; dims: number; embedding: Uint8Array;
         }[];
         const scored: { source: RecallCategory; rowId: number; sim: number }[] = [];
         for (const r of rows) {
+          if (r.dims !== qv.length || r.embedding.byteLength !== r.dims * 4) continue;
           const sim = cosine(qv, decodeF32(Buffer.from(r.embedding)));
           if (sim > 0.4) scored.push({ source: r.source, rowId: r.row_id, sim });
         }
@@ -675,10 +795,11 @@ export class RetrievalEngine {
     return renderRecallBlock(hits);
   }
 
-  private applyBudget(hits: RecallHit[], budget: number): { final: RecallHit[]; dropped: number; droppedHits: RecallHit[]; usedTokens: number } {
+  private applyBudget(hits: RecallHit[], budget: number, maxHits = Number.MAX_SAFE_INTEGER): { final: RecallHit[]; dropped: number; droppedHits: RecallHit[]; usedTokens: number } {
     let used = 0;
     const final: RecallHit[] = [];
     for (const h of hits) {
+      if (final.length >= maxHits) break;
       const cost = Math.ceil(h.content.length * 1.5);
       h.injectedTokens = cost;
       if (used + cost > budget && final.length > 0) break;
@@ -755,12 +876,12 @@ export class RetrievalEngine {
     return Array.from(seen, ([row_id, bm25]) => ({ row_id, bm25 }));
   }
 
-  /** LIKE 兜底：多查询词合并为单条 OR SQL（子串匹配，无 trigram 对齐问题） */
+  /** LIKE 兜底：多查询词合并为单条 OR SQL（子串匹配，转义通配符无误命中） */
   private likeSearch(meta: FtsMeta, queries: string[]): { row_id: number }[] {
     const tokens = queries.filter((t) => t.length > 0);
     if (tokens.length === 0) return [];
-    const conds = tokens.map(() => `${meta.whereExpr} LIKE ?`).join(' OR ');
-    const params = tokens.map((t) => `%${t}%`);
+    const conds = tokens.map(() => `${meta.whereExpr} LIKE ? ESCAPE '\\'`).join(' OR ');
+    const params = tokens.map((t) => `%${escapeLikePattern(t)}%`);
     try {
       const rows = this.mem.db.prepare(`SELECT id AS row_id FROM ${meta.srcTable} WHERE ${conds} LIMIT 20`)
         .all(...params) as { row_id: number }[];

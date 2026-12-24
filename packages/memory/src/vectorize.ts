@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { MemoryDb } from './db.ts';
 import { encodeF32 } from './retrieval.ts';
-import type { EmbeddingProvider } from './embedding.ts';
+import { embeddingModelKey, type EmbeddingProvider } from './embedding.ts';
 
 export type VecSource = 'lore' | 'arc' | 'summary' | 'event';
 
@@ -47,7 +47,7 @@ function sha256(text: string): string {
   return createHash('sha256').update(text).digest('hex');
 }
 
-function collectDocuments(mem: MemoryDb, source: VecSource): VecDocument[] {
+function collectDocuments(mem: Pick<MemoryDb, 'db'>, source: VecSource): VecDocument[] {
   switch (source) {
     case 'lore': {
       const rows = mem.db.prepare('SELECT id, comment, content FROM lorebook_entry WHERE active = 1').all() as { id: number; comment: string; content: string }[];
@@ -68,6 +68,35 @@ function collectDocuments(mem: MemoryDb, source: VecSource): VecDocument[] {
   }
 }
 
+/** Import only. The caller owns a transaction in a private staging database. */
+export function invalidateTransferredVectors(db: MemoryDb['db'], provider: EmbeddingProvider): number {
+  const model = embeddingModelKey(provider);
+  const preprocess = stableJson({ kind: 'whole-row', version: 1 });
+  let invalidated = Number(db.prepare(
+    "UPDATE vec_memory SET active=0 WHERE active=1 AND (model<>? OR preprocess<>? OR dims<>? OR length(embedding)<>? OR source NOT IN ('lore','arc','summary','event'))",
+  ).run(model, preprocess, provider.dims, provider.dims * 4).changes);
+  const rows = db.prepare('SELECT row_id, build_id, content_hash, embedding FROM vec_memory WHERE active=1 AND source=? ORDER BY row_id, indexed_at DESC, build_id');
+  const disable = db.prepare('UPDATE vec_memory SET active=0 WHERE source=? AND row_id=? AND build_id=?');
+  for (const source of ['lore', 'arc', 'summary', 'event'] as const) {
+    const hashes = new Map(collectDocuments({ db }, source).map(d => [d.rowId, sha256(d.content)]));
+    for (const row of rows.all(source)) {
+      const bytes = row.embedding;
+      if (hashes.get(Number(row.row_id)) === row.content_hash && bytes instanceof Uint8Array
+        && bytes.byteLength === provider.dims * 4) {
+        const vector = Buffer.from(bytes);
+        let norm = 0;
+        for (let i = 0; i < vector.length; i += 4) norm += vector.readFloatLE(i) ** 2;
+        if (Number.isFinite(norm) && Math.abs(1 - norm) < 0.01) {
+          hashes.delete(Number(row.row_id));
+          continue;
+        }
+      }
+      invalidated += Number(disable.run(source, row.row_id, row.build_id).changes);
+    }
+  }
+  return invalidated;
+}
+
 export class Vectorizer {
   constructor(private mem: MemoryDb, private provider: EmbeddingProvider) {}
 
@@ -76,7 +105,7 @@ export class Vectorizer {
     const sources = opts.sources ?? ['lore', 'arc', 'summary', 'event'];
     const batchSize = opts.batchSize ?? 32;
     const preprocess = stableJson(opts.preprocess ?? { kind: 'whole-row', version: 1 });
-    const model = `${this.provider.name}:${this.provider.dims}`;
+    const model = embeddingModelKey(this.provider);
     const rebuild = opts.rebuild === true;
     const activate = opts.activate !== false;
     const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -110,6 +139,10 @@ export class Vectorizer {
       }
     }
 
+    // An editor can change or disable a lore row while embedBatch is awaiting the provider.
+    const liveLore = sources.includes('lore') ? this.mem.db.prepare(
+      'SELECT comment, content FROM lorebook_entry WHERE id=? AND active=1',
+    ) : null;
     const upsert = this.mem.db.prepare(
       'INSERT OR REPLACE INTO vec_memory (source, row_id, build_id, content_hash, model, preprocess, indexed_at, active, dims, embedding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     );
@@ -122,10 +155,17 @@ export class Vectorizer {
         if (dims === 0) throw new Error('embedding returned an empty vector');
         for (let j = 0; j < chunk.length; j++) {
           const doc = chunk[j];
+          if (doc.source === 'lore') {
+            const row = liveLore!.get(doc.rowId);
+            if (!row || `${row.comment ?? ''} ${row.content ?? ''}`.trim() !== doc.content) {
+              stale++;
+              continue;
+            }
+          }
           if (!rebuild) this.deactivateRecord(doc.source, doc.rowId);
           upsert.run(doc.source, doc.rowId, doc.buildId, doc.contentHash, model, preprocess, Date.now(), rebuild ? 0 : 1, dims, encodeF32(vectors[j]));
+          vectorized++;
         }
-        vectorized += chunk.length;
       } catch (e) {
         errors += chunk.length;
         console.warn(`[vectorize] batch failed: ${(e as Error).message.slice(0, 80)}`);

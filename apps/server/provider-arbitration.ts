@@ -28,6 +28,8 @@ export const MODEL_ENTRY_KINDS = Object.freeze([
   'operational-replay',
   'story-index',
   'director-creative',
+  'character-learning',
+  'voice-director',
   'maintenance',
   'style-compile',
   'learning',
@@ -49,6 +51,8 @@ const ENTRY_CLASS: Readonly<Record<ModelEntryKind, ProviderArbitrationClass>> = 
   'operational-replay': 'background',
   'story-index': 'background',
   'director-creative': 'background',
+  'character-learning': 'background',
+  'voice-director': 'background',
   'maintenance': 'background',
   'style-compile': 'background',
   'learning': 'background',
@@ -72,8 +76,26 @@ export interface ModelEntryInventoryRowV1 {
  * 独立 Gateway，后者必须逐种类登记并由实际回调执行测试验收，不能只靠装配层豁免。
  */
 export const MODEL_ENTRY_INVENTORY: readonly ModelEntryInventoryRowV1[] = Object.freeze([
+  { entryKind: 'interactive-prelude', modulePath: 'apps/server/worldbook-preparation-gateway.ts',
+    evidence: 'gateway.complete(', note: '世界书预处理经准入网关使用宿主提供的已仲裁客户端' },
+  { entryKind: 'interactive-prelude', modulePath: 'apps/server/skill-fulfillment-transport.ts',
+    evidence: 'gateway.complete(', note: '技能交付各阶段经准入网关使用宿主绑定的已仲裁客户端' },
+  { entryKind: 'critic-revision', modulePath: 'apps/server/schema-repair-host.ts',
+    evidence: 'input.dispatch(', note: '结构修复通过宿主注入的受控派发回调，不直接创建 Provider' },
   { entryKind: 'director-creative', modulePath: 'apps/server/director-creative-service.ts',
     evidence: 'client.complete(', note: '独立改编会话，显式后台、原仲裁器与原用量观察，默认关闭' },
+  { entryKind: 'story-index', modulePath: 'apps/server/screenplay-model.ts',
+    evidence: 'client.complete(', note: '按需剧本单段或整幕候选，复用分镜后台仲裁和独立计费' },
+  { entryKind: 'story-index', modulePath: 'apps/server/screenplay-h3.ts',
+    evidence: 'requestScreenplayJson(client,', note: '按选段编写 MiniMax H3 文本脚本，复用剧本后台仲裁及视频提示词计费' },
+  { entryKind: 'story-index', modulePath: 'packages/session/src/worldbook-digest.ts',
+    evidence: 'this.client().complete(', note: '世界书摘要经会话 fastOps 客户端仲裁' },
+  { entryKind: 'story-index', modulePath: 'packages/session/src/worldbook-turn-refinement.ts',
+    evidence: 'client.complete(', note: '本轮世界书精炼经宿主 worldbook-refinement 绑定仲裁' },
+  { entryKind: 'character-learning', modulePath: 'apps/server/character-learning/model-client.ts',
+    evidence: 'client.complete(', note: '宿主绑定快照的角色创作入口，生产仲裁与预算接线待完成' },
+  { entryKind: 'voice-director', modulePath: 'apps/server/voice/director-host.ts',
+    evidence: 'client.complete(', note: '显式配音任务一次完整正文标注；独立预算、只读原文、失败规则回退' },
   {
     entryKind: 'rp-child-analysis',
     modulePath: 'apps/server/agent-loop-rp-model.ts',
@@ -100,8 +122,8 @@ export const MODEL_ENTRY_INVENTORY: readonly ModelEntryInventoryRowV1[] = Object
   },
   {
     entryKind: 'context-compiler',
-    modulePath: 'apps/server/server.ts',
-    evidence: "arbitratedAgentClient(client, provider, 'context-compiler')",
+    modulePath: 'apps/server/context-compiler-session-host.ts',
+    evidence: "arbitratedAgentClient(countedClient, provider, 'context-compiler')",
     note: 'compileContext：当前回合上下文恢复，用户仍在等待',
   },
   {
@@ -203,10 +225,11 @@ export const WIRED_ENTRY_MODULES: readonly Readonly<{
   note: string;
 }>[] = Object.freeze([
   { modulePath: 'apps/server/server.ts', entryKind: 'maintenance', note: '维护链路 2 处：admitted maintenance + rolling_summary' },
+  { modulePath: 'apps/server/server.ts', entryKind: 'voice-director', note: '音声工坊显式任务复验来源和绑定后走共享后台仲裁' },
   { modulePath: 'apps/server/director-creative-service.ts', entryKind: 'director-creative', note: '独立改编宿主固定后台仲裁及派发前复验' },
   { modulePath: 'apps/server/server.ts', entryKind: 'style-compile', note: '风格编译' },
   { modulePath: 'apps/server/server.ts', entryKind: 'quality-judge', note: '作者候选评测与采样的模型上下文' },
-  { modulePath: 'apps/server/server.ts', entryKind: 'context-compiler', note: '当前回合 Context Compiler 独立 Gateway' },
+  { modulePath: 'apps/server/context-compiler-session-host.ts', entryKind: 'context-compiler', note: '当前回合 Context Compiler 独立 Gateway' },
   { modulePath: 'apps/server/server.ts', entryKind: 'context-compiler-shadow', note: '已提交回合的 Context Compiler 后台观察' },
   { modulePath: 'apps/server/server.ts', entryKind: 'aql-replan', note: 'managed AQL 独立 Gateway' },
   { modulePath: 'apps/server/server.ts', entryKind: 'critic-revision', note: 'Critic 修稿独立 Gateway' },
@@ -214,7 +237,7 @@ export const WIRED_ENTRY_MODULES: readonly Readonly<{
   { modulePath: 'apps/server/server.ts', entryKind: 'learning', note: '偏好抽取（preference_extract）' },
   { modulePath: 'apps/server/server.ts', entryKind: 'interactive-prelude',
     note: 'prelude 网关、legacy resolveRuntime 与用户触发的视频提示词；均固定实际绑定身份' },
-  { modulePath: 'apps/server/server.ts', entryKind: 'interactive-final',
+  { modulePath: 'apps/server/session-provider-runtime.ts', entryKind: 'interactive-final',
     note: '两处 ChatSession 每请求解析客户端与身份，覆盖 Registry 与 SPI-off 直连' },
   { modulePath: 'apps/server/server.ts', entryKind: 'story-index',
     note: '分镜/导演编排两处（/api/storyboard/run 与 director）' },
@@ -230,10 +253,24 @@ export const TRANSPORT_MODULES: readonly string[] = Object.freeze([
   'packages/proxy/public/client.ts',
   'apps/commandcode-proxy/src/adapter.ts',
   'apps/server/model-usage-client.ts',
+  'apps/server/text-turn-response.ts',
   'apps/server/server.ts',
   // 包装/接线层：只做「包一层仲裁」，不新增调用点；它们发起的调用都会经仲裁器。
   'apps/server/agent-arbitrated-client.ts',
   'apps/server/provider-arbitration-client.ts',
+  // 这些模块只包装或装配调用者提供的客户端；不创建独立模型任务。
+  'apps/server/deepseek-agent-turn-rmb-client.ts',
+  'apps/server/deepseek-main-rmb-client.ts',
+  'apps/server/deepseek-rmb-client.ts',
+  'apps/server/director-creative-rmb-client.ts',
+  // Pure composition: injects the already registered character-learning model client.
+  'apps/server/character-learning/preview-runtime.ts',
+  'apps/server/session-provider-runtime.ts',
+  'apps/server/skill-fulfillment-session-host.ts',
+  'apps/server/skill-recovery-live-budget-client.ts',
+  'apps/server/turn-operation-budget-client.ts',
+  'apps/server/turn-operation-host.ts',
+  'apps/server/turn-operation-runtime.ts',
 ]);
 
 export interface ProviderArbitrationKeyV1 {
@@ -253,10 +290,20 @@ export interface ProviderArbitrationResourceKeyV1 {
 }
 
 const TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,239}$/u;
+// Model identifiers can include Unicode letters/digits (e.g. proxy aliases).
+// Keep provider, profile, and resource-group tokens on their stricter grammar.
+const MODEL_TOKEN = /^[\p{L}\p{N}][\p{L}\p{N}._:/@-]{0,239}$/u;
 
 function token(value: unknown, label: string): string {
   if (typeof value !== 'string' || !TOKEN.test(value)) {
     throw new TypeError(`${label} must be a stable token`);
+  }
+  return value;
+}
+
+function modelToken(value: unknown): string {
+  if (typeof value !== 'string' || !MODEL_TOKEN.test(value)) {
+    throw new TypeError('modelId must be a stable token');
   }
   return value;
 }
@@ -287,7 +334,7 @@ export function providerArbitrationKey(input: Readonly<{
   const key = {
     version: PROVIDER_ARBITRATION_VERSION,
     providerId: token(input.providerId, 'providerId'),
-    modelId: token(input.modelId, 'modelId'),
+    modelId: modelToken(input.modelId),
     profileRef: token(input.profileRef, 'profileRef'),
     entryKind,
     class: modelEntryClass(entryKind),
@@ -312,7 +359,7 @@ export function providerArbitrationResourceKey(input: Readonly<{
         throw new TypeError('provider arbitration resource input is required');
     }
     const providerId = token(input.providerId, 'providerId');
-    const modelId = token(input.modelId, 'modelId');
+    const modelId = modelToken(input.modelId);
     const resourceGroupRef = input.resourceGroupRef === undefined
         ? undefined : token(input.resourceGroupRef, 'resourceGroupRef');
     const key = resourceGroupRef === undefined ? {

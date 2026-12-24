@@ -1,0 +1,75 @@
+/* Scoped to the two creation dialogs. The chat transcript keeps its own layout. */
+.director-panel.dr-review {
+  max-width:100%;
+  min-width:0;
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  overflow-wrap:anywhere;
+}
+.director-panel.dr-review > * { flex:none; min-width:0; }
+.dr-review .director-head > div,
+.dr-review .director-bar > *,
+.creative-director-panel .director-bar > * { min-width:0; max-width:100%; }
+.dr-review .director-markdown { overflow-y:visible; }
+.dr-review .director-status { white-space:normal; }
+.dr-review .director-warn[role=status] { padding:0 22px; }
+.dr-before,.dr-original { padding:16px 22px; color:var(--ink-2); }
+.dr-original summary { cursor:pointer; font-size:13px; color:var(--accent-ink); }
+.dr-before h3 { margin:0; font-size:14px; color:var(--ink-1); }
+.director-panel.dr-review blockquote,.dr-creative .dr-before blockquote {
+  margin:10px 0;
+  padding:10px 14px;
+  max-height:28vh;
+  overflow:auto;
+  border-left:3px solid var(--accent);
+  background:var(--bg-elev);
+  color:var(--ink-1);
+  white-space:pre-wrap;
+  line-height:1.75;
+}
+.dr-before p,.director-bar.dr-links small {
+  display:block;
+  margin:6px 0 0;
+  font-size:13px;
+  line-height:1.6;
+  color:var(--ink-3);
+}
+.dr-review .director-bar button.dr-primary,
+.creative-director-panel .director-bar button.dr-primary {
+  color:#fff;
+  background:var(--accent);
+  border-color:var(--accent);
+  font-weight:600;
+}
+.director-bar button.dr-primary:enabled:hover { filter:brightness(1.12); }
+.director-bar.dr-links { background:var(--bg-elev); font-size:14px; }
+.director-bar.dr-links > small { margin:0; flex:1 1 200px; }
+.director-panel.creative-director-panel { min-width:0; max-width:100%; overflow-wrap:anywhere; }
+.creative-director-panel fieldset { min-width:0; }
+.creative-director-panel textarea { max-width:100%; }
+.director-panel.dr-creative > :is(p,section) {
+  padding:10px 22px; flex:none; font-size:14px; line-height:1.7; color:var(--ink-2);
+  border-bottom:1px solid var(--border);
+}
+.director-panel.dr-creative > .director-error { color:var(--warn); margin:0; }
+.dr-creative > section h3 { font-size:15px; color:var(--ink-1); margin:0 0 4px; }
+.dr-creative > section :is(button,input,select):not(.director-bar *) {
+  background:var(--bg-deep); color:var(--ink-2); border:1px solid var(--border); border-radius:6px;
+  padding:6px 10px; max-width:100%; font-size:13px;
+}
+.dr-creative > section button:enabled:hover { background:var(--bg-hover); cursor:pointer; }
+.dr-creative > section button:disabled { opacity:.5; }
+.dr-creative > section .director-bar { padding-inline:0; border:0; }
+@media(max-width:640px) {
+  .director-modal:has(>.dr-review,>.creative-director-panel) { padding:8px; }
+  .director-modal :is(.dr-review,.creative-director-panel) { max-height:94dvh; }
+  .director-modal :is(.dr-review,.creative-director-panel) :is(.director-head,.director-bar,.dr-before,.dr-original,.director-markdown,.director-vp) {
+    padding-inline:12px;
+    gap:8px;
+  }
+  .director-panel.dr-creative > :is(p,section) { padding-inline:12px; }
+  .dr-review .director-bar :is(button,select,input),.creative-director-panel .director-bar button { min-height:38px; }
+  .dr-review .director-bar select { flex:1 0 155px; }
+  .dr-review .director-bar .dr-primary { flex:1 1 auto; }
+  .director-bar.dr-links > small { flex-basis:100%; }
+}

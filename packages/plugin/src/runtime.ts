@@ -9,7 +9,7 @@
  * 钩子失败隔离：单插件抛错 → 记录日志并跳过，不阻断回合。
  */
 import vm from 'node:vm';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PluginRegistry } from './registry.ts';
 import { scanServerSource } from './scan.ts';
@@ -100,11 +100,16 @@ export class PluginHost {
   }
 
   private makeCtx(id: string): PluginCtx {
-    const storeFile = join(this.registry.pluginsDir, 'storage', `${id}.json`);
-    mkdirSync(join(this.registry.pluginsDir, 'storage'), { recursive: true });
+    const storeDir = join(this.registry.pluginsDir, '.st-storage');
+    const storeFile = join(storeDir, `${id}.json`);
+    const legacyFile = join(this.registry.pluginsDir, 'storage', `${id}.json`);
+    mkdirSync(storeDir, { recursive: true });
     let data: Record<string, unknown> = {};
-    if (existsSync(storeFile)) {
-      try { data = JSON.parse(readFileSync(storeFile, 'utf8')) as Record<string, unknown>; } catch { data = {}; }
+    const readFrom = existsSync(storeFile)
+      ? storeFile
+      : (existsSync(legacyFile) && statSync(legacyFile).isFile() ? legacyFile : null);
+    if (readFrom) {
+      try { data = JSON.parse(readFileSync(readFrom, 'utf8')) as Record<string, unknown>; } catch { data = {}; }
     }
     return {
       id,

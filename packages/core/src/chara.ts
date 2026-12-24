@@ -300,6 +300,7 @@ export function buildCardImportManifest(card: CharaCardV3, raw: unknown, warning
 export interface ParseResult {
   card: CharaCardV3;
   spec: string;
+  greetings: string[];
   worldbookEntries: WorldInfoEntry[];
   regexScripts: { name: string; findRegex: string; replaceString: string; disabled: boolean; markdownOnly: boolean; promptOnly: boolean }[];
   tavernHelperScripts: { name: string; content: string }[];
@@ -361,10 +362,44 @@ export function parseCharaCard(json: string): ParseResult {
     warnings.push(`非 v3 规范: spec=${card.spec}`);
   }
 
-  return { card, spec: card.spec, worldbookEntries, regexScripts, tavernHelperScripts, cardImport, warnings };
+  const firstMes = card.data.first_mes || card.first_mes || '';
+  const greetings = [firstMes, ...(card.data.alternate_greetings ?? [])];
+
+  return { card, spec: card.spec, greetings, worldbookEntries, regexScripts, tavernHelperScripts, cardImport, warnings };
 }
 
-/** 从 PNG 中提取内嵌角色卡（chara tEXt 块，base64 JSON） */
+function decodePngTextChunk(
+  type: string,
+  buffer: Buffer,
+  nullIdx: number,
+  dataEnd: number,
+): string | null {
+  if (type === 'tEXt') return buffer.toString('utf8', nullIdx + 1, dataEnd);
+  if (type === 'zTXt') {
+    if (nullIdx + 2 > dataEnd || buffer[nullIdx + 1] !== 0) return null;
+    try { return inflateSync(buffer.subarray(nullIdx + 2, dataEnd)).toString('utf8'); }
+    catch { return null; }
+  }
+  if (type === 'iTXt') {
+    if (nullIdx + 3 > dataEnd) return null;
+    const compressionFlag = buffer[nullIdx + 1];
+    const compressionMethod = buffer[nullIdx + 2];
+    const langEnd = buffer.indexOf(0, nullIdx + 3);
+    if (langEnd === -1 || langEnd >= dataEnd) return null;
+    const transEnd = buffer.indexOf(0, langEnd + 1);
+    if (transEnd === -1 || transEnd >= dataEnd) return null;
+    const textBytes = buffer.subarray(transEnd + 1, dataEnd);
+    if (compressionFlag === 0) return textBytes.toString('utf8');
+    if (compressionFlag === 1 && compressionMethod === 0) {
+      try { return inflateSync(textBytes).toString('utf8'); }
+      catch { return null; }
+    }
+    return null;
+  }
+  return null;
+}
+
+/** 从 PNG 中提取内嵌角色卡（chara tEXt/zTXt/iTXt 块，base64 JSON） */
 export function extractCharaFromPng(buffer: Buffer): string | null {
   // PNG 块结构: 8 字节签名 + (length[4] + type[4] + data + crc[4])*
   let offset = 8;
@@ -380,13 +415,7 @@ export function extractCharaFromPng(buffer: Buffer): string | null {
       if (nullIdx > dataStart && nullIdx < dataEnd) {
         const keyword = buffer.toString('ascii', dataStart, nullIdx);
         if (keyword === 'chara' || keyword === 'chara-ext') {
-          let payload = buffer.toString('utf8', nullIdx + 1, dataEnd);
-          if (type === 'zTXt') {
-            try {
-              payload = inflateSync(buffer.subarray(nullIdx + 2, dataEnd)).toString('utf8');
-            } catch { /* 解压失败返回 null */ }
-          }
-          return payload;
+          return decodePngTextChunk(type, buffer, nullIdx, dataEnd);
         }
       }
     }

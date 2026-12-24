@@ -206,8 +206,38 @@ function run(cmd: string, args: string[], cwd?: string): number {
   }
 }
 
+const MAX_REMOTE_ZIP_BYTES = 50 * 1024 * 1024;
+
+function isDisallowedDownloadHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  if (/^(?:127\.|10\.|0\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(host)) return true;
+  if (host === '::1' || host === '::' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
+    return true;
+  }
+  if (host.startsWith('::ffff:')) {
+    return isDisallowedDownloadHost(host.slice(7));
+  }
+  return false;
+}
+
+function assertSafeRemoteZipUrl(rawUrl: string): URL {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`不支持的远程 zip 协议: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password || isDisallowedDownloadHost(parsed.hostname)) {
+    throw new Error(`拒绝访问不安全的远程 zip 主机: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
 function isGitUrl(source: string): boolean {
-  return /\.git(\/)?$/.test(source) || /^https?:\/\/[^/]+\/[^/]+\/[^/]+/.test(source) || source.startsWith('file://');
+  const trimmed = source.trim();
+  if (!trimmed || trimmed.startsWith('-')) return false;
+  return /\.git(\/)?$/.test(trimmed) || /^https?:\/\/[^/]+\/[^/]+\/[^/]+/.test(trimmed) || trimmed.startsWith('file://');
 }
 
 /** 远程 zip URL（GitHub release/archive 等）；须先于 isGitUrl 判断（archive URL 也含三段路径） */
@@ -234,16 +264,39 @@ function normalizePluginId(name: string): string {
   return folded || 'unnamed-plugin';
 }
 
-/** 下载远程文件到本地路径（Node 22 全局 fetch；60s 超时 + 失败重试 1 次） */
+/** 下载远程文件到本地路径（限流 50MiB + 禁止私有主机；60s 超时 + 失败重试 1 次） */
 async function downloadTo(url: string, destPath: string): Promise<void> {
+  assertSafeRemoteZipUrl(url);
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+      const res = await fetch(url, { signal: AbortSignal.timeout(60000), redirect: 'error' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const buf = Buffer.from(await res.arrayBuffer());
+      const contentLength = Number(res.headers.get('content-length') ?? '');
+      if (Number.isFinite(contentLength) && contentLength > MAX_REMOTE_ZIP_BYTES) {
+        await res.body?.cancel();
+        throw new Error(`远程 zip 超出大小上限 (${contentLength} > ${MAX_REMOTE_ZIP_BYTES})`);
+      }
+      if (!res.body) throw new Error('响应无 body');
+      const reader = res.body.getReader();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_REMOTE_ZIP_BYTES) {
+            await reader.cancel(new Error('zip-too-large'));
+            throw new Error(`远程 zip 超出大小上限 (${MAX_REMOTE_ZIP_BYTES})`);
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock();
+      }
       const { writeFileSync } = await import('node:fs');
-      writeFileSync(destPath, buf);
+      writeFileSync(destPath, Buffer.concat(chunks, total));
       return;
     } catch (e) {
       lastErr = e;
@@ -305,7 +358,7 @@ export async function installFromSource(
         subDir = url.slice(hashAt + 1).replace(/^\/+/, '');
         url = url.slice(0, hashAt);
       }
-      const code = run('git', ['clone', '--depth', '1', url, tmp]);
+      const code = run('git', ['clone', '--depth', '1', '--', url, tmp]);
       if (code !== 0) throw new Error(`git clone 失败（exit ${code}）: ${source}`);
       if (subDir) {
         const resolvedSubDir = resolveContained(tmp, subDir, '来源子目录');

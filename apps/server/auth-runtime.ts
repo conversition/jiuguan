@@ -368,15 +368,14 @@ export class AuthRuntime {
     }
   }
 
-  consumeAssetCapability(options: {
+  private verifyAssetCapabilityPreflight(options: {
     token: unknown;
     assetId: string;
-    targetDigest: string;
-    purpose: AssetCapabilityPurpose;
+    purpose?: AssetCapabilityPurpose;
     method: 'GET' | 'HEAD';
-    bytes: number;
     rangeRequested: boolean;
-    now: () => string;
+    enforceRangePolicy?: boolean;
+    now: string;
   }): { ok: true; record: AuthAssetCapabilityRecord; sessionPublicId: string } | { ok: false } {
     const token = options.token;
     let selector: string | null = null;
@@ -397,18 +396,20 @@ export class AuthRuntime {
       secret,
       record?.digest ?? null,
     );
-    if (!verified || !record || record.revokedAt !== null) return { ok: false };
-    const now = options.now();
-    if (Date.parse(record.expiresAt) <= Date.parse(now)
+    if (!verified || !record || record.revokedAt !== null || record.requestsRemaining <= 0) {
+      return { ok: false };
+    }
+    if (Date.parse(record.expiresAt) <= Date.parse(options.now)
       || record.assetId !== options.assetId
-      || record.targetDigest !== options.targetDigest
-      || record.purpose !== options.purpose
+      || (options.purpose !== undefined
+        ? record.purpose !== options.purpose
+        : record.purpose === 'download')
       || !record.allowedMethods.includes(options.method)
-      || (options.rangeRequested && record.rangePolicy !== 'single')) {
+      || (options.enforceRangePolicy !== false && options.rangeRequested && record.rangePolicy !== 'single')) {
       return { ok: false };
     }
     const session = this.#store.findSessionBySelector(record.sessionSelector as never);
-    if (!session || session.revokedAt !== null || Date.parse(session.expiresAt) <= Date.parse(now)
+    if (!session || session.revokedAt !== null || Date.parse(session.expiresAt) <= Date.parse(options.now)
       || session.securityEpoch !== this.#store.meta.securityEpoch) {
       return { ok: false };
     }
@@ -416,12 +417,42 @@ export class AuthRuntime {
     if (!device || device.revokedAt !== null || device.securityEpoch !== this.#store.meta.securityEpoch) {
       return { ok: false };
     }
-    const reserved = this.#store.reserveAssetCapability(record.selector as never, {
+    return { ok: true, record, sessionPublicId: session.publicId };
+  }
+
+  /** 预检 asset capability（在读取大文件或编码 PNG 前先拦截未授权请求；Range 策略留待 parseAssetRange 返回 416）。 */
+  preflightAssetCapability(options: {
+    token: unknown;
+    assetId: string;
+    purpose?: AssetCapabilityPurpose;
+    method: 'GET' | 'HEAD';
+    rangeRequested: boolean;
+    now: () => string;
+  }): boolean {
+    return this.verifyAssetCapabilityPreflight({ ...options, enforceRangePolicy: false, now: options.now() }).ok;
+  }
+
+  consumeAssetCapability(options: {
+    token: unknown;
+    assetId: string;
+    targetDigest: string;
+    purpose: AssetCapabilityPurpose;
+    method: 'GET' | 'HEAD';
+    bytes: number;
+    rangeRequested: boolean;
+    now: () => string;
+  }): { ok: true; record: AuthAssetCapabilityRecord; sessionPublicId: string } | { ok: false } {
+    const now = options.now();
+    const verified = this.verifyAssetCapabilityPreflight({ ...options, now });
+    if (!verified.ok || verified.record.targetDigest !== options.targetDigest) {
+      return { ok: false };
+    }
+    const reserved = this.#store.reserveAssetCapability(verified.record.selector as never, {
       bytes: options.bytes,
       now,
     });
     return reserved.ok
-      ? { ...reserved, sessionPublicId: session.publicId }
+      ? { ...reserved, sessionPublicId: verified.sessionPublicId }
       : { ok: false };
   }
 

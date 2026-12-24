@@ -6,5 +6,6 @@ export {
   resolveModelRuntimeProfile,
   modelRuntimeProfileDigest,
   contextModelProfileFromRuntime,
+  sharedFullContextInputProfile,
   type ModelRuntimeProfile,
 } from '../src/model-runtime-profile.ts';

@@ -682,6 +682,32 @@ export class DirectorContinuityStore {
     return invalidation;
   }
 
+  /** Plain SSE commits a neutral plan before extraction finishes. Append a sibling
+   * under the same predecessor, so one round never adds two beats. The caller
+   * owns the chat/epoch checks and the session write transaction. */
+  recordPlainTurnExtraction(input: {
+    sessionId: string;
+    round: number;
+    foregroundDigest: string;
+    plan: DirectorTurnPlanInput;
+    admittedCharacterRecords: readonly DirectorAdmittedCharacterRecord[];
+  }): DirectorContinuityProjection | null {
+    if (!this.db.isTransaction) throw new Error('director-extraction-transaction-required');
+    const head = this.forTurn(input.sessionId, input.round + 1);
+    if (!head || head.sourceRound !== input.round || head.projectionDigest !== input.foregroundDigest) return null;
+    const identity = digest(['plain-turn-extraction', head.projectionDigest]);
+    return this.recordAcceptedTurn({
+      sessionId: input.sessionId,
+      round: input.round,
+      sourceRevision: acceptedSourceRevision(head.sourceRevision) + '-run-' + identity,
+      idempotencyKey: 'director:' + identity,
+      expectedParentDigest: head.parentDigest,
+      previous: this.forTurn(input.sessionId, input.round),
+      plan: input.plan,
+      admittedCharacterRecords: input.admittedCharacterRecords,
+    });
+  }
+
   recordAcceptedTurn(input: RecordDirectorContinuityInput): DirectorContinuityProjection {
     const sessionId = boundedToken(input.sessionId, 'sessionId');
     const sourceRevision = boundedToken(input.sourceRevision, 'sourceRevision');

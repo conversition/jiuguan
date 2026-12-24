@@ -1,4 +1,5 @@
 /** @author Codex @date 2026-10-26 @version 1.0 */
+import { pacingLabels, type DirectorCue } from './components/StoryIndexPanel.tsx';
 import React, { useEffect, useMemo, useState } from 'react';
 import type {
   AgentSubcapabilityId,
@@ -24,13 +25,12 @@ import {
 } from './agentControlClient.ts';
 import type { EventStreamSubscription } from '../../../packages/client-runtime/public/events.ts';
 import { startAgentStatusEvents } from './agentStatusEvents.ts';
-import { AgentLoopTaskInspector } from './AgentLoopTaskInspector.tsx';
 import { readCurrentTurnAdmission, type CurrentTurnAdmission } from './currentTurnAdmission.ts';
 import { readCurrentTurnEvidence, styleJobStatusText, summarizeTurnEvidence, type TurnAgentEvidence } from './currentTurnEvidence.ts';
-import type { AgentLoopTaskReader } from './agentLoopTaskStatusClient.ts';
 import {
   capabilityDisplayState,
   capabilityPermissionLabel,
+  laneRecoveryGuidance,
   resolveCapabilityStopSource,
   selectLaneDisplayCapability,
   styleReviewAction,
@@ -307,7 +307,139 @@ function TurnEvidenceView({ evidence }: { evidence: Extract<TurnAgentEvidence, {
   </div>;
 }
 
+type BookRole = 'story-sovereign' | 'seasoning';
+interface RuntimeOverview {
+  round: number;
+  l1: {
+    books: { book: string; role: BookRole; totalEntries: number; constantEntries: number; activeEntries: number }[];
+    lastTurnUsage?: { totalHits: number; sovereignHits: number; seasoningHits: number; rawHits: number; digestHits: number; semanticHits: number };
+  };
+  l2: {
+    backstage: { total: number; hidden: number; teased: number; triggered: number; resolved: number };
+    clues: { total: number; open: number; investigating: number; resolved: number };
+  };
+  l3: {
+    directorCue: (DirectorCue & { round: number }) | null;
+    postTurnExtractStatus: 'pending' | 'complete' | 'unavailable';
+    activeSkill: string | null;
+  };
+  usage: { round: number | null; lane: string; model: string; outcome: string; finishReason: string | null;
+    promptTokens: number | null; completionTokens: number | null; elapsedMs: number | null; startedAt: string }[];
+}
+
+// The drawer and the header also need this data while Agent status is collapsed.
+export function useRuntimeOverview(sessionId: string | null, refreshKey: string,
+  api: <T>(path: string, opts?: RequestInit, timeout?: number) => Promise<T>) {
+  const [revision, refresh] = React.useReducer((n: number) => n + 1, 0);
+  const [snapshot, setSnapshot] = useState<{ id: string; data?: RuntimeOverview; error?: string }>();
+  useEffect(() => {
+    if (!sessionId) { setSnapshot(undefined); return; }
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const read = async (remaining: number) => {
+      try {
+        const data = await api<RuntimeOverview>('/api/session/' + encodeURIComponent(sessionId) + '/runtime-overview',
+          { signal: controller.signal }, 15000);
+        if (controller.signal.aborted) return;
+        setSnapshot({ id: sessionId, data });
+        if (data.l3.postTurnExtractStatus === 'pending' && remaining > 0)
+          timer = window.setTimeout(() => void read(remaining - 1), 2500);
+      } catch (e) {
+        if (!controller.signal.aborted) setSnapshot({ id: sessionId, error: (e as Error).message || '概览读取失败' });
+      }
+    };
+    void read(6);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [sessionId, refreshKey, revision, api]);
+  const current = snapshot?.id === sessionId ? snapshot : undefined;
+  return { data: current?.data, error: current?.error, refresh, api };
+}
+
+type Runtime = ReturnType<typeof useRuntimeOverview>;
+const extractLabels = { pending: '提取中', complete: '提取完成', unavailable: '提取不可用' };
+
+function RuntimeCards({ runtime, sessionId, busy, compact = false }: {
+  runtime: Runtime; sessionId: string; busy: boolean; compact?: boolean;
+}) {
+  const [saving, setSaving] = useState('');
+  const [error, setError] = useState('');
+  if (!runtime.data) return runtime.error
+    ? <p role="alert">{runtime.error} <button onClick={runtime.refresh}>重试概览</button></p>
+    : <p role="status">正在读取会话概览…</p>;
+  const { l1, l2: { backstage: threads, clues }, l3, usage } = runtime.data;
+  const hits = l1.lastTurnUsage;
+  const cue = l3.directorCue;
+  const active = (role: BookRole) => l1.books.reduce((n, b) => n + (b.role === role ? b.activeEntries : 0), 0);
+  async function changeRole(book: string, role: BookRole) {
+    if (busy || saving) return;
+    setSaving(book);
+    setError('');
+    try {
+      await runtime.api('/api/session/' + encodeURIComponent(sessionId) + '/worldbook-role',
+        { method: 'POST', body: JSON.stringify({ book, role }) }, 15000);
+      runtime.refresh();
+    } catch (e) { setError((e as Error).message || '归属切换失败'); }
+    finally { setSaving(''); }
+  }
+  return <div className="runtime-cards">
+    <section>
+      <h3>L1 · 世界书与检索</h3>
+      {!compact && <small>点击归属标签可切换主权与调味</small>}
+      <p>激活条目　主权 {active('story-sovereign')} · 调味 {active('seasoning')}</p>
+      {!compact && <>
+        {!l1.books.length && <p>未挂载世界书</p>}
+        {l1.books.map(b => {
+          const sovereign = b.role === 'story-sovereign';
+          const name = b.book === '__card__' ? '卡内世界书' : b.book;
+          return <div className="runtime-book" key={b.book}>
+            <span>{name}<small>激活 {b.activeEntries}/{b.totalEntries} · 常驻 {b.constantEntries}</small></span>
+            <button type="button" className="book-role" data-role={b.role} disabled={busy || !!saving}
+              title={busy ? '回合结束后可切换' : '点击切换世界书归属'}
+              aria-label={name + '，切换为' + (sovereign ? '调味' : '主权')}
+              onClick={() => void changeRole(b.book, sovereign ? 'seasoning' : 'story-sovereign')}>
+              {saving === b.book ? '保存中' : sovereign ? '主权' : '调味'}
+            </button>
+          </div>;
+        })}
+        {error && <p role="alert">{error}</p>}
+        {hits ? <p>上轮命中 {hits.totalHits} · 主权 {hits.sovereignHits} · 调味 {hits.seasoningHits}<br/>
+          原文直出 {hits.rawHits} · 精炼卡 {hits.digestHits} · 向量语义 {hits.semanticHits}</p> : <p>暂无回合命中记录</p>}
+      </>}
+    </section>
+    <section>
+      <h3>L2 · 暗线与线索账本</h3>
+      <p>暗线 {threads.total} · 潜伏 {threads.hidden} · 铺垫 {threads.teased} · 已触动 {threads.triggered} · 已收束 {threads.resolved}</p>
+      <p>线索 {clues.total} · 开放 {clues.open} · 调查中 {clues.investigating} · 已解决 {clues.resolved}</p>
+    </section>
+    <section>
+      <h3>L3 · 导演协同{!compact && '与最近调用'}</h3>
+      <p>{extractLabels[l3.postTurnExtractStatus]} · 战术 Skill {l3.activeSkill || cue?.skillName || '未挂载'}</p>
+      {cue && <p>{pacingLabels[cue.pacingRule] ?? cue.pacingRule} · {cue.cameraFocus}</p>}
+      {!compact && (usage.length ? <div className="runtime-usage" tabIndex={0} aria-label="最近模型调用，可横向滚动">
+        <table><thead><tr>{['轮','通道','模型','结果','耗时 ms','Tokens 入/出'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+          <tbody>{usage.map((u, i) => <tr key={u.startedAt + '-' + i}>
+            <td>{u.round ?? '—'}</td><td>{u.lane === 'unclassified' ? '未标注通道' : u.lane}</td><td>{u.model}</td>
+            <td title={u.finishReason ?? undefined}>{u.outcome}</td><td>{u.elapsedMs ?? '—'}</td>
+            <td>{u.promptTokens ?? '—'}/{u.completionTokens ?? '—'}</td>
+          </tr>)}</tbody>
+        </table>
+      </div> : <p>本会话暂无调用记录</p>)}
+    </section>
+  </div>;
+}
+
+export function SessionOverview({ runtime, sessionId, children }: {
+  runtime: Runtime; sessionId: string; children: React.ReactNode;
+}) {
+  return <div className="session-overview">
+    {children || <p>第 {runtime.data?.round ?? '—'} 轮 · 暂无剧情状态</p>}
+    <RuntimeCards runtime={runtime} sessionId={sessionId} busy compact />
+  </div>;
+}
+
 export function AgentStatusPanel(props: {
+  readonly runtime: Runtime;
+  readonly busy: boolean;
   readonly sessionId: string | null;
   readonly contentMode: 'nsfw' | 'nsf';
   readonly refreshKey: string;
@@ -319,6 +451,7 @@ export function AgentStatusPanel(props: {
   readonly onMaintenanceTruthChanged?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [nowMs, setNowMs] = useState(Date.now);
   const [currentAdmission, setCurrentAdmission] = useState<CurrentTurnAdmission | null>(null);
   const [currentAdmissionError, setCurrentAdmissionError] = useState(false);
   const [turnEvidence, setTurnEvidence] = useState<TurnAgentEvidence | null>(null);
@@ -328,31 +461,13 @@ export function AgentStatusPanel(props: {
   const [error, setError] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
   const [eventStreamKey, setEventStreamKey] = useState(0);
-  const taskReaderRef = React.useRef<{ reader: AgentLoopTaskReader; canPoll: () => boolean } | null>(null);
   const eventSubscriptionRef = React.useRef<EventStreamSubscription | null>(null);
   const eventRetryAllowedRef = React.useRef(true);
   // Revocation synchronously invalidates responses already in flight, before React cleans effects up.
   const readEpochRef = React.useRef(0);
-  const registerTaskReader = React.useCallback((reader: AgentLoopTaskReader, canPoll: () => boolean) => {
-    const binding = { reader, canPoll };
-    taskReaderRef.current = binding;
-    return () => {
-      if (taskReaderRef.current === binding) taskReaderRef.current = null;
-    };
-  }, []);
   const reconnectStatusEvents = React.useCallback(() => {
     eventRetryAllowedRef.current = true;
     setEventStreamKey((value) => value + 1);
-  }, []);
-  const refreshTrackedTask = React.useCallback(async () => {
-    const binding = taskReaderRef.current;
-    if (!binding || !binding.canPoll()) return;
-    try {
-      await binding.reader.refresh();
-    } catch (reason) {
-      // A replaced/unmounted inspector no longer owns the shared stream callback.
-      if (taskReaderRef.current === binding) throw reason;
-    }
   }, []);
 
   const [pendingLane, setPendingLane] = useState<PublicAgentRolloutLane | null>(null);
@@ -466,12 +581,6 @@ export function AgentStatusPanel(props: {
       if (now - lastRefreshAt < 500) return;
       lastRefreshAt = now;
       setReloadKey((value) => value + 1);
-      const binding = taskReaderRef.current;
-      if (eventRetryAllowedRef.current && binding?.canPoll()) {
-        void refreshTrackedTask().catch(() => {
-          /* The reader clears stale data. */
-        });
-      }
       if (eventRetryAllowedRef.current && eventSubscriptionRef.current?.stopped) reconnectStatusEvents();
     };
     const refreshWhenVisible = () => {
@@ -489,7 +598,7 @@ export function AgentStatusPanel(props: {
       window.removeEventListener('online', requestFreshStatus);
       document.removeEventListener('visibilitychange', refreshWhenVisible);
     };
-  }, [props.sessionId, refreshTrackedTask, reconnectStatusEvents]);
+  }, [props.sessionId, reconnectStatusEvents]);
 
   useEffect(() => {
     if (!props.sessionId || typeof window === 'undefined') return;
@@ -499,22 +608,15 @@ export function AgentStatusPanel(props: {
     try {
       subscription = startAgentStatusEvents(
         {
-          async onEvent(event) {
+          onEvent(event) {
             if (!active) return;
             if (isMaintenanceAgentStatusInvalidation(event, eventSessionId)) {
               setReloadKey((value) => value + 1);
             }
-            const binding = taskReaderRef.current;
-            try {
-              if (binding?.canPoll()) await binding.reader.onEvent(event);
-            } catch (reason) {
-              if (taskReaderRef.current === binding) throw reason;
-            }
           },
-          async onSyncRequired() {
+          onSyncRequired() {
             if (!active) return;
             setReloadKey((value) => value + 1);
-            await refreshTrackedTask();
           },
           onError(reason) {
             if (!active) return;
@@ -526,21 +628,17 @@ export function AgentStatusPanel(props: {
               setLoading(false);
               setError('访问凭据不可用，已清除旧状态；恢复访问后请刷新。');
             }
-            const binding = taskReaderRef.current;
-            if (binding?.canPoll()) binding.reader.unavailable();
           },
         },
         {
-          async onConnected() {
+          onConnected() {
             if (!active) return;
             setReloadKey((value) => value + 1);
-            await refreshTrackedTask();
           },
         },
       );
       eventSubscriptionRef.current = subscription;
     } catch {
-      taskReaderRef.current?.reader.unavailable();
       // Unsupported profiles keep the existing visible-page reconciliation.
     }
     return () => {
@@ -548,7 +646,7 @@ export function AgentStatusPanel(props: {
       subscription?.stop();
       if (eventSubscriptionRef.current === subscription) eventSubscriptionRef.current = null;
     };
-  }, [props.sessionId, eventStreamKey, refreshTrackedTask]);
+  }, [props.sessionId, eventStreamKey]);
 
   const groups = useMemo(() => {
     const result = new Map<string, NonNullable<typeof model>['capabilities']>();
@@ -558,6 +656,12 @@ export function AgentStatusPanel(props: {
     }
     return [...result.entries()];
   }, [model]);
+  useEffect(() => {
+    if (!expanded) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [expanded]);
   const active = model?.capabilities.filter((item) => item.allowed).length ?? 0;
   const laneControls = useMemo(() => {
     if (!model?.allowedActions.canKill) return [];
@@ -879,196 +983,32 @@ export function AgentStatusPanel(props: {
         onClick={() => setExpanded((value) => !value)}
       >
         <span>Agent 状态</span>
-        <small>{loading
-          ? '状态刷新中…'
-          : model
-            ? `${active}/${model.capabilities.length} 项本会话可用`
-            : error
-              ? '状态已过期 · 服务不可用'
-              : '等待状态刷新…'}</small>
+        <small>
+          {props.runtime.data ? 'R' + props.runtime.data.round + ' · ' + extractLabels[props.runtime.data.l3.postTurnExtractStatus]
+            : props.runtime.error ? '概览不可用' : '读取中…'}
+          {!model && error && ' · 旧版状态已过期 · 服务不可用'}
+        </small>
         <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
       </button>
       {expanded && (
         <div className="agent-status__body">
-          {currentAdmissionError && <p>当前回合准入记录不可用或已变化；请刷新后重读。</p>}
-          {currentAdmission?.state === 'idle' && <p>当前没有正在执行的回合。</p>}
-          {currentAdmission?.state === 'active' && <p>当前回合 R{currentAdmission.round} 的影子准入评估：
-            {currentAdmission.decisions.length === 0 ? '尚无该次运行的准入记录，执行情况未知。'
-              : currentAdmission.decisions.map((decision, index) => <span key={index}>
-                {index ? '；' : ''}{decision.verdict === 'would-admit' ? '评估为符合条件' : '评估为不符合条件'}
-                {decision.reasonCodes.length ? `（${decision.reasonCodes.map(reasonLabel).join('；')}）` : ''}
-              </span>)}准入不代表实际执行或完成。</p>}
-          {turnEvidenceError && <p>已提交回合执行证据不可用或已变化；请刷新后重读。</p>}
-          {turnEvidence?.state === 'unknown' && <p>当前回合缺少可核对的完成证明，Agent 执行情况未知。</p>}
-          {turnEvidence?.state === 'verified' && <TurnEvidenceView evidence={turnEvidence} />}
-          <AgentLoopTaskInspector key={props.sessionId} registerReader={registerTaskReader}
-            onReconnect={reconnectStatusEvents} />
+          <RuntimeCards key={props.sessionId} sessionId={props.sessionId} runtime={props.runtime} busy={props.busy} />
           {error && <p className="agent-status__error">{error}</p>}
-          {!error && loading && !model && <p className="agent-status__empty">正在读取脱敏运行状态…</p>}
-          {!error && !loading && !model && <p className="agent-status__empty">暂无状态。</p>}
-          {model && (
-            <p className="agent-status__privacy">
-              这些是按需触发的能力模块，不是同时运行的多个模型。只有本会话可用且满足触发条件的模块才会执行，部分模块会共享一次模型调用。
-            </p>
-          )}
-          {model?.maintenanceRuntime && (
-            <p className="agent-status__privacy" data-testid="maintenance-runtime-summary">
-              后台维护：{model.maintenanceRuntime.proposalGeneration === 'typed-proposals'
-                ? '类型化提案能力已启用（满足触发条件时运行）'
-                : '提案生成未运行'}；
-              {model.maintenanceRuntime.automaticWriteActive
-                ? `${maintenanceAutoScopeLabel(model.maintenanceRuntime.autoApplyScope)}`
-                  + '已启用受控自动落库；人物身份、关系、覆盖现值、低置信项及世界书仍需人工审批'
-                : model.maintenanceRuntime.applyMode === 'manual-approval'
-                  ? '当前会话具备受控写入授权；具体写入方式以提案类型和快照校验结果为准'
-                  : model.maintenanceRuntime.applyMode === 'guarded-auto'
-                    ? '低风险自动落库权限已配置，但当前相关写入能力未开放'
-                    : '业务真值写入未开放'}。
-            </p>
-          )}
-          {laneSummaries.length > 0 && (
-            <div className="agent-status__lane-summary" aria-label="Agent 能力状态概览">
-              {laneSummaries.map(({ lane, capability, availableCount, capabilityCount, allCapabilitiesStopped }) => {
-                const source = resolveCapabilityStopSource(capability);
-                const reason = capability.killReason ?? capability.recentReasonCodes[0];
-                const display = capabilityDisplayState(capability);
-                return (
-                  <div key={lane} data-stopped={source === 'none' && !allCapabilitiesStopped ? '0' : '1'}
-                    data-tone={allCapabilitiesStopped ? 'blocked'
-                      : source === 'none' && availableCount > 0 ? 'available' : display.tone}>
-                    <strong>{LANE_LABELS[lane]}</strong>
-                    <span>{allCapabilitiesStopped
-                      ? '各项均已单独暂停'
-                      : `${availableCount}/${capabilityCount} 项本会话可用`}</span>
-                    <small>{allCapabilitiesStopped
-                      ? '请查看下方各项的暂停原因'
-                      : source !== 'none' && reason ? reasonLabel(reason)
-                        : display.detail}</small>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-          {model?.maintenanceSession && (
-            <div className="agent-status__maintenance-session"
-              data-blocked={model.maintenanceSession.budget.remaining === 0
-                || model.maintenanceSession.attemptBudget.remaining === 0 ? '1' : '0'}
-              data-testid="maintenance-session-status">
-              <strong>后台维护进度（共享验证 + 双重额度）</strong>
-              {maintenanceVerification && (
-                <span>
-                  共享验证：合格任务 {maintenanceVerification.qualifyingSamples}/
-                  {maintenanceVerification.requiredQualifyingSamples}
-                  {' · '}已结算调用 {maintenanceVerification.consumedProviderCalls}/
-                  {maintenanceVerification.maxProviderCalls}
-                  {maintenanceVerification.reservedProviderCalls > 0
-                    ? ` · ${maintenanceVerification.reservedProviderCalls} 次进行中` : ''}
-                </span>
-              )}
-              <span>
-                本会话调度额度 {model.maintenanceSession.budget.used}/
-                {model.maintenanceSession.budget.limit}
-                {' · '}剩余 {model.maintenanceSession.budget.remaining}
-                {model.maintenanceSession.budget.remaining === 0
-                  ? model.maintenanceSession.budget.nextSlotAt
-                    ? ` · 下一额度预计 ${localStatusTime(model.maintenanceSession.budget.nextSlotAt)} 恢复`
-                    : ' · 正在进行的任务结算后恢复'
-                  : ''}
-              </span>
-              <span>
-                24小时尝试安全额度 {model.maintenanceSession.attemptBudget.used}/
-                {model.maintenanceSession.attemptBudget.limit}
-                {' · '}剩余 {model.maintenanceSession.attemptBudget.remaining}
-                {model.maintenanceSession.attemptBudget.remaining === 0
-                  ? model.maintenanceSession.attemptBudget.nextSlotAt
-                    ? ` · 下一额度预计 ${localStatusTime(model.maintenanceSession.attemptBudget.nextSlotAt)} 恢复`
-                    : ' · 正在进行的任务结算后确定恢复时间'
-                  : ''}
-              </span>
-              {model.maintenanceSession.lastDecision && (
-                <small>
-                  最近调度 R{model.maintenanceSession.lastDecision.round}：
-                  {model.maintenanceSession.lastDecision.admitted
-                    ? '准入条件已满足；是否实际入队以后台槽位和最近结算为准'
-                    : `本轮未执行${maintenanceDecisionBlocker
-                      ? `（${reasonLabel(maintenanceDecisionBlocker)}${
-                        maintenanceDecisionBlocker === 'session-budget-exhausted'
-                          && model.maintenanceSession.budget.remaining > 0
-                          ? '；当前本会话额度已恢复'
-                          : maintenanceDecisionBlocker === 'daily-budget-exhausted'
-                            && model.maintenanceSession.attemptBudget.remaining > 0
-                            ? '；当前24小时尝试额度已恢复' : ''}）` : ''}`}
-                  {' · '}{localStatusTime(model.maintenanceSession.lastDecision.occurredAt)}
-                </small>
-              )}
-              {model.maintenanceSession.lastSettlement && (
-                <small>
-                  最近结算 {localStatusTime(model.maintenanceSession.lastSettlement.occurredAt)}：
-                  {maintenanceSettlementLabel(model.maintenanceSession.lastSettlement)}
-                </small>
-              )}
-              <small>
-                上面的验证计数由所有维护项共享；调度额度与尝试安全额度是两道独立门禁，对话回合本身不会直接增加合格数。
-              </small>
-            </div>
-          )}
           <AgentProviderRoutingControl refreshKey={props.refreshKey} />
+          {model && <div className="agent-status__maintenance-session" data-testid="style-collection-status">
+            <strong>文风样本收集</strong>
+            <span>{!model.styleCollection ? '样本进度暂不可用'
+              : model.styleCollection.length
+                ? `本会话各文风档案已收集 ${model.styleCollection.map((count) => `${count} 条`).join('、')}弱接受样本`
+                : '本会话尚无文风弱接受样本'}</span>
+            <small>自动编译首次需要 5 条；后续还需新样本，实际触发取决于当前文风及已有编译记录。</small>
+            {turnEvidence?.state === 'verified' && <small>最近回合：{styleJobStatusText(turnEvidence.styleCompile)}</small>}
+            {turnEvidence?.state !== 'verified' && <small>最近回合的编译记录暂不可用。</small>}
+          </div>}
           <NsfwSceneSafetyControl
             sessionId={props.sessionId}
             contentMode={props.contentMode}
           />
-          {laneControls.length > 0 && (
-            <div className="agent-status__controls">
-              <h3>电脑本机控制（影响全部会话）</h3>
-              {laneControls.map(({ lane, capability }) => {
-                const stopSource = resolveCapabilityStopSource(capability);
-                return (
-                  <div className="agent-status__control-row" key={lane}>
-                    <strong>{LANE_LABELS[lane]}</strong>
-                    <div className="agent-status__proposal-body">
-                      {stopSource === 'lane-operator' ? (
-                        <button type="button" disabled={pendingLane === lane}
-                          onClick={() => void mutateLane(lane, capability.controlRevision, 'clear-kill')}>解除紧急停用</button>
-                      ) : stopSource === 'policy-quality' ? (
-                        <>
-                          <small>{reasonLabel(capability.killReason ?? capability.recentReasonCodes[0] ?? '质量门禁暂停')}</small>
-                          <button type="button" disabled={pendingLane === lane}
-                            onClick={() => void mutateLane(lane, capability.controlRevision, 'override-quality')}>强制解锁（运维覆盖）</button>
-                        </>
-                      ) : stopSource !== 'none' ? (
-                        <small>{reasonLabel(capability.killReason ?? capability.recentReasonCodes[0] ?? '质量门禁暂停')}</small>
-                      ) : (
-                        <>
-                          <button type="button" disabled={pendingLane === lane}
-                            onClick={() => void mutateLane(lane, capability.controlRevision, 'shadow')}>降为观察</button>
-                          <button type="button" disabled={pendingLane === lane}
-                            onClick={() => void mutateLane(lane, capability.controlRevision, 'off')}>关闭</button>
-                          <button type="button" className="danger" disabled={pendingLane === lane}
-                            onClick={() => void mutateLane(lane, capability.controlRevision, 'kill')}>紧急停用</button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-              {maintenanceBlockReason && (
-                <div className="agent-status__maintenance-enable">
-                  <p>{reasonLabel(maintenanceBlockReason)}。开启后模型仍只产生类型化提案；
-                    {model?.maintenanceRuntime?.applyMode === 'guarded-auto'
-                      ? `${maintenanceAutoScopeLabel(model.maintenanceRuntime.autoApplyScope)}`
-                        + '可由安全策略受控自动落库；世界书等高风险操作仍需人工审批。'
-                      : model?.maintenanceRuntime?.applyMode === 'manual-approval'
-                        ? '通过人工审批后可落库。'
-                        : '不写入业务真值。'}</p>
-                  <button type="button" disabled={pendingResource?.startsWith('maintenance-')}
-                    onClick={() => void enableMaintenance()}>
-                    {maintenanceBlockReason === 'maintenance-persisted-global-disabled'
-                      ? '开启后台维护' : '允许当前会话后台维护'}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
           {(model?.styleProposals?.length ?? 0) > 0 && (
             <div className="agent-status__controls">
               <h3>Learned Style 审阅（正文仅本机）</h3>
@@ -1349,68 +1289,253 @@ export function AgentStatusPanel(props: {
               ))}
             </div>
           )}
-          {groups.map(([group, capabilities]) => (
-            <div className="agent-status__group" key={group}>
-              <h3>{group}</h3>
-              {capabilities.map((capability) => {
-                const display = capabilityDisplayState(capability);
-                return (
-                  <div className="agent-status__row" key={capability.id} data-state={capability.effectiveState}
-                    data-tone={display.tone}>
-                    <div className="agent-status__line">
-                      <strong>{LABELS[capability.id]}</strong>
-                      <span className="agent-status__state">{display.label}</span>
+          <details className="runtime-legacy">
+            <summary>高级旧版诊断（可选）</summary>
+            <p>{model && active + '/' + model.capabilities.length + ' 项本会话可用'}</p>
+            {currentAdmissionError && <p>当前回合准入记录不可用或已变化；请刷新后重读。</p>}
+            {currentAdmission?.state === 'idle' && <p>当前没有正在执行的回合。</p>}
+            {currentAdmission?.state === 'active' && <p>当前回合 R{currentAdmission.round} 的影子准入评估：
+              {currentAdmission.decisions.length === 0 ? '尚无该次运行的准入记录，执行情况未知。'
+                : currentAdmission.decisions.map((decision, index) => <span key={index}>
+                  {index ? '；' : ''}{decision.verdict === 'would-admit' ? '评估为符合条件' : '评估为不符合条件'}
+                  {decision.reasonCodes.length ? `（${decision.reasonCodes.map(reasonLabel).join('；')}）` : ''}
+                </span>)}准入不代表实际执行或完成。</p>}
+            {turnEvidenceError && <p>已提交回合执行证据不可用或已变化；请刷新后重读。</p>}
+            {turnEvidence?.state === 'unknown' && <p>当前回合缺少可核对的完成证明，Agent 执行情况未知。</p>}
+            {turnEvidence?.state === 'verified' && <TurnEvidenceView evidence={turnEvidence} />}
+            {!error && loading && !model && <p className="agent-status__empty">正在读取脱敏运行状态…</p>}
+            {!error && !loading && !model && <p className="agent-status__empty">暂无状态。</p>}
+            {model && (
+              <p className="agent-status__privacy">
+                这些是按需触发的能力模块，不是同时运行的多个模型。只有本会话可用且满足触发条件的模块才会执行，部分模块会共享一次模型调用。
+              </p>
+            )}
+            {model?.maintenanceRuntime && (
+              <p className="agent-status__privacy" data-testid="maintenance-runtime-summary">
+                后台维护：{model.maintenanceRuntime.proposalGeneration === 'typed-proposals'
+                  ? '类型化提案能力已启用（满足触发条件时运行）'
+                  : '提案生成未运行'}；
+                {model.maintenanceRuntime.automaticWriteActive
+                  ? `${maintenanceAutoScopeLabel(model.maintenanceRuntime.autoApplyScope)}`
+                    + '已启用受控自动落库；人物身份、关系、覆盖现值、低置信项及世界书仍需人工审批'
+                  : model.maintenanceRuntime.applyMode === 'manual-approval'
+                    ? '当前会话具备受控写入授权；具体写入方式以提案类型和快照校验结果为准'
+                    : model.maintenanceRuntime.applyMode === 'guarded-auto'
+                      ? '低风险自动落库权限已配置，但当前相关写入能力未开放'
+                      : '业务真值写入未开放'}。
+              </p>
+            )}
+            {laneSummaries.length > 0 && (
+              <div className="agent-status__lane-summary" aria-label="Agent 能力状态概览">
+                {laneSummaries.map(({ lane, capability, availableCount, capabilityCount, allCapabilitiesStopped }) => {
+                  const source = resolveCapabilityStopSource(capability);
+                  const reason = capability.killReason ?? capability.recentReasonCodes[0];
+                  const display = capabilityDisplayState(capability);
+                  return (
+                    <div key={lane} data-stopped={source === 'none' && !allCapabilitiesStopped ? '0' : '1'}
+                      data-tone={allCapabilitiesStopped ? 'blocked'
+                        : source === 'none' && availableCount > 0 ? 'available' : display.tone}>
+                      <strong>{LANE_LABELS[lane]}</strong>
+                      <span>{allCapabilitiesStopped
+                        ? '各项均已单独暂停'
+                        : `${availableCount}/${capabilityCount} 项本会话可用`}</span>
+                      <small>{allCapabilitiesStopped
+                        ? '请查看下方各项的暂停原因'
+                        : source !== 'none' && reason ? reasonLabel(reason)
+                          : display.detail}</small>
+                      {!allCapabilitiesStopped && laneRecoveryGuidance(capability) && (
+                        <small data-testid={`lane-recovery-${lane}`}>{laneRecoveryGuidance(capability)}</small>
+                      )}
+                      {model?.laneRecoveryAt?.[lane] && (
+                        <small>质量暂停冷却：{Math.max(0, Math.ceil((Date.parse(model.laneRecoveryAt[lane]!) - nowMs) / 1000))} 秒；
+                          到期后下次准入时尝试恢复，切换路由也可触发恢复。</small>
+                      )}
                     </div>
-                    <div className="agent-status__summary">
-                      <span>{display.detail}</span>
-                      <span>权限：{capabilityPermissionLabel(
-                        capability,
-                        model?.maintenanceRuntime,
-                      )}</span>
+                  );
+                })}
+              </div>
+            )}
+            {model?.maintenanceSession && (
+              <div className="agent-status__maintenance-session"
+                data-blocked={model.maintenanceSession.budget.remaining === 0
+                  || model.maintenanceSession.attemptBudget.remaining === 0 ? '1' : '0'}
+                data-testid="maintenance-session-status">
+                <strong>后台维护进度（共享验证 + 双重额度）</strong>
+                {maintenanceVerification && (
+                  <span>
+                    共享验证：合格任务 {maintenanceVerification.qualifyingSamples}/
+                    {maintenanceVerification.requiredQualifyingSamples}
+                    {' · '}已结算调用 {maintenanceVerification.consumedProviderCalls}/
+                    {maintenanceVerification.maxProviderCalls}
+                    {maintenanceVerification.reservedProviderCalls > 0
+                      ? ` · ${maintenanceVerification.reservedProviderCalls} 次进行中` : ''}
+                  </span>
+                )}
+                <span>
+                  本会话调度额度 {model.maintenanceSession.budget.used}/
+                  {model.maintenanceSession.budget.limit}
+                  {' · '}剩余 {model.maintenanceSession.budget.remaining}
+                  {model.maintenanceSession.budget.remaining === 0
+                    ? model.maintenanceSession.budget.nextSlotAt
+                      ? ` · 下一额度预计 ${localStatusTime(model.maintenanceSession.budget.nextSlotAt)} 恢复`
+                      : ' · 正在进行的任务结算后恢复'
+                    : ''}
+                </span>
+                <span>
+                  24小时尝试安全额度 {model.maintenanceSession.attemptBudget.used}/
+                  {model.maintenanceSession.attemptBudget.limit}
+                  {' · '}剩余 {model.maintenanceSession.attemptBudget.remaining}
+                  {model.maintenanceSession.attemptBudget.remaining === 0
+                    ? model.maintenanceSession.attemptBudget.nextSlotAt
+                      ? ` · 下一额度预计 ${localStatusTime(model.maintenanceSession.attemptBudget.nextSlotAt)} 恢复`
+                      : ' · 正在进行的任务结算后确定恢复时间'
+                    : ''}
+                </span>
+                {model.maintenanceSession.lastDecision && (
+                  <small>
+                    最近调度 R{model.maintenanceSession.lastDecision.round}：
+                    {model.maintenanceSession.lastDecision.admitted
+                      ? '准入条件已满足；是否实际入队以后台槽位和最近结算为准'
+                      : `本轮未执行${maintenanceDecisionBlocker
+                        ? `（${reasonLabel(maintenanceDecisionBlocker)}${
+                          maintenanceDecisionBlocker === 'session-budget-exhausted'
+                            && model.maintenanceSession.budget.remaining > 0
+                            ? '；当前本会话额度已恢复'
+                            : maintenanceDecisionBlocker === 'daily-budget-exhausted'
+                              && model.maintenanceSession.attemptBudget.remaining > 0
+                              ? '；当前24小时尝试额度已恢复' : ''}）` : ''}`}
+                    {' · '}{localStatusTime(model.maintenanceSession.lastDecision.occurredAt)}
+                  </small>
+                )}
+                {model.maintenanceSession.lastSettlement && (
+                  <small>
+                    最近结算 {localStatusTime(model.maintenanceSession.lastSettlement.occurredAt)}：
+                    {maintenanceSettlementLabel(model.maintenanceSession.lastSettlement)}
+                  </small>
+                )}
+                <small>
+                  上面的验证计数由所有维护项共享；调度额度与尝试安全额度是两道独立门禁，对话回合本身不会直接增加合格数。
+                </small>
+              </div>
+            )}
+            {laneControls.length > 0 && (
+              <div className="agent-status__controls">
+                <h3>电脑本机控制（影响全部会话）</h3>
+                {laneControls.map(({ lane, capability }) => {
+                  const stopSource = resolveCapabilityStopSource(capability);
+                  return (
+                    <div className="agent-status__control-row" key={lane}>
+                      <strong>{LANE_LABELS[lane]}</strong>
+                      <div className="agent-status__proposal-body">
+                        {stopSource === 'lane-operator' ? (
+                          <button type="button" disabled={pendingLane === lane}
+                            onClick={() => void mutateLane(lane, capability.controlRevision, 'clear-kill')}>解除紧急停用</button>
+                        ) : stopSource === 'policy-quality' ? (
+                          <>
+                            <small>{reasonLabel(capability.killReason ?? capability.recentReasonCodes[0] ?? '质量门禁暂停')}</small>
+                            <button type="button" disabled={pendingLane === lane}
+                              onClick={() => void mutateLane(lane, capability.controlRevision, 'override-quality')}>强制解锁（运维覆盖）</button>
+                          </>
+                        ) : stopSource !== 'none' ? (
+                          <small>{reasonLabel(capability.killReason ?? capability.recentReasonCodes[0] ?? '质量门禁暂停')}</small>
+                        ) : (
+                          <>
+                            <button type="button" disabled={pendingLane === lane}
+                              onClick={() => void mutateLane(lane, capability.controlRevision, 'shadow')}>降为观察</button>
+                            <button type="button" disabled={pendingLane === lane}
+                              onClick={() => void mutateLane(lane, capability.controlRevision, 'off')}>关闭</button>
+                            <button type="button" className="danger" disabled={pendingLane === lane}
+                              onClick={() => void mutateLane(lane, capability.controlRevision, 'kill')}>紧急停用</button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <div className="agent-status__metrics">
-                      <span>调用 {capability.metrics.modelCalls}</span>
-                      <span>模型流程完成 {capability.metrics.successfulLeases}</span>
-                      <span>P95 {compactNumber(capability.metrics.p95LatencyMs)}ms</span>
-                      <span>Token {compactNumber(capability.metrics.inputTokens + capability.metrics.outputTokens)}</span>
-                      <span>费用 {compactNumber(capability.metrics.costMicrousd)}µ$</span>
-                      {capability.metrics.attribution === 'shared' && <span title="与同组能力复用同一模型循环">共享计量</span>}
-                    </div>
-                    {!capability.allowed && capability.recentReasonCodes[0] && (
-                      <span className="agent-status__reason" title={capability.recentReasonCodes[0]}>
-                        {resolveCapabilityStopSource(capability) === 'policy-quality'
-                          ? `随${LANE_LABELS[capability.rolloutLane]}一起暂停：${reasonLabel(capability.recentReasonCodes[0])}；不是本项单独异常。`
-                          : reasonLabel(capability.recentReasonCodes[0])}
-                      </span>
-                    )}
-                    {model?.allowedActions.canKill && resolveCapabilityStopSource(capability) === 'none'
-                      && capability.effectiveState !== 'killed' && (
-                      <button type="button" className="agent-status__capability-control"
-                        disabled={pendingLane === capability.rolloutLane}
-                        onClick={() => void mutateCapability(
-                          capability.id, capability.capabilityRevision, false,
-                          capability.metrics.attribution === 'shared',
-                        )}>停用此项</button>
-                    )}
-                    {resolveCapabilityStopSource(capability) === 'capability-quality' && (
-                      <small className="agent-status__reason">
-                        需先通过定向回放与质量恢复，不能直接清除熔断
-                      </small>
-                    )}
-                    {model?.allowedActions.canClearKill && capability.capabilityKilled
-                      && resolveCapabilityStopSource(capability) === 'capability-operator' && (
-                      <button type="button" className="agent-status__capability-control"
-                        disabled={pendingLane === capability.rolloutLane}
-                        onClick={() => void mutateCapability(
-                          capability.id, capability.capabilityRevision, true,
-                          capability.metrics.attribution === 'shared',
-                        )}>恢复此项</button>
-                    )}
+                  );
+                })}
+                {maintenanceBlockReason && (
+                  <div className="agent-status__maintenance-enable">
+                    <p>{reasonLabel(maintenanceBlockReason)}。开启后模型仍只产生类型化提案；
+                      {model?.maintenanceRuntime?.applyMode === 'guarded-auto'
+                        ? `${maintenanceAutoScopeLabel(model.maintenanceRuntime.autoApplyScope)}`
+                          + '可由安全策略受控自动落库；世界书等高风险操作仍需人工审批。'
+                        : model?.maintenanceRuntime?.applyMode === 'manual-approval'
+                          ? '通过人工审批后可落库。'
+                          : '不写入业务真值。'}</p>
+                    <button type="button" disabled={pendingResource?.startsWith('maintenance-')}
+                      onClick={() => void enableMaintenance()}>
+                      {maintenanceBlockReason === 'maintenance-persisted-global-disabled'
+                        ? '开启后台维护' : '允许当前会话后台维护'}
+                    </button>
                   </div>
-                );
-              })}
-            </div>
-          ))}
+                )}
+              </div>
+            )}
+            {groups.map(([group, capabilities]) => (
+              <div className="agent-status__group" key={group}>
+                <h3>{group}</h3>
+                {capabilities.map((capability) => {
+                  const display = capabilityDisplayState(capability);
+                  const row = (
+                    <div className="agent-status__row" key={capability.id} data-state={capability.effectiveState}
+                      data-tone={display.tone}>
+                      <div className="agent-status__line">
+                        <strong>{LABELS[capability.id]}</strong>
+                        <span className="agent-status__state">{display.label}</span>
+                      </div>
+                      <div className="agent-status__summary">
+                        <span>{display.detail}</span>
+                        <span>权限：{capabilityPermissionLabel(
+                          capability,
+                          model?.maintenanceRuntime,
+                        )}</span>
+                      </div>
+                      <div className="agent-status__metrics">
+                        <span>调用 {capability.metrics.modelCalls}</span>
+                        <span>模型流程完成 {capability.metrics.successfulLeases}</span>
+                        <span>P95 {compactNumber(capability.metrics.p95LatencyMs)}ms</span>
+                        <span>Token {compactNumber(capability.metrics.inputTokens + capability.metrics.outputTokens)}</span>
+                        <span>费用 {compactNumber(capability.metrics.costMicrousd)}µ$</span>
+                        {capability.metrics.attribution === 'shared' && <span title="与同组能力复用同一模型循环">共享计量</span>}
+                      </div>
+                      {!capability.allowed && capability.recentReasonCodes[0] && (
+                        <span className="agent-status__reason" title={capability.recentReasonCodes[0]}>
+                          {resolveCapabilityStopSource(capability) === 'policy-quality'
+                            ? `随${LANE_LABELS[capability.rolloutLane]}一起暂停：${reasonLabel(capability.recentReasonCodes[0])}；不是本项单独异常。`
+                            : reasonLabel(capability.recentReasonCodes[0])}
+                        </span>
+                      )}
+                      {model?.allowedActions.canKill && resolveCapabilityStopSource(capability) === 'none'
+                        && capability.effectiveState !== 'killed' && (
+                        <button type="button" className="agent-status__capability-control"
+                          disabled={pendingLane === capability.rolloutLane}
+                          onClick={() => void mutateCapability(
+                            capability.id, capability.capabilityRevision, false,
+                            capability.metrics.attribution === 'shared',
+                          )}>停用此项</button>
+                      )}
+                      {resolveCapabilityStopSource(capability) === 'capability-quality' && (
+                        <small className="agent-status__reason">
+                          需先通过定向回放与质量恢复，不能直接清除熔断
+                        </small>
+                      )}
+                      {model?.allowedActions.canClearKill && capability.capabilityKilled
+                        && resolveCapabilityStopSource(capability) === 'capability-operator' && (
+                        <button type="button" className="agent-status__capability-control"
+                          disabled={pendingLane === capability.rolloutLane}
+                          onClick={() => void mutateCapability(
+                            capability.id, capability.capabilityRevision, true,
+                            capability.metrics.attribution === 'shared',
+                          )}>恢复此项</button>
+                      )}
+                    </div>
+                  );
+                  return capability.id === 'maintenance.branchIndex'
+                    ? <details key={capability.id}><summary>剧情弧维护兼容项 · 与剧情弧共用计量</summary>{row}</details>
+                    : row;
+                })}
+              </div>
+            ))}
+          </details>
           <p className="agent-status__privacy">
             常规状态仅显示摘要与计量，不显示对话或模型思考过程；完整 Learned Style 只在电脑本机审阅，手机与远端不会收到正文。
           </p>

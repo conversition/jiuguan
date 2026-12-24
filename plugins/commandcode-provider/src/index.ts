@@ -52,15 +52,17 @@ export async function apply(ctx: DshPluginCtx): Promise<void> {
     readConfigSources: () => sources,
     transport: createCommandCodeNodeTransport(),
   });
+  let configuredNow = isCommandCodeApiKey(initialCredential?.value);
   const resolveApiKey = async (): Promise<string | null> => {
     const credential = await ctx.credentials.resolve('COMMANDCODE_API_KEY');
+    configuredNow = isCommandCodeApiKey(credential?.value);
     return credential?.value ?? null;
   };
   const adapter = createCommandCodeProviderAdapter({
     runtime,
     runtimeConfig,
     resolveApiKey,
-    configured: isCommandCodeApiKey(initialCredential?.value),
+    configured: () => configuredNow,
   });
 
   // Covers apply/publication failures as well as normal unload. Registry disposal

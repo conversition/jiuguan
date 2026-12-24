@@ -27,6 +27,12 @@ import { createHash } from 'node:crypto';
 import { renameSync, writeFileSync } from 'node:fs';
 import type { CommitResult, PredecessorRef, SnapshotSource } from './state-store.ts';
 import { StateStore, StateVersionConflictError } from './state-store.ts';
+import { runSqliteTransaction } from './db.ts';
+import { fixed, isVisual, visualKey, visualValue, visualKeys, type VisualKey, type VisualRow } from '../../core/public/visual.ts';
+
+class AdmitAbortSignal {
+  constructor(readonly result: AdmitResult) {}
+}
 
 export type { PredecessorRef };
 
@@ -1035,9 +1041,9 @@ export class CharacterStore {
   // ── 注册表 ──
 
   /** 会话内人物清单（含别名） */
-  list(sessionKey: string): { characterId: string; name: string; kind: string; aliases: string[] }[] {
-    const rows = this.db.prepare('SELECT character_id, name, kind FROM character_registry WHERE session_key = ? ORDER BY character_id')
-      .all(sessionKey) as { character_id: string; name: string; kind: string }[];
+  list(sessionKey: string): { visualTraits?: string; characterId: string; name: string; kind: string; aliases: string[] }[] {
+    const rows = this.db.prepare('SELECT * FROM character_registry WHERE session_key = ? ORDER BY character_id')
+      .all(sessionKey) as { character_id: string; name: string; kind: string; active?: number; visual_traits?: string }[];
     const aliasRows = this.db.prepare('SELECT character_id, alias FROM character_alias WHERE session_key = ? ORDER BY id')
       .all(sessionKey) as { character_id: string; alias: string }[];
     const byId = new Map<string, string[]>();
@@ -1046,7 +1052,7 @@ export class CharacterStore {
       list.push(a.alias);
       byId.set(a.character_id, list);
     }
-    return rows.map((r) => ({ characterId: r.character_id, name: r.name, kind: r.kind, aliases: byId.get(r.character_id) ?? [] }));
+    return rows.filter(r => r.active !== 0).map((r) => ({ ...(r.visual_traits && {visualTraits:r.visual_traits}), characterId: r.character_id, name: r.name, kind: r.kind, aliases: byId.get(r.character_id) ?? [] }));
   }
 
   /** 代码分配稳定 ID（`char_001`…）：名称只是属性，不是主键或文件名 */
@@ -1084,8 +1090,8 @@ export class CharacterStore {
     }
     // 同名复用**仅在唯一命中时**成立；多命中说明存在同名人物 → 必须按 characterId 定位，
     // 不把新候选挂到"最近出现"或"第一个"同名人物上。
-    const sameName = this.db.prepare('SELECT character_id, kind FROM character_registry WHERE session_key = ? AND name = ? ORDER BY character_id')
-      .all(sessionKey, name) as { character_id: string; kind: string }[];
+    const sameName = this.db.prepare('SELECT * FROM character_registry WHERE session_key = ? AND name = ? ORDER BY character_id')
+      .all(sessionKey, name).filter(row=>row.active!==0) as { character_id: string; kind: string }[];
     if (input.reuseByName !== false && sameName.length === 1) {
       const existing = sameName[0];
       this.addAliases(sessionKey, existing.character_id, input.aliases ?? []);
@@ -1402,15 +1408,15 @@ export class CharacterStore {
       if (!m) continue;
       if (AMBIGUOUS_MENTION_RE.test(m)) { unresolved.push(m); continue; }
       const hits = new Map<string, { name: string; via: 'name' | 'alias' }>();
-      const nameRows = this.db.prepare('SELECT character_id, name FROM character_registry WHERE session_key = ? AND name = ?')
-        .all(sessionKey, m) as { character_id: string; name: string }[];
-      for (const r of nameRows) hits.set(r.character_id, { name: r.name, via: 'name' });
+      const nameRows = this.db.prepare('SELECT * FROM character_registry WHERE session_key = ? AND name = ?')
+        .all(sessionKey, m) as { character_id: string; name: string; active?: number }[];
+      for (const r of nameRows) if (r.active!==0) hits.set(r.character_id, { name: r.name, via: 'name' });
       const aliasRows = this.db.prepare(
-        `SELECT a.character_id AS character_id, r.name AS name FROM character_alias a
+        `SELECT r.* FROM character_alias a
          JOIN character_registry r ON r.session_key = a.session_key AND r.character_id = a.character_id
          WHERE a.session_key = ? AND a.alias = ?`,
-      ).all(sessionKey, m) as { character_id: string; name: string }[];
-      for (const r of aliasRows) if (!hits.has(r.character_id)) hits.set(r.character_id, { name: r.name, via: 'alias' });
+      ).all(sessionKey, m) as { character_id: string; name: string; active?:number }[];
+      for (const r of aliasRows) if (r.active!==0 && !hits.has(r.character_id)) hits.set(r.character_id, { name: r.name, via: 'alias' });
       if (hits.size === 1) {
         const [characterId, info] = [...hits.entries()][0];
         resolved.push({ mention: m, characterId, name: info.name, via: info.via });
@@ -1728,29 +1734,83 @@ export class CharacterStore {
    * 负责，两侧各管一段，不重复回滚同一件事。
    */
   poolRollbackTo(sessionKey: string, round: number): { rebuilt: number; unbound: number } {
-    let rebuilt = 0;
-    for (const row of this.db.prepare(
-      'SELECT mention_key, rounds_json, promoted_character_id FROM character_mention_pool WHERE session_key = ?',
-    ).all(sessionKey) as { mention_key: string; rounds_json: string; promoted_character_id: string | null }[]) {
-      if (row.promoted_character_id) continue;
-      const kept = parseJson<number[]>(row.rounds_json, []).filter((r) => r < round).sort((a, b) => a - b);
-      this.db.prepare('UPDATE character_mention_pool SET rounds_json = ?, last_round = ?, updated_at = ? WHERE session_key = ? AND mention_key = ?')
-        .run(JSON.stringify(kept), kept.length > 0 ? kept[kept.length - 1] : null, new Date().toISOString(), sessionKey, row.mention_key);
-      rebuilt++;
-    }
-    return { rebuilt, unbound: 0 };
+    return runSqliteTransaction(this.db, false, () => {
+      let rebuilt = 0;
+      const now = new Date().toISOString();
+      for (const row of this.db.prepare(
+        'SELECT mention_key, rounds_json, pending_json, promoted_character_id FROM character_mention_pool WHERE session_key = ?',
+      ).all(sessionKey) as { mention_key: string; rounds_json: string; pending_json: string; promoted_character_id: string | null }[]) {
+        if (row.promoted_character_id) continue;
+        const kept = parseJson<number[]>(row.rounds_json, []).filter((r) => r < round).sort((a, b) => a - b);
+        const pending = parseJson<Record<string, { v: unknown; r?: number; m?: number }>>(row.pending_json, {});
+        const keptPending: Record<string, { v: unknown; r?: number; m?: number }> = {};
+        for (const [k, entry] of Object.entries(pending)) {
+          if (typeof entry?.r !== 'number' || entry.r < round) keptPending[k] = entry;
+        }
+        this.db.prepare('UPDATE character_mention_pool SET rounds_json = ?, pending_json = ?, last_round = ?, updated_at = ? WHERE session_key = ? AND mention_key = ?')
+          .run(JSON.stringify(kept), JSON.stringify(keptPending), kept.length > 0 ? kept[kept.length - 1] : null, now, sessionKey, row.mention_key);
+        rebuilt++;
+      }
+      return { rebuilt, unbound: 0 };
+    });
   }
 
-  // ── 投影读取（只读） ──
+  // User overrides live in session_control, separate from the replayable story
+  // log. Unlocking reveals the latest underlying fact, including after rollback.
+  setVisualLock(sessionKey:string, characterId:string, field:VisualKey, value:string|null) {
+    if(!isVisual(field)||!this.list(sessionKey).some(c=>c.characterId===characterId)) throw new Error('invalid visual target');
+    const key='visual-lock:'+characterId+':'+field;
+    if(value===null) this.db.prepare('DELETE FROM session_control WHERE session_key=? AND control_key=?').run(sessionKey,key);
+    else {
+      if(!visualValue(value)||visualValue(value)!==value.trim())throw new Error('invalid visual value');
+      this.db.prepare(`INSERT INTO session_control(session_key,control_key,value,updated_at) VALUES(?,?,?,?)
+        ON CONFLICT(session_key,control_key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+        .run(sessionKey,key,value.trim(),new Date().toISOString());
+    }
+  }
 
-  /**
-   * 读取投影。**版本以权威 `state_snapshot.state_version` 为准**，不是 JSON 里的
-   * `entityVersion` 字段 —— 两者一旦不一致（例如回滚重建后），用 JSON 字段做 CAS 基线
-   * 就会永久性地把版本比较算错（线上实际出现过 `期望 5，实际 14` 的死循环拒绝）。
-   * 这里在读路径上做权威归一，历史库无需迁移即可自愈。
-   */
-  readProjection(sessionKey: string, characterId: string): CharacterProjection | null {
+  visualRows(sessionKey:string):VisualRow[] {
+    return this.list(sessionKey).map(({characterId,name,kind})=>{
+      const p=this.project(sessionKey,characterId);
+      const cells:VisualRow['cells']={};
+      const rounds:Partial<Record<VisualKey,number>>={};
+      for(const [field,fact] of Object.entries({...p.profile,...p.facts})){
+        const key=visualKey(field);
+        if(!key||!['confirmed','last-known'].includes(fact.status))continue;
+        const value=visualValue(fact.value);
+        const source=fact.sourceRefs?.[0]?.source??'message';
+        const round=fact.effectiveAt?.round??0;
+        const locked=source==='user' && fact.sourceRefs[0]?.recordId?.startsWith('visual-lock:');
+        if(value && (!cells[key] || locked || (!cells[key]?.locked && (round>(rounds[key]??0) || (round===rounds[key] && field===key))))){
+          cells[key]={value,source,locked:!!locked};
+          rounds[key]=round;
+        }
+      }
+      return {characterId,name,kind,cells};
+    });
+  }
+
+  /** 版本以权威 state_snapshot.state_version 为准，回滚后不能用旧 JSON entityVersion 做 CAS 基线。 */
+  readProjection(sessionKey: string, characterId: string, raw=false): CharacterProjection | null {
     const snap = this.store.read({ kind: 'character', key: characterId, sessionKey });
+    if(!raw){
+      const prefix='visual-lock:'+characterId+':';
+      const locks=this.db.prepare('SELECT control_key,value FROM session_control WHERE session_key=? AND substr(control_key,1,length(?))=?')
+        .all(sessionKey,prefix,prefix) as {control_key:string;value:string}[];
+      if(locks.length){
+        const p=this.project(sessionKey,characterId,true);
+        const merged={...p,profile:{...p.profile},facts:{...p.facts}};
+        for(const lock of locks){
+          const field=lock.control_key.slice(prefix.length);
+          if(!isVisual(field))continue;
+          for(const group of [merged.profile,merged.facts])
+            for(const alias of Object.keys(group))if(visualKey(alias)===field)delete group[alias];
+          merged[fixed(field)?'profile':'facts'][field]={value:lock.value,status:'confirmed',factKind:'correction',
+            effectiveAt:{},sourceRefs:[{source:'user',recordId:lock.control_key}]};
+        }
+        return merged;
+      }
+    }
     if (!snap.exists) return null;
     const p = snap.state as unknown as CharacterProjection;
     if (!p || p.characterId !== characterId) return null;
@@ -1763,11 +1823,11 @@ export class CharacterStore {
   }
 
   /** 投影（未初始化 → 透明空投影，但 exists=false 不冒充"已加载"） */
-  project(sessionKey: string, characterId: string): CharacterProjection {
+  project(sessionKey: string, characterId: string, raw=false): CharacterProjection {
     const reg = this.db.prepare('SELECT name FROM character_registry WHERE session_key = ? AND character_id = ?')
       .get(sessionKey, characterId) as { name: string } | undefined;
     const epoch = this.store.historyEpoch(sessionKey);
-    const p = this.readProjection(sessionKey, characterId);
+    const p = this.readProjection(sessionKey, characterId,raw);
     if (p) return { ...p, identity: { ...p.identity, aliases: this.aliasesOf(sessionKey, characterId) }, scope: { ...p.scope, historyEpoch: epoch } };
     const empty = emptyProjection(sessionKey, characterId, reg?.name ?? characterId, epoch);
     return { ...empty, identity: { ...empty.identity, aliases: this.aliasesOf(sessionKey, characterId) } };
@@ -2010,16 +2070,51 @@ export class CharacterStore {
    * 任何拒绝都返回**真实冲突**，不自动换最新版本覆盖，也不假成功。
    */
   admit(sessionKey: string, candidate: CharacterCandidate, ctx: AdmitContext): AdmitResult {
+    try {
+      return runSqliteTransaction(this.db, false, () => this.admitInTransaction(sessionKey, candidate, ctx));
+    } catch (error) {
+      if (error instanceof AdmitAbortSignal) return error.result;
+      throw error;
+    }
+  }
+
+  private admitInTransaction(sessionKey: string, candidate: CharacterCandidate, ctx: AdmitContext): AdmitResult {
     const base: AdmitResult = {
       ok: false, applied: [], recordedHistory: [], unresolved: [...(candidate.unresolved ?? [])],
       rejected: [], receipt: { operationId: ctx.operationId },
     };
+    const abortWith = (result: AdmitResult): never => {
+      throw new AdmitAbortSignal(result);
+    };
+
+    // 幂等预检：先查 operationId，避免重复创建人物或写入别名
+    const fp = this.fingerprint(candidate);
+    const prior = this.db.prepare(
+      'SELECT candidate_fingerprint, entity_version, character_id FROM character_fact_log WHERE operation_id = ? ORDER BY id DESC LIMIT 1',
+    ).get(ctx.operationId) as { candidate_fingerprint: string | null; entity_version: number; character_id: string } | undefined;
+    if (prior) {
+      if (prior.candidate_fingerprint && prior.candidate_fingerprint !== fp) {
+        return abortWith({
+          ...base,
+          characterId: prior.character_id,
+          error: { name: 'StateOperationIntentConflictError', message: `操作身份冲突：${ctx.operationId} 已绑定到另一项业务意图` },
+          receipt: { operationId: ctx.operationId },
+        });
+      }
+      const applied = (this.db.prepare('SELECT DISTINCT field FROM character_fact_log WHERE operation_id = ?')
+        .all(ctx.operationId) as { field: string }[]).map((r) => r.field);
+      return {
+        ...base, characterId: prior.character_id, ok: true, entityVersion: prior.entity_version, applied,
+        receipt: { operationId: ctx.operationId, entityVersion: prior.entity_version, deduped: true },
+      };
+    }
+
     // 1. 目标人物
     let characterId = candidate.characterId ?? '';
     if (!characterId && candidate.newEntity) {
-      if (!candidate.name) return { ...base, error: { name: 'InvalidCandidate', message: 'newEntity 候选必须提供 name' } };
+      if (!candidate.name) return abortWith({ ...base, error: { name: 'InvalidCandidate', message: 'newEntity 候选必须提供 name' } });
       if (!isPlausibleNpcIdentityName(candidate.name)) {
-        return { ...base, error: { name: 'InvalidCandidate', message: 'newEntity name 不是可建档的具名 NPC' } };
+        return abortWith({ ...base, error: { name: 'InvalidCandidate', message: 'newEntity name 不是可建档的具名 NPC' } });
       }
       // ID 由代码分配；创建操作幂等（同一 operationId 重试取得同一结果）
       const c = this.ensureCharacter(sessionKey, {
@@ -2038,49 +2133,26 @@ export class CharacterStore {
       if (r.resolved.length === 1) characterId = r.resolved[0].characterId;
       else {
         base.unresolved.push(candidate.mention ?? candidate.name ?? '(空)');
-        return { ...base, error: { name: 'UnresolvedCharacter', message: '无法唯一确定人物（不静默写入任意人物）' } };
+        return abortWith({ ...base, error: { name: 'UnresolvedCharacter', message: '无法唯一确定人物（不静默写入任意人物）' } });
       }
     }
     base.characterId = characterId;
     const reg = this.db.prepare('SELECT character_id, name FROM character_registry WHERE session_key = ? AND character_id = ?')
       .get(sessionKey, characterId) as { character_id: string; name: string } | undefined;
-    if (!reg) return { ...base, error: { name: 'UnknownCharacter', message: `人物 ${characterId} 不在本会话注册表中` } };
+    if (!reg) return abortWith({ ...base, error: { name: 'UnknownCharacter', message: `人物 ${characterId} 不在本会话注册表中` } });
 
     // 3. 允许集合
     if (ctx.allowedCharacterIds && !ctx.allowedCharacterIds.includes(characterId)) {
-      return { ...base, error: { name: 'CharacterNotAllowed', message: `人物 ${characterId} 不在本任务允许集合内` } };
+      return abortWith({ ...base, error: { name: 'CharacterNotAllowed', message: `人物 ${characterId} 不在本任务允许集合内` } });
     }
     if (candidate.aliases?.length) {
       this.addAliases(sessionKey, characterId, candidate.aliases.filter(isPlausibleNpcIdentityName));
     }
 
-    // 2. 幂等 / 业务指纹：
-    //   同 ID 同意图且已提交 → 返回原回执（历史回执可读，但不重新应用）
-    //   同 ID 不同意图 → 明确拒绝（不因"ID 撞了"就把新意图写成既成事实）
-    const fp = this.fingerprint(candidate);
-    const prior = this.db.prepare(
-      'SELECT candidate_fingerprint, entity_version FROM character_fact_log WHERE operation_id = ? ORDER BY id DESC LIMIT 1',
-    ).get(ctx.operationId) as { candidate_fingerprint: string | null; entity_version: number } | undefined;
-    if (prior) {
-      if (prior.candidate_fingerprint && prior.candidate_fingerprint !== fp) {
-        return {
-          ...base,
-          error: { name: 'StateOperationIntentConflictError', message: `操作身份冲突：${ctx.operationId} 已绑定到另一项业务意图` },
-          receipt: { operationId: ctx.operationId },
-        };
-      }
-      const applied = (this.db.prepare('SELECT DISTINCT field FROM character_fact_log WHERE operation_id = ?')
-        .all(ctx.operationId) as { field: string }[]).map((r) => r.field);
-      return {
-        ...base, ok: true, entityVersion: prior.entity_version, applied,
-        receipt: { operationId: ctx.operationId, entityVersion: prior.entity_version, deduped: true },
-      };
-    }
-
     // 2 & 4：幂等 + 前驱 + 代际由 StateStore 承担（先做一次廉价预检以返回真实冲突）
     const epochNow = this.store.historyEpoch(sessionKey);
     if (ctx.historyEpoch < epochNow) {
-      return { ...base, error: { name: 'StateEpochStaleError', message: `候选基于代际 ${ctx.historyEpoch}，当前代际 ${epochNow}（回滚后旧写入被拒绝）` } };
+      return abortWith({ ...base, error: { name: 'StateEpochStaleError', message: `候选基于代际 ${ctx.historyEpoch}，当前代际 ${epochNow}（回滚后旧写入被拒绝）` } });
     }
 
     // 1. 字段级 schema 校验
@@ -2100,11 +2172,15 @@ export class CharacterStore {
         base.rejected.push({ field, reason: `字段值超过 ${MAX_VALUE_BYTES} 字节上限` });
         continue;
       }
-      clean.push({ ...ch, field });
+      const key=visualKey(String(ch.field).trim());
+      if(key && (ch.value==null || typeof ch.value==='string' && !visualValue(ch.value)))continue;
+      if(key && typeof ch.value==='string' && (isVisual(field)||['穿着','服装','衣着','手持','伤势','神态'].includes(ch.field))){
+        clean.push({...ch,field:key,scope:fixed(key)?'profile':'fact',value:visualValue(ch.value)});
+      } else clean.push({ ...ch, field });
     }
 
     // 5/6：字段级事实类别 + 时间/场景语义
-    const cur = this.project(sessionKey, characterId);
+    const cur = this.project(sessionKey, characterId,true);
     const next: CharacterProjection = JSON.parse(JSON.stringify(cur)) as CharacterProjection;
     const userCorrection = ctx.sourceKind === 'user-correction';
     const relationshipLogRows: CharacterRelationship[] = [];
@@ -2116,6 +2192,8 @@ export class CharacterStore {
       const sourceRefs = ch.sourceRefs?.length ? ch.sourceRefs : (ctx.sourceRefs ?? []);
       const target = scope === 'profile' ? next.profile : next.facts;
       const prev = target[ch.field];
+      if(isVisual(ch.field) && fixed(ch.field) && !userCorrection && ctx.sourceKind!=='migration' &&
+        next.profile[ch.field]?.sourceRefs.some(r=>['card','lore','user'].includes(r.source)))continue;
 
       // 计划/假设/回忆/转述 永不冒充当前客观事实 → 只进历史
       if (!mayPromoteCurrent(kind)) {
@@ -2208,7 +2286,7 @@ export class CharacterStore {
     }
 
     if (base.applied.length === 0 && base.recordedHistory.length === 0) {
-      return { ...base, error: { name: 'EmptyCandidate', message: '候选没有任何可准入的字段或关系变更' } };
+      return abortWith({ ...base, error: { name: 'EmptyCandidate', message: '候选没有任何可准入的字段或关系变更' } });
     }
 
     // 7/8：短事务内复核 + 原子提交（复用 StateStore：幂等 / 乐观锁 / 代际 / 前驱）
@@ -2242,7 +2320,7 @@ export class CharacterStore {
       });
     } catch (e) {
       const err = e as Error;
-      return { ...base, ok: false, error: { name: err.name, message: err.message } };
+      return abortWith({ ...base, ok: false, error: { name: err.name, message: err.message } });
     }
 
     // 变更记录（有来源、可回放）
@@ -2313,16 +2391,20 @@ export class CharacterStore {
     const existing = this.db.prepare('SELECT id FROM memory_state WHERE entity_type = ? AND entity_id = ?')
       .get(entityType, p.characterId) as { id: number } | undefined;
     const name = p.identity.name || p.characterId;
+    let stateRowId: number;
     if (existing) {
       this.db.prepare('UPDATE memory_state SET name = ?, state_json = ?, updated_round = ?, last_access_ms = ? WHERE id = ?')
         .run(name, JSON.stringify(payload), round, Date.now(), existing.id);
+      stateRowId = existing.id;
     } else {
-      this.db.prepare(
+      const ins = this.db.prepare(
         'INSERT INTO memory_state (entity_type, entity_id, name, state_json, updated_round, last_access_ms) VALUES (?,?,?,?,?,?)',
       ).run(entityType, p.characterId, name, JSON.stringify(payload), round, Date.now());
+      stateRowId = Number(ins.lastInsertRowid);
     }
-    this.db.prepare('INSERT OR REPLACE INTO idx_entity (entity, category, row_id, weight) VALUES (?,?,?,?)')
-      .run(p.characterId, 'state', existing?.id ?? 0, 1.0);
+    this.db.prepare('DELETE FROM idx_entity WHERE entity = ? AND category = ?').run(p.characterId, 'state');
+    this.db.prepare('INSERT INTO idx_entity (entity, category, row_id, weight) VALUES (?,?,?,?)')
+      .run(p.characterId, 'state', stateRowId, 1.0);
   }
 
   // ── 投影重建 / 回滚（确定路径，不靠"取全库最新一条"） ──
@@ -2458,7 +2540,8 @@ export class CharacterStore {
       const ids = `${p.characterId}|${p.identity.name}${p.identity.aliases.length ? `(${p.identity.aliases.slice(0, 3).join('/')})` : ''}`;
       const parts: string[] = [`【${ids}】v${p.entityVersion}`];
       // 必须保留：关键身份（档案优先取少量稳定字段）
-      for (const f of Object.keys(p.profile).slice(0, 3)) parts.push(`档案.${f}=${fmt(p.profile[f].value)}(${p.profile[f].status})`);
+      for (const f of [...new Set([...Object.keys(p.profile).slice(0,3),...visualKeys.filter(k=>p.profile[k])])])
+        parts.push(`档案.${f}=${fmt(p.profile[f].value)}(${p.profile[f].status})`);
       // 与主角相关关系（不含派生副本）
       for (const r of p.relationships.filter((x) => !x.derived)) {
         parts.push(`关系 ${r.fromCharacterId}→${r.toCharacterId}:${r.type}(${r.perspective}/${r.status})`);
@@ -2468,7 +2551,8 @@ export class CharacterStore {
       const sceneHit = opts.sceneId ? factEntries.filter(([, v]) => v.sceneId === opts.sceneId) : [];
       const confirmed = factEntries.filter(([, v]) => v.status === 'confirmed');
       const pickedMap = new Map<string, CharacterFact>();
-      for (const [f, v] of [...sceneHit, ...confirmed]) if (!pickedMap.has(f)) pickedMap.set(f, v);
+      const locked=factEntries.filter(([,fact])=>fact.sourceRefs?.some(ref=>ref.source==='user' && ref.recordId.startsWith('visual-lock:')));
+      for (const [f, v] of [...locked, ...sceneHit, ...confirmed]) if (!pickedMap.has(f)) pickedMap.set(f, v);
       for (const [f, v] of factEntries) if (!pickedMap.has(f) && pickedMap.size < 6) pickedMap.set(f, v);
       const picked = [...pickedMap.entries()].slice(0, 6);
       for (const [f, v] of picked) {

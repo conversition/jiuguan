@@ -11,7 +11,7 @@ import { nsfwSceneRequestDigest, parseNsfwSceneRequestReceipt,
   type NsfwSceneRequestReceipt } from '../../../packages/session/public/nsfw-scene-request.ts';
 import { createServerBuiltinAgentSkillPack } from './builtin-source-pack.ts';
 import { createServerAgentSkillRuntime } from './composition.ts';
-import { createServerAgentSkillCompilerAuthorization, createServerAgentSkillCompilerSourceProofs } from './profile-admission-service.ts';
+import { createServerAgentSkillCompilerAuthorization, createServerAgentSkillCompilerSourceProofs } from './live-admission.ts';
 
 export const NSFW_SCENE_SKILL_HOST_VERSION = 'nsfw-scene-skill-host-v1' as const;
 const PROFILE = 'maintenance.nsfwScene';

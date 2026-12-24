@@ -40,11 +40,15 @@ export function resetSharedBundle(sessionId = ''): void {
 
 export type BundleFetcher = <T>(path: string) => Promise<T>;
 
-/** 拉取并缓存（同会话幂等；并发调用复用同一 in-flight） */
-export async function loadSharedBundle(sessionId: string, fetcher: BundleFetcher): Promise<SharedScriptBundle> {
+/** 拉取并缓存（同会话幂等；传入 force=true 时强制重新拉取，供逐卡信任策略变更后刷新） */
+export async function loadSharedBundle(
+  sessionId: string,
+  fetcher: BundleFetcher,
+  opts?: { force?: boolean },
+): Promise<SharedScriptBundle> {
   if (!sessionId) return EMPTY_BUNDLE;
-  if (currentSession === sessionId && current.manifestHash) return current;
-  if (currentSession !== sessionId) {
+  if (!opts?.force && currentSession === sessionId && current.manifestHash) return current;
+  if (currentSession !== sessionId || opts?.force) {
     requestGeneration += 1;
     currentSession = sessionId;
     current = EMPTY_BUNDLE;

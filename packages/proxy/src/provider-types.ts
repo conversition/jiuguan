@@ -37,6 +37,7 @@ export interface ProviderCallContext {
   signal?: AbortSignal;
   /** 宿主签发的传输尝试硬上限；Provider 适配器不得提高或忽略。 */
   maxTransportAttempts?: number;
+  transportTimeoutMs?: number;
   /** Internal host fence; removed before an adapter receives this context. */
   beforeAdapterDispatch?: () => void;
 }

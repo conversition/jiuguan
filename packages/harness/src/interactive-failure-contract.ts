@@ -85,6 +85,7 @@ const CATEGORY_CODES: Readonly<Record<Exclude<InteractiveFailureCategory, 'unkno
         'interactive-agent-request-exceeds-provider-context',
         'interactive-provider-context-insufficient',
         'interactive-final-reserve-insufficient',
+        'interactive-prelude-wall-reserve-reached',
         ...[
             'step',
             'model-call',

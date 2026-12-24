@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   admissionLimitsFromBudgetProfile,
   agentToolSetDigest,
@@ -19,13 +18,9 @@ import {
 } from './maintenance-failure-contract.ts';
 import { AdmissionTicketBroker } from './agent-admission-broker.ts';
 import {
-  consumeAgentLoopModelAdmissionScope, type AgentLoopModelAdmissionScope,
-} from './agent-loop-model-invocation-permit.ts';
-import {
   AdmittedModelGateway,
   type AdmittedModelLeaseOutcome,
   type AdmittedModelLeaseSnapshot,
-  type AdmittedModelLeaseAudit,
 } from './admitted-model-gateway.ts';
 import {
   maintenanceHarnessContent,
@@ -940,8 +935,6 @@ export interface AdmittedMaintenanceModelOptions {
   readonly evidenceDigests: readonly string[];
   readonly noveltyDigest: string;
   readonly fullSkillSnapshots?: readonly SkillAdmissionSnapshot[];
-  /** One-use host capability for an already reserved AL MODEL invocation, not Manager ownership. */
-  readonly agentLoopInvocation?: AgentLoopModelAdmissionScope;
   readonly nowMs?: () => number;
   /** Test seam; production uses one short bounded delay before the sole transient retry. */
   readonly transientRetryDelayMs?: number;
@@ -955,43 +948,6 @@ export interface AdmittedMaintenanceModelHandle {
   readonly quotaWindowSequence?: number;
   snapshot(): AdmittedModelLeaseSnapshot;
   finish(outcome?: AdmittedModelLeaseOutcome): void;
-  /** Exclusive, fresh, single-call consumer; this grants no permission beyond the existing lease. */
-  claimAgentLoopConsumer(): AdmittedMaintenanceAgentLoopConsumer;
-}
-
-export interface AdmittedMaintenanceAgentLoopConsumer {
-  readonly binding: AdmittedMaintenanceAgentLoopBinding;
-  readonly model: HarnessModel;
-  snapshot(): AdmittedModelLeaseSnapshot;
-  finish(outcome?: AdmittedModelLeaseOutcome): void;
-  receipt(): AdmittedModelLeaseAudit | null;
-}
-
-/** Issued from the original admitted closure, not supplied by an AL caller or Provider. */
-export interface AdmittedMaintenanceAgentLoopBinding {
-  readonly runId: string;
-  readonly parentRunId: string;
-  readonly sessionId: string;
-  readonly sourceRevision: string;
-  readonly lane: string;
-  readonly taskKind: AgentTaskKind;
-  readonly policyVersion: string;
-  readonly modelId: string;
-  readonly contentMode: AgentContentMode;
-  readonly budgetProfileDigest: string;
-  readonly toolSetDigest: string;
-  readonly leaseIdDigest: string;
-  readonly jobAttempt: number;
-  readonly jobMode: PublicMaintenanceJob['mode'];
-  readonly jobTrigger: PublicMaintenanceJob['trigger'];
-  readonly jobCreatedAt: string;
-  readonly agentLoopInvocationId?: string;
-  readonly agentLoopTaskId?: string;
-  readonly agentLoopAttemptId?: string;
-  readonly agentLoopExpectedTaskRevision?: number;
-  readonly agentLoopOwnerId?: string;
-  readonly agentLoopEnvelopeDigest?: string;
-  readonly agentLoopDeadlineMs?: number;
 }
 
 function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
@@ -1026,10 +982,6 @@ export function createAdmittedMaintenanceModel(
   const task = TASK_BINDING[job.taskKind];
   const budgetProfile = normalizeAgentBudgetProfile(options.budgetProfile);
   if (budgetProfile.lane !== task.budgetLane) throw new Error('maintenance-budget-lane-mismatch');
-  const hasAgentLoopInvocation = 'agentLoopInvocation' in options;
-  if (hasAgentLoopInvocation && (job.taskKind !== 'rolling_summary' || budgetProfile.maxModelCalls !== 1)) {
-    throw new Error('maintenance-agent-loop-invocation-invalid');
-  }
   if (job.taskKind === 'branch_index') {
     if (options.proposalContext === undefined) {
       throw new Error('maintenance-arc-proposal-context-required');
@@ -1079,19 +1031,6 @@ export function createAdmittedMaintenanceModel(
   const tools = toolSurface.tools.map((tool) => Object.freeze(structuredClone(tool)));
   const nowMs = options.nowMs ?? Date.now;
   const issuedAt = nowMs();
-  if (hasAgentLoopInvocation && (!Number.isSafeInteger(issuedAt)
-    || !Number.isSafeInteger(issuedAt + budgetProfile.maxWallMs))) {
-    throw new Error('maintenance-agent-loop-invocation-invalid');
-  }
-  // Consume only after the original job/context/profile validation. A copied scope, explicit
-  // undefined, or a second factory (even with another Broker) must never open another lease.
-  const invocation = hasAgentLoopInvocation ? consumeAgentLoopModelAdmissionScope(options.agentLoopInvocation) : null;
-  if (hasAgentLoopInvocation && (!invocation || invocation.taskId !== `agentloop.maintenance.${job.runId}`
-    || !/^sha256:[a-f0-9]{64}$/u.test(invocation.invocationId)
-    || !Number.isSafeInteger(invocation.deadlineMs) || invocation.deadlineMs <= issuedAt
-    || invocation.deadlineMs > issuedAt + budgetProfile.maxWallMs)) {
-    throw new Error('maintenance-agent-loop-invocation-invalid');
-  }
   const ticket = options.broker.issue({
     runId: job.runId,
     parentRunId: job.parentRunId ?? job.runId,
@@ -1109,11 +1048,11 @@ export function createAdmittedMaintenanceModel(
     noveltyDigest: options.noveltyDigest,
     expectedBenefit: task.expectedBenefit,
     limits: admissionLimitsFromBudgetProfile(budgetProfile),
-    deadlineMs: invocation ? invocation.deadlineMs : issuedAt + budgetProfile.maxWallMs,
+    deadlineMs: issuedAt + budgetProfile.maxWallMs,
     allowedTools: toolNames(tools),
     fullSkillSnapshots: options.fullSkillSnapshots ?? [],
     cooldownKey: `maintenance:${job.sessionId}:${job.taskKind}`,
-    idempotencyKey: invocation ? `admit:al-model:${invocation.invocationId}` : `admit:${job.runId}:${job.taskKind}`,
+    idempotencyKey: `admit:${job.runId}:${job.taskKind}`,
     fallback: 'defer-maintenance',
   });
   const lease = options.gateway.open({
@@ -1135,19 +1074,6 @@ export function createAdmittedMaintenanceModel(
     modelId: options.modelId,
     tools,
   });
-  const agentLoopBinding: AdmittedMaintenanceAgentLoopBinding = Object.freeze({
-    runId: ticket.runId, parentRunId: ticket.parentRunId, sessionId: ticket.sessionId,
-    sourceRevision: ticket.sourceRevision, lane: ticket.lane, taskKind: ticket.taskKind,
-    policyVersion: ticket.policyVersion, modelId: ticket.modelId, contentMode: ticket.mode,
-    budgetProfileDigest: ticket.budgetProfileDigest, toolSetDigest: ticket.toolSetDigest,
-    leaseIdDigest: `sha256:${createHash('sha256').update(ticket.ticketId, 'utf8').digest('hex')}`,
-    jobAttempt: job.attempt, jobMode: job.mode, jobTrigger: job.trigger, jobCreatedAt: job.createdAt,
-    ...(invocation ? { agentLoopInvocationId: invocation.invocationId, agentLoopTaskId: invocation.taskId,
-      agentLoopAttemptId: invocation.attemptId, agentLoopExpectedTaskRevision: invocation.expectedTaskRevision,
-      agentLoopOwnerId: invocation.ownerId, agentLoopEnvelopeDigest: invocation.envelopeDigest,
-      agentLoopDeadlineMs: invocation.deadlineMs } : {}),
-  });
-  let consumer: 'fresh' | 'legacy' | 'agent-loop' = 'fresh';
   const complete = async (input: Parameters<HarnessModel['complete']>[0], maxAttempts: number) => {
       const firstSnapshot = lease.snapshot();
       const retryDelayMs = options.transientRetryDelayMs ?? 750;
@@ -1181,8 +1107,6 @@ export function createAdmittedMaintenanceModel(
   const model: HarnessModel = Object.freeze({
     name: options.modelId,
     async complete(input: Parameters<HarnessModel['complete']>[0]) {
-      if (consumer === 'agent-loop') throw new Error('maintenance-model-consumer-conflict');
-      consumer = 'legacy';
       return await complete(input, MAINTENANCE_PROVIDER_RETRY_POLICY.maxAttempts);
     },
   });
@@ -1198,27 +1122,5 @@ export function createAdmittedMaintenanceModel(
       : {}),
     snapshot: () => lease.snapshot(),
     finish: (outcome: AdmittedModelLeaseOutcome = 'completed') => lease.finish(outcome),
-    claimAgentLoopConsumer(): AdmittedMaintenanceAgentLoopConsumer {
-      const current = lease.snapshot();
-      if (consumer !== 'fresh' || current.status !== 'open' || current.modelCallsUsed !== 0
-        || budgetProfile.maxModelCalls !== 1 || current.modelCallsRemaining !== 1) {
-        throw new Error('maintenance-model-consumer-conflict');
-      }
-      consumer = 'agent-loop';
-      let used = false;
-      return Object.freeze({
-        binding: agentLoopBinding,
-        model: Object.freeze({ name: options.modelId,
-          async complete(input: Parameters<HarnessModel['complete']>[0]) {
-            if (used) throw new Error('maintenance-model-consumer-already-used');
-            used = true;
-            return await complete(input, 1);
-          },
-        }),
-        snapshot: () => lease.snapshot(),
-        finish: (outcome: AdmittedModelLeaseOutcome = 'completed') => lease.finish(outcome),
-        receipt: () => lease.closedAudit(),
-      });
-    },
   });
 }

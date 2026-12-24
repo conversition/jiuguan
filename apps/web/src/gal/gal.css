@@ -129,3 +129,9 @@
   width: 100%; border: none; border-radius: 12px; background: #10141c;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35); display: block;
 }
+.gal-asset-miss {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 6px 10px; border: 1px dashed rgba(255, 184, 77, 0.55); border-radius: 8px;
+  background: rgba(15, 23, 42, 0.78); color: #ffd78c; font-size: 11px;
+  max-width: 90%; word-break: break-all; margin: 8px auto;
+}

@@ -99,9 +99,46 @@ export const INTERFACE_RULES: IfaceRule[] = [
     deactivatedAtSource: '重复变量后台的来源由脚本执行清单停用',
   },
   { kind: 'rpc', name: 'asset.resolve', mode: 'bridge', layer: 'protocol-adapter', reason: '资产索引查询 + 本地代理 URL（FE-03 统一加载链）' },
+  { kind: 'rpc', name: 'assets.loadPage', mode: 'bridge', layer: 'protocol-adapter', reason: '代理加载外部 HTML 页并重写相对资源引用（用于 $(sel).load(url) 等内嵌页加载）' },
   {
     kind: 'rpc', name: 'message.cancel', mode: 'bridge', layer: 'common-core',
     reason: '显式中止进行中的主对话回合（复用既有 /turn/abort + 落库定局）；**只对声明可取消的任务生效**',
+  },
+  {
+    kind: 'rpc', name: 'message.addOne', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '受逐卡信任授权与长度审计保护的兼容性消息追加（仅当 allowOptionalPlugins 或 allowStExtensions 启用时允许落库）',
+  },
+  {
+    kind: 'rpc', name: 'macros.save', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '保存 SillyTavern 宏表到会话 globals.__st_macros__ 命名空间',
+  },
+  {
+    kind: 'rpc', name: 'slash.execute', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '受控 STscript 斜杠命令子集执行（白名单外 fail-closed）',
+  },
+  {
+    kind: 'rpc', name: 'ext.getSettings', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '读取受限 ST 前端扩展的 extensionSettings',
+  },
+  {
+    kind: 'rpc', name: 'ext.saveSettings', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '保存受限 ST 前端扩展的 extensionSettings（需 allowStExtensions）',
+  },
+  {
+    kind: 'rpc', name: 'chat.get', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '读取兼容楼层消息与第 0 楼 alternate_greetings 分支状态（getChatMessages）',
+  },
+  {
+    kind: 'rpc', name: 'chat.set', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '切换第 0 楼开局 swipe_id 或按授权修改楼层内容（setChatMessages）',
+  },
+  {
+    kind: 'rpc', name: 'chat.create', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '按授权创建兼容楼层消息（createChatMessages）',
+  },
+  {
+    kind: 'rpc', name: 'chat.delete', mode: 'bridge', layer: 'protocol-adapter',
+    reason: '按授权删除兼容楼层消息（deleteChatMessages）',
   },
 
   // ═══ host-api：注册在 __jgHostApi / getSTFn 的按名能力 ═══

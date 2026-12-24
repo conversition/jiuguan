@@ -21,6 +21,7 @@ import {
 } from '../../../packages/client-runtime/src/index.ts';
 import { WEB_CLIENT_PROFILE } from './clientProfile.ts';
 import { nativeResultResponse, requirePlatformBridge } from './platformBridge.ts';
+import { isLocalDirectorSourceRefusal } from './directorRequest.ts';
 
 export type WebAuthState =
   | { phase: 'unknown' }
@@ -274,7 +275,7 @@ export class WebAuthClient {
         ...(internal ? { credentials: 'include' as const } : {}),
       });
     if (internal && (response.status === 401 || response.status === 403 || response.status === 429)) {
-      await this.#recordFailure(response);
+      await this.#recordFailure(response, url?.pathname ?? '');
     }
     return response;
   }
@@ -349,10 +350,13 @@ export class WebAuthClient {
     return nativeResultResponse(result);
   }
 
-  async #recordFailure(response: Response): Promise<void> {
+  async #recordFailure(response: Response, pathname: string): Promise<void> {
     const status = response.status as 401 | 403 | 429;
     let payload: unknown = null;
     try { payload = await response.clone().json(); } catch { /* 公开错误可能无 JSON */ }
+    // Preserve the 403 response for the feature to handle. Only these explicit
+    // business refusals are local; real authentication/scope/CSRF failures still broadcast.
+    if (isLocalDirectorSourceRefusal(pathname, status, payload)) return;
     const failure: WebAuthFailure = {
       status,
       ...publicError(payload, status),

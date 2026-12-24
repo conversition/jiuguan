@@ -20,15 +20,34 @@ function GalAssetImage({
   className: string;
 }) {
   const [url, setUrl] = useState<string | null>(null);
+  const [miss, setMiss] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+  useEffect(() => {
+    const onAssetsUpdated = () => setReloadTick((n) => n + 1);
+    window.addEventListener('jg-assets-updated', onAssetsUpdated);
+    return () => window.removeEventListener('jg-assets-updated', onAssetsUpdated);
+  }, []);
   useEffect(() => {
     let alive = true;
     setUrl(null);
+    setMiss(false);
     void resolveNamedAsset(kind, name).then((result) => {
-      if (alive && result.status === 'ok') setUrl(result.url);
+      if (!alive) return;
+      if (result.status === 'ok') setUrl(result.url);
+      else setMiss(true);
     });
     return () => { alive = false; };
-  }, [kind, name]);
-  return url ? <img className={className} src={url} alt="" draggable={false} /> : null;
+  }, [kind, name, reloadTick]);
+  if (url && !miss) {
+    return <img className={className} src={url} alt="" draggable={false} onError={() => setMiss(true)} />;
+  }
+  if (!miss) return null;
+  const label = kind === 'bg' ? '背景缺失' : kind === 'cg' ? 'CG缺失' : '立绘缺失';
+  return (
+    <div className="gal-asset-miss" data-kind={kind} title={`${label}: ${name}（可在控制台「资产/GLA」扫码预载或重抓）`}>
+      {label}: {name}
+    </div>
+  );
 }
 
 export function GalLayers({ visual }: { visual: GalVisual }) {

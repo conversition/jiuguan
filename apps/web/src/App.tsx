@@ -1,7 +1,9 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { authFetch, eventUrl } from './authClient.ts';
 import { MemoryConsole } from './MemoryConsole.tsx';
 import { ProviderPanel } from './ProviderPanel.tsx';
+import { AgentProviderRoutingControl } from './AgentProviderRoutingControl.tsx';
+import { WorldbookQuickSettings } from './WorldbookQuickSettings.tsx';
 import { AssetsPanel } from './AssetsPanel.tsx';
 import { PluginsPanel } from './PluginsPanel.tsx';
 import { DshWidgetLoader } from './DshWidgetLoader.tsx';
@@ -9,7 +11,6 @@ import { SessionSetup } from './SessionSetup.tsx';
 import { EditorPanel } from './EditorPanel.tsx';
 import { responseJson, revisionHeaders } from './revisionApi.ts';
 import { SkillsPanel } from './SkillsPanel.tsx';
-import { PromotionPanel } from './PromotionPanel.tsx';
 import { QualityPanel } from './QualityPanel.tsx';
 import { MarkdownMessage, StreamText } from './MarkdownMessage.tsx';
 import { HtmlMessage, splitGalSegments } from './HtmlMessage.tsx';
@@ -19,10 +20,20 @@ import { resolveIfacePolicy, buildStubReturner } from './compat/interfacePolicy.
 import { planMessageView, recordMessageView, unrecordMessageView, installMessageViewProbe, type MessageViewContext } from './messageView.ts';
 import { SessionHost } from './compat/SessionHost.tsx';
 import { planSessionHost } from './compat/sessionHost.ts';
+import { BypassGenerateBudget } from './compat/bypassBudget.ts';
+import { StExtensionHost } from './compat/StExtensionHost.tsx';
+import type { ClientStExtensionBundle } from './compat/stExtensionApi.ts';
 import { getSharedBundle, subscribeSharedBundle } from './compat/bundleStore.ts';
 import { subscribeSharedStatus, getLastSharedStatus } from './compat/sharedRuntime.ts';
 import { SurfaceHost } from './compat/SurfaceHost.tsx';
 import { TestPanel, installTestPanelProbe, type TestPanelResult } from './compat/TestPanel.tsx';
+import {
+  AssetPreloadPrompt,
+  buildAssetPreloadSkipKey,
+  shouldPromptPreloadForScan,
+  type AssetPreloadPromptTarget,
+  type CardAssetScanSummary,
+} from './components/AssetPreloadPrompt.tsx';
 import {
   registerSurface, openSurface, closeSurface, destroySurface, destroySurfacesForRun, listSurfaces, subscribeSurfaces,
   type PanelDeclaration,
@@ -46,36 +57,60 @@ import { setGalRuntime } from './gal/rt.ts';
 import type { GalRuntime } from './gal/rt.ts';
 import { applyDisplayRules } from '../../../packages/core/src/regex.ts';
 import type { RegexRule } from '../../../packages/core/src/regex.ts';
+import type { PresetBodyRules } from '../../../packages/core/public/preset-body-rules.ts';
+import { BodyRuleMenu } from './BodyRuleMenu.tsx';
 import type { AssetKind } from '../../../packages/assets/src/asset-types.ts';
 import type { ClientStorageNamespace } from '../../../packages/client-runtime/src/index.ts';
-import { resolveNamedAsset } from './assetCapabilities.ts';
+import { resolveNamedAsset, prepareAssetCapabilities } from './assetCapabilities.ts';
+import { resolveRelativeRefs, planResourceRewrite } from './compat/resourceLoader.ts';
 import { useMessageRefs, toMessageKey } from './hooks/useMessageRefs.ts';
 import { useScrollToMessage } from './hooks/useScrollToMessage.ts';
 import { useScrollSpy } from './hooks/useScrollSpy.ts';
 import { useAutoScrollToMessage } from './hooks/useAutoScrollToMessage.ts';
 import { MessageRuler } from './components/MessageRuler.tsx';
+import { BackstageDrawer } from './BackstageDrawer.tsx';
 import { StoryIndexPanel } from './components/StoryIndexPanel.tsx';
+import { WorldEchoBar, type WorldEcho } from './components/WorldEchoBar.tsx';
+import type { StoryBranchDetail, StoryIndexClue, DirectorCue } from './components/StoryIndexPanel.tsx';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { WEB_CLIENT_PROFILE } from './clientProfile.ts';
 import { logger } from './lib/logger.ts';
 import { DirectorModal } from './DirectorModal.tsx';
+import type { ScriptReading } from './ScreenplayView.tsx';
+import type { ProductionTarget } from './productionNavigation.ts';
+import { canManageMedia } from './AssetDrawer.tsx';
+import './screenplay.css';
 import { CreativeDirectorModal } from './CreativeDirectorModal.tsx';
+import { CreativeTaskDock } from './CreativeTaskDock.tsx';
+import { ArtActions, ArtPartition, BodyIllustration, ComfyDock, useBodyArt } from './ComfyArt.tsx';
+import { sessionArtUrl } from './artClient.ts';
+import type { ArtRecord } from '../../../packages/core/public/art.ts';
+import { CharacterLearningModal } from './CharacterLearningModal.tsx';
+import type { TtsBackend } from './voiceClient.ts';
+import { VoiceWorkshopModal } from './VoiceWorkshopModal.tsx';
+import { VoiceAutoPlayer } from './VoiceAutoPlayer.tsx';
+import { VoiceRuntimeControl } from './VoiceRuntimeControl.tsx';
 import { useTextSelectionDirector } from './hooks/useTextSelectionDirector.ts';
 import type { TextSelection } from './hooks/useTextSelectionDirector.ts';
+import type { ScreenplayLink } from './background-creation-client.ts';
 import {
   GenerationOperationGate,
   createClientRunId,
   elapsedGenerationSeconds,
   type GenerationLease,
 } from './generationClock.ts';
-import { mergeMessageHistory, nextOptimisticRound, parseHistoryPayload } from './messageHistory.ts';
+import { mergeMessageHistory, nextOptimisticRound, parseHistoryPayload, type ServerHistoryMessage } from './messageHistory.ts';
 import { useMobileDrawer } from './hooks/useMobileDrawer.ts';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { setGenerationActivity, touchGenerationActivity } from './generationActivity.ts';
 import { clearComposerDraft, readComposerDraft, writeComposerDraft } from './draftRecovery.ts';
 import { isTurnProgress, readTurnProgressEvent, turnProgressLabel, type TurnProgress } from './turnProgress.ts';
 import { fetchWithInactivityTimeout, NetworkInactivityTimeoutError } from './activityTimeout.ts';
-import { AgentStatusPanel } from './AgentStatusPanel.tsx';
+import { AgentStatusPanel, SessionOverview, useRuntimeOverview } from './AgentStatusPanel.tsx';
+
+// The reading controls must stay styled and usable even if the studio chunk fails.
+const ScreenplayView = React.lazy(() => import('./ScreenplayView.tsx').then(m => ({ default: m.ScreenplayView })));
+const SessionPackDialog = React.lazy(() => import('./SessionPackDialog.tsx'));
 
 /**
  * 回合传输空闲窗口：只衡量“多久没有收到 SSE 字节/成功状态轮询”，不是回合总时长。
@@ -106,7 +141,6 @@ const TEST_PANEL_ENABLED = typeof window !== 'undefined'
   && new URLSearchParams(window.location.search).get('jgTestPanel') === '1';
 const TEST_PANEL_ID = 'std-test-panel';
 
-interface Card { id: string; name: string }
 interface SessionInfo {
   id: string;
   name: string;
@@ -150,6 +184,7 @@ interface TurnState {
     saturated: TurnBarKey[];
   } | null;
   event_type: string;
+  worldEcho?: WorldEcho;
   nsfw_lock: { locked: boolean; round: number };
   round: number;
   protagonist?: {
@@ -170,6 +205,26 @@ interface TurnStatePayload {
   state: TurnState | null;
   generation?: GenerationState;
   progress?: TurnProgress;
+  postTurnExtract?: { round: number; status: 'pending' | 'complete' | 'unavailable' };
+  /** 上一轮生成过程中采用的降级路径。 */
+  degradations?: string[];
+}
+
+/** 降级原因 → 用户能直接理解的一句话（不代替用户做决定，只把事实说清楚）。 */
+const DEGRADATION_LABELS: Record<string, string> = {
+  'skill-rewrite-skipped': 'Skill 改写',
+  'critic-repair-skipped': '质量复核修复',
+};
+
+function degradationNotice(degradations: readonly string[] | undefined): string {
+  if (!degradations || degradations.length === 0) return '';
+  const budgetReasons = degradations.filter((item) => item !== 'worldbook-filtered');
+  const worldbookNotice = degradations.includes('worldbook-filtered')
+    ? '本轮正文已提交。上游过滤的世界书批次已从本轮上下文排除，原文保留。' : '';
+  if (!budgetReasons.length) return worldbookNotice;
+  const names = budgetReasons.map((item) => DEGRADATION_LABELS[item] ?? item).join('、');
+  return `${worldbookNotice}本轮正文已提交，但预算已用于正文，跳过了「${names}」。`
+    + '如果不满意，可以调高预算后重新生成本轮，或先减少上下文再试。';
 }
 
 /**
@@ -190,6 +245,18 @@ function sseFailureCode(event: Record<string, unknown>): string | undefined {
 function sseFailureMessage(event: Record<string, unknown>, fallback: string): string {
   switch (sseFailureCode(event)) {
     case 'provider_failed': return '模型服务调用失败，请稍后重试';
+    case 'provider_timeout': return '模型服务调用超时，本轮未提交；上游是否已处理或计费尚不确定';
+    case 'provider_stream_empty_terminal': return '上游已结束请求，未返回正文或回合数据，本轮未保存';
+    case 'turn_operation_usage_exceeded': return '上游报告的用量超过本轮预留额度，本轮未提交。若已保存候选正文，可在对话上方查看';
+    case 'provider_rate_limited': return '模型服务限制了请求频率或额度，本轮未提交。请检查服务额度或稍后重试';
+    case 'deepseek_rmb_budget_exhausted': return 'DeepSeek 本轮预算不足，继续调用可能超过配置的费用上限；已暂停调用';
+    case 'deepseek_rmb_reconciliation_required': return 'DeepSeek 本轮存在尚未确认的调用用量，已保留费用额度并暂停后续调用';
+    case 'provider_upstream_unavailable': return '模型上游服务暂不可用，本轮未提交。请检查服务状态后重试';
+    case 'provider_request_invalid': return '模型服务拒绝了请求，本轮未提交。请检查模型名称、访问权限及请求参数';
+    case 'learning_event_identity_conflict': return '本地学习记录冲突，回合写入已回滚。请在「正文判断」中查看能否恢复候选';
+    case 'provider_content_policy_rejected': return '上游因内容政策结束了本轮请求，本轮未提交。可检查本轮输入和上下文后再继续';
+    case 'provider_route_not_found': return '模型服务返回 HTTP 404，本轮未提交。请检查 API 地址、模型名称及该模型是否仍可用';
+    case 'provider_authentication_failed': return '模型服务认证失败，本轮未提交。请检查 Provider 凭据';
     case 'provider_not_configured': return '模型服务尚未配置，请在电脑端检查 Provider 设置';
     case 'provider_unavailable': return '当前模型 Provider 不可用，请检查内置插件是否启用';
     case 'provider_capability_unavailable': return '当前模型 Provider 不支持本次请求';
@@ -197,9 +264,33 @@ function sseFailureMessage(event: Record<string, unknown>, fallback: string): st
     case 'provider_interrupted': return '模型服务调用被中断，请重试';
     case 'execution_lease_lost': return '生成任务执行权已失效，请重试';
     case 'skill_context_conflict': return '完整 Skill 与必需上下文超出模型容量，请调整上下文配置';
+    case 'full_context_window_insufficient': return '所选完整内容超出本地输入预算，正文请求尚未发送';
+    case 'full_context_source_stale': return '生成期间所选内容或模型配置发生变化，本轮未提交，请重试';
+    case 'full_context_modality_unsupported': return '完整原文模式暂不支持本次非文本附件，本轮未提交';
+    case 'full_context_source_selection_failed': return '无法完整读取本轮所选内容，本轮未提交，请检查数据来源后重试';
+    case 'worldbook_preparation_incomplete': return '世界书预处理未完成，正文尚未开始生成，本轮未提交。请检查辅助模型状态和预处理时间预算后重试';
+    case 'worldbook_context_review_required': return '当前角色上下文包含学生或未成年人设。请将本条输入改为非性化叙事后再发送';
+    case 'worldbook_preparation_rate_limited': return '世界书预处理模型服务限流（HTTP 429），本轮未提交，已处理条目可继续使用';
+    case 'worldbook_preparation_reconciliation_pending': return '世界书预处理有一次调用待核对，当前任务已暂停，正文尚未开始生成';
+    case 'worldbook_preparation_output_length': return '世界书预处理输出被截断，当前预算不足以继续拆批或单条仍被截断，本轮未提交';
+    case 'worldbook_preparation_lane_closed': return '本轮需要新的世界书预处理，但交互 Agent 通道已暂停。正文尚未开始生成。请在 Agent 状态中查看暂停原因';
+    case 'worldbook_preparation_provider_503': return '世界书预处理的上游模型服务返回 HTTP 503，正文请求尚未发送，本轮未提交。请检查服务状态后重试';
+    case 'model_profile_invalid': return '当前模型的窗口/输出配置不合法，本轮未提交。请核对该模型的上下文窗口与最大输出设置';
+    case 'context_capsule_invalid': return '上下文整理结果未通过校验，正文尚未开始生成。原样重试不会改变结果，请检查本轮内容长度与模型能力';
+    case 'context_capsule_budget_exceeded': return '上下文整理结果超出本轮预算，正文尚未开始生成。请减少本轮上下文（关闭部分世界书或预设块），或换窗口更大的模型';
+    case 'context_compiler_repair_exhausted': return '上下文整理连续多轮都压不到目标额度，已停止重试，正文未生成。请减少本轮上下文（关闭部分世界书或预设块）或换窗口更大的模型';
+    case 'context_compiler_repair_no_progress': return '上下文整理连续两轮得到相同结果，已停止重试。原样重试不会改善，请减少上下文或换模型';
+    case 'context_compiler_repair_budget_unavailable': return '本回合预算没有给上下文整理预留足够的调用次数，正文尚未开始生成。这属于配置问题，重试不会改变；请检查回合 Operation 的编译器额度配置';
+    case 'preset_snapshot_invalid':
+    case 'preset_invalid': return '预设文件解析失败，本轮未提交。请检查预设文件是否损坏或与当前版本不兼容';
+    case 'turn_operation_config_invalid': return '回合 Operation 配置不合法，本轮未提交。请检查启动配置后重启';
+    case 'generation_failed': return '本轮未提交，服务端未能归类失败原因（电脑端日志的 [turn-failure] 行有分类）';
     case 'context_compiler_failed': return '上下文整理失败，尚未开始生成正文，请重试；若持续失败，请检查辅助模型设置';
+    case 'context_compiler_wall_budget_exhausted': return '上下文整理超过时间预算，正文尚未开始生成。请检查辅助模型的响应速度及服务状态，或减少本轮上下文后重试';
     case 'context_compiler_provider_request_invalid': return '辅助模型服务拒绝了上下文整理请求，正文尚未开始生成。请检查辅助模型名称、访问权限及请求参数后再试';
     case 'schema_repair_reserve_insufficient': return '回合预算未预留足够的结构修复和内容修稿次数，正文尚未开始生成，请调整回合预算';
+    case 'game_turn_output_limit_no_payload': return '上游因长度限制结束生成，未返回回合数据，本轮未保存';
+    case 'game_turn_segmented_recovery_failed': return '正文分段恢复未完成，本轮未提交。若已保存正文开头，可在「查看未提交的候选正文」中查看';
     case 'game_turn_tool_missing': return '模型已返回，但未提供所需的完整回合结构，本轮未保存';
     case 'game_turn_json_invalid': return '模型已返回，但回合数据不是合法 JSON，本轮未保存';
     case 'game_turn_schema_invalid': return '模型已返回，但回合字段结构未通过校验，本轮未保存';
@@ -215,6 +306,11 @@ function sseFailureMessage(event: Record<string, unknown>, fallback: string): st
     case 'game_turn_repair_value_invalid': return '结构修复返回的字段值不符合要求，本轮未提交，可查看已保存的候选正文';
     case 'game_turn_repair_schema_invalid': return '修复后的回合结构仍未通过校验，本轮未提交，可查看已保存的候选正文';
     case 'game_turn_repair_source_stale': return '修复期间会话来源发生变化，本轮未提交，可查看已保存的候选正文';
+    case 'game_turn_repair_admission_unavailable': return '结构修复服务暂不可用，本轮未提交；可查看已保存的候选正文，检查服务后重试';
+    case 'game_turn_repair_authorization_denied': return 'Agent 结构修复未获授权，本轮未提交；可查看已保存的候选正文并检查 Agent 门禁';
+    case 'game_turn_repair_aborted': return '结构修复已取消，本轮未提交，可查看已保存的候选正文';
+    case 'game_turn_repair_deadline_exceeded': return '结构修复超时，本轮未提交，可查看已保存的候选正文后重试';
+    case 'game_turn_repair_budget_insufficient': return '结构修复的调用额度不足，本轮未提交，可查看已保存的候选正文';
     case 'game_turn_repair_evidence_storage_failed': return '无法保存结构修复的诊断记录，本轮未提交，可查看已保存的候选正文';
     case 'game_turn_candidate_storage_failed': return '无法保存生成候选，本轮未提交，请检查本地存储';
     case 'game_turn_normalization_failed': return '模型已返回，但回合数据整理失败，本轮未保存';
@@ -235,6 +331,78 @@ interface DetachedTurnJob {
   error?: { code?: string };
 }
 
+/**
+ * 配置/环境类失败：原样重试会得到完全相同的结果。
+ *
+ * 现场证据：11-09 有 4 次回合失败每次只花约 1 秒、整段时间内 model_call_usage 为 0 行，
+ * 说明根本没发出模型请求（本地断言就失败了），但界面统一提示「请重试」——
+ * 用户点了 4 次，得到 4 次同样的失败。这类情况下必须停止鼓励重试。
+ *
+ * 与 apps/server/turn-job-runner.ts 的 NON_RETRYABLE_FAILURE_CODES 保持一致。
+ */
+const NON_RETRYABLE_FAILURE_CODES = new Set([
+  'provider_not_configured',
+  'provider_authentication_failed',
+  'provider_route_not_found',
+  'provider_unavailable',
+  'provider_capability_unavailable',
+  'provider_content_policy_rejected',
+  'learning_event_identity_conflict',
+  'worldbook_preparation_lane_closed',
+  'worldbook_context_review_required',
+  'provider_request_invalid',
+  'context_compiler_provider_request_invalid',
+  'full_context_modality_unsupported',
+  'model_profile_invalid',
+  'context_capsule_invalid',
+  'context_capsule_budget_exceeded',
+  'context_compiler_repair_budget_unavailable',
+  'context_compiler_repair_exhausted',
+  'context_compiler_repair_no_progress',
+  'preset_snapshot_invalid',
+  'preset_invalid',
+  'turn_operation_config_invalid',
+  'skill_context_conflict',
+  'full_context_window_insufficient',
+  'schema_repair_reserve_insufficient',
+  'deepseek_rmb_budget_exhausted',
+  'deepseek_rmb_reconciliation_required',
+  'game_turn_budget_exhausted',
+]);
+
+/**
+ * 失败提示的「下一步」尽量只给一条能执行的建议：
+ * 配置类问题引导去改设置，连续失败引导换模型，其余才说重试。
+ */
+function failureActionHint(code: string | undefined, streak: number): string {
+  if (code === 'full_context_window_insufficient') {
+    return '请减少本轮选入的世界书条目或其他上下文后再发送。';
+  }
+  if (code === 'game_turn_output_limit_no_payload') {
+    return streak < 2
+      ? '上下文可能过长，或模型输出长度、隐式推理受限。请尝试精简世界书或其他上下文，或切换输出上限更高的模型后重试。'
+      : '上下文仍可能过长，或模型输出限额不足。请精简上下文或更换模型后再试。';
+  }
+  if (code === 'provider_stream_empty_terminal') return '可以手动重试本轮。';
+  if (code === 'learning_event_identity_conflict' || code === 'game_turn_segmented_recovery_failed' || code === 'provider_content_policy_rejected'
+    || code === 'worldbook_preparation_lane_closed' || code === 'worldbook_context_review_required'
+    || code === 'turn_operation_usage_exceeded') return '';
+  const configProblem = code !== undefined && NON_RETRYABLE_FAILURE_CODES.has(code)
+    ? '这属于配置或环境问题，原样重试不会改变结果：请先按上面的原因调整设置。'
+    : '';
+  if (streak < 2) return configProblem;
+  const repeat = streak >= 3
+    ? `本会话已连续失败 ${streak} 次，继续原样重试没有意义。`
+    : '本会话已连续失败 2 次，原样重试大概率不会好转。';
+  const advice = '建议先换一个模型，或检查 Provider / 上下文字段配置后再试。';
+  return configProblem ? `${configProblem} ${repeat}${advice}` : `${repeat}${advice}`;
+}
+
+function withFailureHint(message: string, code: string | undefined, streak: number): string {
+  const hint = failureActionHint(code, streak);
+  return hint ? `${message}\n${hint}` : message;
+}
+
 /** Inactive is not committed: require this job's exact persisted assistant artifact. */
 function hasRecoveredTurnCommit(
   job: DetachedTurnJob | null,
@@ -246,6 +414,34 @@ function hasRecoveredTurnCommit(
     && Number.isSafeInteger(job.round) && Number.isSafeInteger(job.result?.assistantMessageId)
     && history?.some(message => message.id === job.result?.assistantMessageId
       && message.round === job.round && message.role === 'assistant'));
+}
+
+const DEFAULT_POLICY_RECOVERY_TEXT = '请跳过不适合展开的情节，转入日常交流、环境探索或人物关系推进，以非露骨方式继续，并遵守模型服务的内容政策。';
+interface PolicyRecoveryDraft {
+  empty?: boolean;
+  version: 1;
+  sessionId: string;
+  runId: string;
+  text: string;
+}
+interface PolicyRecoveryReview {
+  version: 1;
+  sessionId: string;
+  runId: string;
+  sourceScope: 'current-session-snapshot';
+  attribution: 'not-provided';
+  sources: { id: string; kind: string; label: string; scope: string;
+    status: 'available' | 'metadata-only' | 'unavailable';
+    itemCount: number; byteCount?: number; reviewTarget: string }[];
+  limitations: string[];
+}
+function readPolicyRecoveryDraft(storage: Pick<Storage, 'getItem'>, key: string, sid: string): PolicyRecoveryDraft | null {
+  try {
+    const value = JSON.parse(storage.getItem(key) ?? 'null') as Partial<PolicyRecoveryDraft> | null;
+    return value?.version === 1 && value.sessionId === sid && typeof value.runId === 'string'
+      && value.runId.length <= 200 && typeof value.text === 'string' && value.text.length <= 8_000
+      ? value as PolicyRecoveryDraft : null;
+  } catch { return null; }
 }
 
 interface AbortTurnResult {
@@ -314,6 +510,7 @@ const apiStream = async (
   const decoder = new TextDecoder();
   let buf = '';
   let sawTerminal = false;
+  let streamFinished = false;
   const handleLine = (line: string) => {
     const t = line.trim();
     if (!t.startsWith('data:')) return;
@@ -328,20 +525,39 @@ const apiStream = async (
     // do not swallow them as if the SSE chunk were malformed.
     onEvent(ev);
   };
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    onActivity?.();
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split('\n');
-    buf = lines.pop() ?? '';
-    for (const line of lines) handleLine(line);
+  const handleFrame = (frame: string) => {
+    const dataLines: string[] = [];
+    for (const rawLine of frame.split(/\r?\n/)) {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      dataLines.push(trimmed.slice(5).trim());
+    }
+    if (dataLines.length > 0) handleLine(`data:${dataLines.join('\n')}`);
+  };
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        streamFinished = true;
+        break;
+      }
+      onActivity?.();
+      buf += decoder.decode(value, { stream: true });
+      const frames = buf.split(/\r?\n\r?\n/);
+      buf = frames.pop() ?? '';
+      for (const frame of frames) handleFrame(frame);
+    }
+    buf += decoder.decode();
+    if (buf.trim()) handleFrame(buf);
+    // error 是服务端明确给出的终态，由业务回调展示并收尾；只有缺少任何终态的 EOF
+    // 才代表连接意外中断。不得把 terminal error 二次抛成“后台仍在运行”。
+    if (!sawTerminal) throw new PrematureSseEnd('流式连接在收到结束事件前断开');
+  } finally {
+    if (!streamFinished) {
+      try { await reader.cancel(); } catch { /* 释放底层流句柄失败不覆盖主异常 */ }
+    }
+    try { reader.releaseLock(); } catch { /* stream 可能已被关闭 */ }
   }
-  buf += decoder.decode();
-  if (buf.trim()) handleLine(buf);
-  // error 是服务端明确给出的终态，由业务回调展示并收尾；只有缺少任何终态的 EOF
-  // 才代表连接意外中断。不得把 terminal error 二次抛成“后台仍在运行”。
-  if (!sawTerminal) throw new PrematureSseEnd('流式连接在收到结束事件前断开');
 };
 
 /** 合并服务端历史到本地消息列表，同时由 App 的统一序列分配新 React key。 */
@@ -371,6 +587,7 @@ const STAGE_LABEL: Record<string, string> = {
 /** 消息行操作（稳定容器：App 每渲染更新字段，引用不变 → memo 不因回调新建而失效） */
 interface MsgOps {
   regenerate: (m: Message) => void;
+  disputeWorldbook: (m: Message) => void;
   deleteRound: (round: number) => void;
   deleteFromHere: (round: number) => void;
 }
@@ -378,8 +595,8 @@ interface MsgOps {
 /** 单条消息行（memo：流式期旧消息 content 不变则不重渲染，避免全量 re-parse 卡死）
  *  仅比较渲染相关字段，忽略 ops/streamingMsgRef 等稳定引用 */
 const MessageRow = React.memo(function MessageRow({
-  m, busy, streaming, isLastAssistant, showRaw, regexRules, ops, streamingMsgRef, registerAnchor,
-  sessionId, sessionRunId, preferredSceneUi, mountPlan, onExpandHistory,
+  m, busy, streaming, isLastAssistant, showRaw, regexRules, presetBodyRules, ops, streamingMsgRef, registerAnchor,
+  sessionId, sessionRunId, preferredSceneUi, mountPlan, onExpandHistory, onRead, onProduce, worldEcho, illustration, gallery, artPartition,
 }: {
   m: Message;
   busy: boolean;
@@ -387,6 +604,7 @@ const MessageRow = React.memo(function MessageRow({
   isLastAssistant: boolean;
   showRaw: boolean;
   regexRules: RegexRule[] | null;
+  presetBodyRules: PresetBodyRules | null;
   ops: MsgOps;
   streamingMsgRef: React.RefObject<HTMLDivElement>;
   registerAnchor: (key: string) => (el: HTMLDivElement | null) => void;
@@ -398,8 +616,16 @@ const MessageRow = React.memo(function MessageRow({
   /** FE-05.4：历史页面轻量挂载策略（仅对含有可执行区段的消息生效） */
   mountPlan?: HistoryMountPlan;
   onExpandHistory?: (key: string) => void;
+  onRead?: (messageId: number) => void;
+  onProduce?: (messageId: number, round: number) => void;
+  worldEcho?: WorldEcho;
+  illustration?: ArtRecord;
+  gallery?: ArtRecord[];
+  artPartition: 'nsf' | 'nsfw';
 }) {
-  const dr = showRaw || !regexRules ? { text: m.content, gal: [] as string[] } : applyDisplayRules(m.content, regexRules);
+  const preset = m.role === 'assistant' ? presetBodyRules ?? undefined : undefined;
+  const dr = showRaw || !regexRules ? { text: m.content, gal: [] as string[] }
+    : applyDisplayRules(m.content, regexRules, { preset, streaming });
   const shown = dr.text;
   // 卡片"前端界面"规则的外链引擎 URL（存在 → 场景段提供「原生/外部前端」切换）
   const galExternalUrl = regexRules?.find((r) => r.galExternalUrl)?.galExternalUrl;
@@ -452,6 +678,7 @@ const MessageRow = React.memo(function MessageRow({
       className={`msg ${m.role}`}
       ref={streaming ? streamingMsgRef : anchorRefCache.current.fn}
       data-message-key={anchorKey}
+      data-server-id={m.role === 'assistant' && !streaming && m.round > 0 ? m.serverId : undefined}
     >
       <div className="msg-body">
         {mountState === 'unmount' ? (
@@ -494,11 +721,32 @@ const MessageRow = React.memo(function MessageRow({
         ) : (
           <div className="bubble">{shown}</div>
         )}
+        {sessionId && m.role==='assistant' && !!m.serverId && m.round>0 && !streaming && (
+          gallery?.length || illustration ? <BodyIllustration
+            key={JSON.stringify([sessionId,artPartition,m.serverId])}
+            sessionId={sessionId} partition={artPartition} rows={gallery?.length?gallery:[illustration!]} latest={isLastAssistant}
+            actions={shown=><ArtActions key={shown.id} sessionId={sessionId} url={sessionArtUrl(sessionId)}
+              messageId={shown.messageId} partition={artPartition} row={shown}/>}/>
+          : <ArtActions sessionId={sessionId} url={sessionArtUrl(sessionId)} messageId={m.serverId} partition={artPartition}/>
+        )}
+        <WorldEchoBar echo={worldEcho} round={m.round} committed={isLastAssistant && Number.isSafeInteger(m.serverId) && (m.serverId ?? 0) > 0} busy={busy} />
         <div className="msg-ops">
+          {m.role === 'assistant' && !streaming && Number.isSafeInteger(m.serverId) && (m.serverId ?? 0) > 0 && onRead && (
+            <button className="op-btn voice-message-read" title="选择这条回复的段落并朗读" onClick={() => onRead(m.serverId!)}>朗读</button>
+          )}
+          {sessionId && onProduce && !streaming && m.role === 'assistant' && m.round > 0 && m.content
+            && Number.isSafeInteger(m.serverId) && (m.serverId ?? 0) > 0 && (
+            <button type="button" className="op-btn op-btn-text" title={`打开第 ${m.round} 幕制作总览，不自动生成`}
+              onClick={() => onProduce(m.serverId!, m.round)}>制作本幕</button>
+          )}
           {m.round > 0 && (
             <>
               {m.role === 'assistant' && isLastAssistant && (
-                <button className="op-btn" title="重新生成上一条 AI 回复" onClick={() => ops.regenerate(m)} disabled={busy}>↻</button>
+                <>
+                  <button className="op-btn op-btn-text" title="重新生成上一条回复，以当前文风和角色设定润色" onClick={() => ops.regenerate(m)} disabled={busy}>润色</button>
+                  <button className="op-btn" title="重新生成上一条 AI 回复" onClick={() => ops.regenerate(m)} disabled={busy}>↻</button>
+                  <button className="op-btn op-btn-text" title="质疑世界书设定并退回原版重试" onClick={() => ops.disputeWorldbook(m)} disabled={busy}>质疑设定</button>
+                </>
               )}
               <button className="op-btn" title="删除本轮（用户消息 + AI 回复）" onClick={() => ops.deleteRound(m.round)} disabled={busy}>✕</button>
               <button className="op-btn" title="从本轮删到结尾" onClick={() => ops.deleteFromHere(m.round)} disabled={busy}>⧗</button>
@@ -513,21 +761,55 @@ const MessageRow = React.memo(function MessageRow({
   && prev.m.content === next.m.content && prev.m.serverId === next.m.serverId
   && prev.busy === next.busy && prev.sessionId === next.sessionId && prev.sessionRunId === next.sessionRunId
   && prev.streaming === next.streaming && prev.isLastAssistant === next.isLastAssistant
+  && prev.onProduce === next.onProduce
+  && prev.worldEcho === next.worldEcho
+  && prev.illustration === next.illustration && prev.gallery === next.gallery && prev.artPartition === next.artPartition
   && prev.showRaw === next.showRaw && prev.regexRules === next.regexRules
+  && prev.presetBodyRules === next.presetBodyRules
   && prev.preferredSceneUi === next.preferredSceneUi
   && prev.mountPlan?.state === next.mountPlan?.state
 );
 
 export function App({ storageNamespace }: { storageNamespace: ClientStorageNamespace }) {
-  const [cards, setCards] = useState<Card[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
+  const [sessionPack, setSessionPack] = useState<SessionInfo | 'import' | null>(null);
+  const canPack = WEB_CLIENT_PROFILE.profile !== 'android-bundled' && canManageMedia()
+    && typeof window !== 'undefined' && /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(window.location?.hostname ?? '');
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [worldbookDispute, setWorldbookDispute] = useState<{ sessionId: string; message: Message } | null>(null);
+  const [worldbookDisputeNote, setWorldbookDisputeNote] = useState('');
+  const [worldbookDigestStatus, setWorldbookDigestStatus] = useState<{
+    pinned_raw: { entryId: number; comment: string; revision: number; status: string }[];
+    digest: { entryId: number; comment: string; revision: number; status: string }[];
+    latestDispatch?: { round: number; nonsexual: boolean; entries: {
+      entryId: number; projection: 'shared-digest' | 'session-digest' | 'local-digest' | 'short-source' | 'explicit-raw' | 'full-source' | 'full-reviewed';
+    }[] } | null;
+  } | null>(null);
+  const [worldbookStatusError, setWorldbookStatusError] = useState('');
   const activeSessionRef = useRef<string | null>(null);
   /** TavernHelper 世界书桥最近一次成功读取的实体 revision；写回必须消费同一快照。 */
   const worldbookRevisionRef = useRef<Map<string, string>>(new Map());
   const activationEpochRef = useRef(0);
+  /**
+   * 连续失败计数：第 2 次起不再建议「原样重试」。
+   * 失败常常是配置问题（模型窗口/Provider/上下文），原样重试只会得到同样的结果。
+   */
+  const turnFailureStreakRef = useRef(0);
   activeSessionRef.current = sessionId;
+  useEffect(() => {
+    if (!worldbookDispute || worldbookDispute.sessionId !== sessionId) return;
+    let active = true;
+    const sid = worldbookDispute.sessionId;
+    setWorldbookDigestStatus(null);
+    const refresh = () => api<NonNullable<typeof worldbookDigestStatus>>(`/api/session/${sid}/worldbook/digest-status`)
+      .then(status => { if (active) { setWorldbookDigestStatus(status); setWorldbookStatusError(''); } })
+      .catch(() => { if (active) setWorldbookStatusError('世界书状态读取失败'); });
+    void refresh();
+    const timer = window.setInterval(refresh, 4000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [worldbookDispute, sessionId]);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [artHistory, setArtHistory] = useState<ServerHistoryMessage[]>();
   const messagesRef = useRef<Message[]>([]);
   messagesRef.current = messages;
   const [input, setInput] = useState('');
@@ -538,21 +820,99 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   const [resumeLoading, setResumeLoading] = useState(false);
   const [resumingSessionId, setResumingSessionId] = useState<string | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState('');
+  const [worldbookLaneFailure, setWorldbookLaneFailure] = useState<{
+    sessionId: string; preserveComposerDraft?: boolean;
+  } | null>(null);
+  const showWorldbookLaneFailure = sessionId !== null && worldbookLaneFailure?.sessionId === sessionId;
+  const [policyRecovery, setPolicyRecovery] = useState<PolicyRecoveryDraft | null>(null);
+  const policyRecoveryRef = useRef<PolicyRecoveryDraft | null>(null);
+  const [policyRecoveryReview, setPolicyRecoveryReview] = useState<{
+    sessionId: string; runId: string; status: 'loading' | 'ready' | 'unavailable'; review?: PolicyRecoveryReview;
+  } | null>(null);
+  const savePolicyRecovery = (value: PolicyRecoveryDraft): void => {
+    policyRecoveryRef.current = value;
+    setPolicyRecovery(value);
+    try { localStorage.setItem(storageNamespace.draftKey(value.sessionId, 'policy-recovery'), JSON.stringify(value)); }
+    catch { /* The visible draft still works when local storage is unavailable. */ }
+  };
+  const offerPolicyRecovery = (sid: string, runId: string, event: Record<string, unknown>): void => {
+    const code = sseFailureCode(event);
+    const empty = code === 'game_turn_output_limit_no_payload' || code === 'provider_stream_empty_terminal';
+    if (activeSessionRef.current !== sid || (!empty && code !== 'provider_content_policy_rejected')) return;
+    const previous = policyRecoveryRef.current;
+    savePolicyRecovery({ version: 1, sessionId: sid, runId, empty,
+      text: previous?.sessionId === sid ? previous.text : DEFAULT_POLICY_RECOVERY_TEXT });
+  };
+  const updatePolicyRecoveryText = (text: string): void => {
+    const current = policyRecoveryRef.current;
+    if (!current || current.sessionId !== activeSessionRef.current) return;
+    savePolicyRecovery({ ...current, text: text.slice(0, 8_000) });
+  };
+  const dismissPolicyRecovery = (sid: string): void => {
+    if (policyRecoveryRef.current?.sessionId !== sid) return;
+    policyRecoveryRef.current = null;
+    setPolicyRecovery(null);
+    try { localStorage.removeItem(storageNamespace.draftKey(sid, 'policy-recovery')); } catch { /* Best effort. */ }
+  };
+  useEffect(() => {
+    const restored = sessionId ? readPolicyRecoveryDraft(localStorage,
+      storageNamespace.draftKey(sessionId, 'policy-recovery'), sessionId) : null;
+    policyRecoveryRef.current = restored;
+    setPolicyRecovery(restored);
+  }, [sessionId, storageNamespace]);
+  useEffect(() => {
+    if (!policyRecovery || policyRecovery.empty || policyRecovery.sessionId !== sessionId || !policyRecovery.runId) {
+      setPolicyRecoveryReview(null);
+      return;
+    }
+    let active = true;
+    const { sessionId: sid, runId } = policyRecovery;
+    setPolicyRecoveryReview({ sessionId: sid, runId, status: 'loading' });
+    void api<{ review: PolicyRecoveryReview }>(`/api/turn-jobs/${encodeURIComponent(runId)}/policy-recovery`,
+      undefined, CONTROL_REQUEST_TIMEOUT_MS).then(({ review }) => {
+      if (!active || activeSessionRef.current !== sid) return;
+      if (review?.version !== 1 || review.sessionId !== sid || review.runId !== runId
+        || review.sourceScope !== 'current-session-snapshot' || review.attribution !== 'not-provided'
+        || !Array.isArray(review.sources) || review.sources.some(source => !source
+          || typeof source.id !== 'string' || typeof source.label !== 'string'
+          || !['available', 'metadata-only', 'unavailable'].includes(source.status)
+          || !Number.isSafeInteger(source.itemCount) || source.itemCount < 0
+          || (source.byteCount !== undefined && (!Number.isSafeInteger(source.byteCount) || source.byteCount < 0))))
+        throw new Error('invalid review');
+      setPolicyRecoveryReview({ sessionId: sid, runId, status: 'ready', review });
+    }).catch(() => {
+      if (active && activeSessionRef.current === sid) setPolicyRecoveryReview({ sessionId: sid, runId, status: 'unavailable' });
+    });
+    return () => { active = false; };
+  }, [policyRecovery?.sessionId, policyRecovery?.runId, sessionId]);
   const [failedCandidate, setFailedCandidate] = useState<{ sessionId: string; prose: string } | null>(null);
-  const loadFailedCandidate = async (sid: string, runId: string) => {
+  const loadFailedCandidate = async (sid: string, runId: string, trackPending = true) => {
+    if (activeSessionRef.current !== sid) return false;
+    // Keep the identity before the request so an interrupted read can be retried
+    // after reload. The last successfully loaded candidate remains a fallback.
+    const pendingKey = `jiuguan:pending-failed-candidate:${sid}`;
     try {
+      if (trackPending) localStorage.setItem(pendingKey, runId);
+      const pendingAtStart = localStorage.getItem(pendingKey);
       const result = await api<{ sessionId: string; runId: string; prose: string }>(
         `/api/turn-jobs/${encodeURIComponent(runId)}/candidate`, undefined, CONTROL_REQUEST_TIMEOUT_MS);
-      if (result.sessionId !== sid || result.runId !== runId || activeSessionRef.current !== sid) return;
+      if (result.sessionId !== sid || result.runId !== runId || activeSessionRef.current !== sid
+        || localStorage.getItem(pendingKey) !== pendingAtStart) return false;
       localStorage.setItem(`jiuguan:failed-candidate:${sid}`, runId);
+      if (trackPending && pendingAtStart === runId) localStorage.removeItem(pendingKey);
       setFailedCandidate({ sessionId: sid, prose: result.prose });
-    } catch { /* No recoverable prose for this failed run. */ }
+      return true;
+    } catch { return false; /* Preserve the identity for a later retry. */ }
   };
   useEffect(() => {
     setFailedCandidate(null);
     if (!sessionId) return;
+    const pending = localStorage.getItem(`jiuguan:pending-failed-candidate:${sessionId}`);
     const runId = localStorage.getItem(`jiuguan:failed-candidate:${sessionId}`);
-    if (runId) void loadFailedCandidate(sessionId, runId);
+    void (async () => {
+      if (pending && await loadFailedCandidate(sessionId, pending)) return;
+      if (runId && runId !== pending) await loadFailedCandidate(sessionId, runId, false);
+    })();
   }, [sessionId]);
   const online = useOnlineStatus();
   const loadedDraftSessionRef = useRef<string | null>(null);
@@ -567,7 +927,13 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   const [streamCompleted, setStreamCompleted] = useState(false);
   const [initStage, setInitStage] = useState('');
   const [contentMode, setContentMode] = useState<'nsfw' | 'nsf'>('nsfw');
-  const [tab, setTab] = useState<'setup' | 'chat' | 'memory' | 'provider' | 'assets' | 'editor' | 'plugins' | 'skills' | 'quality' | 'promotion'>('setup');
+  const [tab, setTab] = useState<'setup' | 'chat' | 'memory' | 'provider' | 'assets' | 'editor' | 'plugins' | 'skills' | 'quality'>('setup');
+  const [utilityPanel, setUtilityPanel] = useState<'worldbook' | 'voice' | 'creative' | 'art' | null>(null);
+  const closeWorldbookSettings = useCallback(() => {
+    setUtilityPanel(current => current === 'worldbook' ? null : current);
+  }, []);
+  const [providerRoutingScope, setProviderRoutingScope] = useState<'worldbook-refinement' | undefined>();
+  const [worldbookSettingsSaving, setWorldbookSettingsSaving] = useState(false);
   const [error, setError] = useState('');
   /** Maintenance writes happen outside turn SSE; advance to refresh read-only memory projections. */
   const [maintenanceTruthRefreshKey, setMaintenanceTruthRefreshKey] = useState(0);
@@ -583,6 +949,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   // 正则管道：对话原始标记（<think>/<UpdateVariable>/<era_data> 等）前端自动屏蔽隐藏
   const [globalRegexRules, setGlobalRegexRules] = useState<RegexRule[] | null>(null);
   const [sessionRegexRules, setSessionRegexRules] = useState<RegexRule[] | null>(null);
+  const [sessionPresetBodyRules, setSessionPresetBodyRules] = useState<PresetBodyRules | null>(null);
   const [sessionRuleOwner, setSessionRuleOwner] = useState('');
   const [sharedBundleOwner, setSharedBundleOwner] = useState('');
   const [showRaw, setShowRaw] = useState(false);
@@ -688,19 +1055,36 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     if (submittedDraftAttemptRef.current?.sessionId === sid) submittedDraftAttemptRef.current = null;
   };
   const selectMobileTab = (next: typeof tab) => {
+    if (next !== tab) setUtilityPanel(null);
     setTab(next);
     closeMobileNav();
   };
   const [turnState, setTurnState] = useState<TurnState | null>(null);
+  const turnStateRequestRef = useRef(0);
   // 剧情分支索引（AI 生成，按轮缓存）
+  const runtimeKey = [turnState?.round ?? 0, busy, worldbookSettingsSaving, maintenanceTruthRefreshKey].join(':');
+  const runtime = useRuntimeOverview(sessionId, runtimeKey, api);
+  const [storyDirectorCue, setStoryDirectorCue] = useState<DirectorCue | null>(null);
+  const [storyClues, setStoryClues] = useState<StoryIndexClue[]>([]);
   const [storyIndex, setStoryIndex] = useState<string>('');
   const [storyBranches, setStoryBranches] = useState<string[]>([]);
   const [storyBranchIds, setStoryBranchIds] = useState<string[]>([]);
+  const [storyBranchDetails, setStoryBranchDetails] = useState<StoryBranchDetail[]>([]);
   const [storyIndexRound, setStoryIndexRound] = useState<number>(-1);
   const [storyStaleSourceRound, setStoryStaleSourceRound] = useState<number | null>(null);
   const [storyLoading, setStoryLoading] = useState(false);
   const [storyError, setStoryError] = useState('');
+  const storyPendingRound = useRef<number | null>(null);
   const storyRequestRef = useRef(0);
+  const invalidateStoryRequest = () => {
+    storyRequestRef.current += 1;
+    storyPendingRound.current = null;
+    setStoryLoading(false);
+  };
+  useEffect(() => {
+    if (busy) invalidateStoryRequest();
+  }, [busy]);
+  useEffect(() => () => { storyRequestRef.current += 1; }, []);
   const pendingBranchSelectionRef = useRef<{
     sessionId: string; round: number; branchId: string;
   } | null>(null);
@@ -716,11 +1100,19 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   const generationGate = generationGateRef.current;
   const activateSession = (sid: string | null) => {
     if (activeSessionRef.current !== sid) {
+      setArtHistory(undefined);
+      setWorldbookLaneFailure(null);
+      setUtilityPanel(null);
       setTurnProgress(null);
       closeMobileStory();
+      setTurnState(null);
+      invalidateStoryRequest();
+      setStoryDirectorCue(null);
+      setStoryClues([]);
       setStoryIndex('');
       setStoryBranches([]);
       setStoryBranchIds([]);
+      setStoryBranchDetails([]);
       setStoryIndexRound(-1);
       setStoryStaleSourceRound(null);
       setStoryError('');
@@ -732,7 +1124,9 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   };
   // 中止生成：busy 期间持有当前回合的 AbortController（发送键变停止键 + Esc）
   const abortRef = useRef<AbortController | null>(null);
-  const generationTargetRef = useRef<{ sessionId: string; round?: number; runId: string; startedAt: number } | null>(null);
+  const generationTargetRef = useRef<{
+    sessionId: string; round?: number; runId: string; startedAt: number; preserveComposerDraft?: boolean;
+  } | null>(null);
   const stopRequestRef = useRef<{ sessionId: string; runId: string; promise: Promise<AbortTurnResult> } | null>(null);
   const stoppingRef = useRef(false);
   const [stopping, setStopping] = useState(false);
@@ -898,11 +1292,18 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       logger.info('ui', `面板事件派发 ${purpose}`, decisions);
     }
   };
-  // FE-B2：会话级共享脚本包 —— 会话切换时重置并重新拉取（切会话不串包）
+  // FE-B2 & Step 2.1：会话级共享脚本包 + 逐卡信任策略 —— 会话切换时重置并重新拉取（切会话不串包）
   useEffect(() => {
     let alive = true;
     const controller = new AbortController();
     setSharedBundleOwner('');
+    setCardTrust({
+      cardContentHash: '',
+      allowOptionalPlugins: false,
+      allowBypassGeneration: false,
+      allowHostDomDrawer: false,
+      allowStExtensions: false,
+    });
     if (!sessionId) {
       resetSharedBundle('');
       resetSharedStatus();
@@ -917,6 +1318,26 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     void loadSharedBundle(sessionId, fetchBundle).then(() => {
       if (alive && activeSessionRef.current === sessionId) setSharedBundleOwner(sessionId);
     });
+    void api<{
+      cardContentHash?: string;
+      policy?: {
+        allowOptionalPlugins?: boolean;
+        allowBypassGeneration?: boolean;
+        allowHostDomDrawer?: boolean;
+        allowStExtensions?: boolean;
+      };
+    }>(`/api/session/${encodeURIComponent(sessionId)}/script-trust`, { signal: controller.signal }, SESSION_RESOURCE_TIMEOUT_MS)
+      .then((res) => {
+        if (!alive || activeSessionRef.current !== sessionId || !res?.policy) return;
+        setCardTrust({
+          cardContentHash: res.cardContentHash ?? '',
+          allowOptionalPlugins: res.policy.allowOptionalPlugins === true,
+          allowBypassGeneration: res.policy.allowBypassGeneration === true,
+          allowHostDomDrawer: res.policy.allowHostDomDrawer === true,
+          allowStExtensions: res.policy.allowStExtensions === true,
+        });
+      })
+      .catch(() => { /* 无卡或旧会话维持默认全拒绝策略 */ });
     return () => { alive = false; controller.abort(); };
   }, [sessionId]);
   useEffect(() => {
@@ -958,41 +1379,50 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     undefined,
     CONTROL_REQUEST_TIMEOUT_MS,
   );
-  const fetchTurnState = async (sid: string, activation = activationEpochRef.current) => {
+  const fetchTurnState = async (sid: string, activation = activationEpochRef.current, poll = 0) => {
+    const request = ++turnStateRequestRef.current;
+    const retryPending = () => poll < 6 && window.setTimeout(() => {
+      if (activeSessionRef.current === sid && activationEpochRef.current === activation && request === turnStateRequestRef.current)
+        void fetchTurnState(sid, activation, poll + 1);
+    }, 1500);
     try {
       const d = await loadTurnState(sid);
-      if (activeSessionRef.current !== sid || activationEpochRef.current !== activation) return;
+      if (activeSessionRef.current !== sid || activationEpochRef.current !== activation || request !== turnStateRequestRef.current) return;
       setTurnState(d.state ?? null);
-      // 回合结束后索引可能滞后于正文（懒生成/后置维护改变 preset 投影）：
-      // 这里带 2 次退避重试，让面板自动收敛到本轮，不要求用户手动点 ↻。
-      if (d.state && d.state.round > 0) void fetchStoryIndex(sid, d.state.round, false, { retries: 2 });
-    } catch { /* 侧栏状态拉取失败不影响使用 */ }
+      // 降级不是失败：正文已经落库，但用户必须知道少了哪一步，并自己决定要不要重来。
+      const notice = degradationNotice(d.degradations);
+      if (notice) setRecoveryNotice(notice);
+      const pending = d.state && d.postTurnExtract?.round === d.state.round && d.postTurnExtract.status === 'pending';
+      // 提取完成时补读缓存；同轮已有索引请求或退避计时器时复用它。
+      if (d.state && d.state.round > 0 && (!poll || !pending))
+        void fetchStoryIndex(sid, d.state.round, false, 6, poll > 0);
+      if (pending) retryPending();
+    } catch { if (poll) retryPending(); /* 侧栏状态拉取失败不影响使用 */ }
   };
 
-  /** 刷新角色卡列表（导入/切换建会话面板后同步侧栏） */
-  const refreshCards = async () => {
-    try {
-      const d = await api<{ cards: Card[] }>('/api/cards');
-      setCards(d.cards ?? []);
-    } catch { /* 静默 */ }
-  };
-
+  /** 刷新角色卡列表由 SessionSetup 独立负责，回合刷新只同步会话数据。 */
   /** 拉取 AI 剧情分支索引（后端按轮缓存，重复请求零成本；force=true 跳过缓存强制重建） */
   const fetchStoryIndex = async (
     sid: string,
     round: number,
     force = false,
-    opts: { retries?: number } = {},
+    remainingRetries = 6,
+    afterExtraction = false,
   ) => {
     if (!sid || round < 1) return;
+    if (storyPendingRound.current === round && (afterExtraction || force)) return;
+    storyPendingRound.current = round;
     const request = ++storyRequestRef.current;
     const activation = activationEpochRef.current;
     setStoryLoading(true);
     setStoryError('');
     let needsRetry = false;
+    let delay = 2500;
     try {
       const d = await api<{
         content: string; branches: string[]; branchIds?: string[]; round: number; fromCache: boolean;
+        pending?: boolean; directorCue?: DirectorCue | null; clues?: StoryIndexClue[];
+        branchDetails?: StoryBranchDetail[];
         stale?: boolean; sourceRound?: number; failureCode?: string; retryAfterSeconds?: number;
       }>(
         `/api/session/${sid}/story-index`,
@@ -1006,24 +1436,26 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         || activeSessionRef.current !== sid
         || activationEpochRef.current !== activation
       ) return;
+      needsRetry = d.pending === true || d.round < round;
+      if (needsRetry && d.retryAfterSeconds) delay = Math.max(delay, d.retryAfterSeconds * 1000);
+      if (d.pending && !remainingRetries) setStoryError('导演仍在整理本轮索引，请稍后查看。');
+      setStoryDirectorCue(d.directorCue ?? null);
+      setStoryClues(d.clues ?? []);
+      if (!needsRetry) runtime.refresh();
       setStoryIndex(d.content ?? '');
       setStoryBranches(d.branches ?? []);
       setStoryBranchIds(d.branchIds ?? []);
+      setStoryBranchDetails(Array.isArray(d.branchDetails) ? d.branchDetails : []);
       setStoryIndexRound(d.round ?? -1);
       setStoryStaleSourceRound(d.stale === true && Number.isSafeInteger(d.sourceRound)
         ? Number(d.sourceRound)
-        : null);
+        : d.round < round ? d.round : null);
       if (d.failureCode && d.stale !== true) {
         const retryHint = Number.isSafeInteger(d.retryAfterSeconds) && Number(d.retryAfterSeconds) > 0
           ? `；可在 ${Number(d.retryAfterSeconds)} 秒后重试`
           : '';
         setStoryError(`刷新失败，继续使用本轮已有索引${retryHint}。`);
-        needsRetry = true;
       }
-      // 后端可能在本轮索引尚未产出时只返回历史参考轮（round 落后于请求轮）——
-      // 这不算错误，但应当在自动刷新路径下再试一次，让界面收敛到本轮。
-      // stale=true 表示后端已明确回退到历史只读参考，此时不再重试（尊重其"暂不可用"判断）。
-      if (d.stale !== true && Number.isSafeInteger(d.round) && d.round < round) needsRetry = true;
       if (d.stale === true || pendingBranchSelectionRef.current?.round !== d.round) {
         pendingBranchSelectionRef.current = null;
       }
@@ -1039,17 +1471,20 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
           setStoryIndex('');
           setStoryBranches([]);
           setStoryBranchIds([]);
+          setStoryBranchDetails([]);
           setStoryStaleSourceRound(null);
         }
       }
     }
     finally {
-      if (request === storyRequestRef.current) setStoryLoading(false);
+      if (request === storyRequestRef.current && (!needsRetry || !remainingRetries)) {
+        storyPendingRound.current = null;
+        setStoryLoading(false);
+      }
     }
     // 自动刷新路径的有限退避重试：只在本请求仍是最新、会话与激活轮次都未变时才重排，
     // 用户切会话 / 发新回合 / 手动 ↻ 都会让 request 失配从而自动放弃。
-    const remainingRetries = opts.retries ?? 0;
-    if (needsRetry && !force && remainingRetries > 0
+    if (needsRetry && remainingRetries > 0
       && request === storyRequestRef.current
       && activeSessionRef.current === sid
       && activationEpochRef.current === activation) {
@@ -1057,8 +1492,8 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         if (request !== storyRequestRef.current
           || activeSessionRef.current !== sid
           || activationEpochRef.current !== activation) return;
-        void fetchStoryIndex(sid, round, false, { retries: remainingRetries - 1 });
-      }, 1500);
+        void fetchStoryIndex(sid, round, false, remainingRetries - 1);
+      }, delay);
     }
   };
 
@@ -1107,11 +1542,13 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   }, [mobileLayout, mobileNavOpen, mobileStoryEffectiveOpen]);
   const containMobileStoryFocus = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'Tab') return;
-    const focusable = Array.from(
-      event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])'),
-    );
-    const first = focusable[0];
-    const last = focusable.at(-1);
+    const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not([disabled])');
+    const summaries = event.currentTarget.querySelectorAll('summary');
+    const first = buttons.item(0) ?? summaries[0];
+    const lastButton = buttons[buttons.length - 1];
+    const lastSummary = summaries[summaries.length - 1];
+    const last = !lastButton || (lastSummary && (lastButton.compareDocumentPosition(lastSummary) & Node.DOCUMENT_POSITION_FOLLOWING))
+      ? lastSummary : lastButton;
     if (!first || !last) {
       event.preventDefault();
       return;
@@ -1126,8 +1563,8 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     }
   };
   const refreshStoryIndex = () => {
-    if (!sessionId || storyDisplayRound < 1) return;
-    void fetchStoryIndex(sessionId, storyDisplayRound, true);
+    if (!sessionId || storyLoading || busy || !turnState?.round) return;
+    void fetchStoryIndex(sessionId, turnState.round, true);
   };
 
   /** 删除会话（两步内联确认；历史全部清除 + db 移除） */
@@ -1152,7 +1589,6 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       }
       if (sessionId === s.id) {
         generationMonitorSeqRef.current += 1;
-        storyRequestRef.current += 1;
         activateSession(null);
         setMessages([]);
         setTurnState(null);
@@ -1169,7 +1605,6 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   };
 
   useEffect(() => {
-    api<{ cards: Card[] }>('/api/cards').then((d) => setCards(d.cards)).catch((e) => setError(e.message));
     refreshSessions();
     api<{ rules: RegexRule[] }>('/api/regex-rules').then((d) => setGlobalRegexRules(d.rules ?? [])).catch(() => {});
   }, []);
@@ -1189,11 +1624,12 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   useEffect(() => {
     setSessionRuleOwner('');
     setSessionRegexRules(null);
+    setSessionPresetBodyRules(null);
     setRuleProvenance(null);
     if (!sessionId) return;
     let alive = true;
     const controller = new AbortController();
-    api<{ rules: RegexRule[]; provenance?: typeof ruleProvenance }>(
+    api<{ rules: RegexRule[]; presetBodyRules?: PresetBodyRules | null; provenance?: typeof ruleProvenance }>(
       `/api/regex-rules?session=${encodeURIComponent(sessionId)}`,
       { signal: controller.signal },
       SESSION_RESOURCE_TIMEOUT_MS,
@@ -1201,6 +1637,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       .then((d) => {
         if (!alive || activeSessionRef.current !== sessionId) return;
         setSessionRegexRules(d.rules ?? []);
+        setSessionPresetBodyRules(d.presetBodyRules ?? null);
         setRuleProvenance(d.provenance ?? null);
         setSessionRuleOwner(sessionId);
       })
@@ -1233,9 +1670,6 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     if (typeof window === 'undefined') return;
     (window as unknown as Record<string, unknown>).__jgRuleProvenance = () => ruleProvenance;
   }, [ruleProvenance]);
-
-  // 每次切到"新建会话"面板时同步侧栏角色卡列表（导入后立即可见）
-  useEffect(() => { if (tab === 'setup') refreshCards(); }, [tab]);
 
   // v0.6.0：楼层刻度数据源（round+role 结构串，流式期结构不变则不触发 scroll-spy 重建监听）
   const historyStructureKey = messages.map((m) => `${m.id}:${m.round}:${m.role}`).join('|');
@@ -1270,20 +1704,39 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     streamCompleted,
   );
 
+  const [assetPreloadPrompt, setAssetPreloadPrompt] = useState<AssetPreloadPromptTarget | null>(null);
+
   /** 会话创建完成回调（SessionSetup 面板 → 进入对话） */
-  const onSessionCreated = (sid: string, greeting: string, cardName: string, mode: string) => {
+  const onSessionCreated = (sid: string, greeting: string, cardName: string, mode: string, cardRef?: string) => {
     logger.info('session', '会话创建', { session: sid, card: cardName, mode });
     resumeSeqRef.current += 1;
     generationMonitorSeqRef.current += 1;
-    storyRequestRef.current += 1;
     setSharedBundleOwner('');
     setSessionRuleOwner('');
+    setAssetPreloadPrompt(null);
     activateSession(sid);
     setContentMode(mode === 'nsf' ? 'nsf' : 'nsfw');
-    setMessages([{ id: nextMsgId(), round: 0, role: 'assistant', content: greeting }]);
+    setMessages(greeting.trim() ? [{ id: nextMsgId(), round: 0, role: 'assistant', content: greeting }] : []);
     refreshSessions();
     setTab('chat');
     fetchTurnState(sid);
+    if (!cardRef) return;
+    const skipKey = buildAssetPreloadSkipKey(storageNamespace.preferenceKey('gla'), cardRef);
+    try { if (localStorage.getItem(skipKey) === '1') return; } catch { /* ignore storage unavailable */ }
+    void api<CardAssetScanSummary>('/api/assets/scan', {
+      method: 'POST',
+      body: JSON.stringify({ card: cardRef }),
+    }).then((scan) => {
+      if (activeSessionRef.current !== sid || !shouldPromptPreloadForScan(scan)) return;
+      setAssetPreloadPrompt({
+        cardRef,
+        cardName,
+        cardTotal: Number(scan.cardTotal ?? 0),
+        cardCachedCount: Number(scan.cardCachedCount ?? 0),
+        cardUncachedCount: Number(scan.cardUncachedCount ?? 0),
+        cardByKind: scan.cardByKind ?? {},
+      });
+    }).catch(() => { /* scan optional on new session */ });
   };
 
   const loadHistory = async (sid: string) => {
@@ -1303,6 +1756,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     const h = await loadHistory(sid);
     if (activeSessionRef.current !== sid || activationEpochRef.current !== activation) return;
     setMessages((prev) => mergeHistory(prev, h.messages));
+    setArtHistory(h.messages);
   };
 
   const finishGenerationUi = (lease: GenerationLease) => {
@@ -1345,6 +1799,9 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       let turn: TurnStatePayload;
       try {
         turn = await loadTurnState(sid);
+        // 恢复/监视路径同样要看降级：正文已提交但少了一道增强，用户必须知道。
+        const degradation = degradationNotice(turn.degradations);
+        if (degradation) setRecoveryNotice(degradation);
       } catch {
         const remaining = deadlineAt - Date.now();
         if (remaining <= 0) break;
@@ -1451,20 +1908,23 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     }
     const [history, jobPayload] = await Promise.all([
       loadHistory(sid).catch(() => null),
-      api<{ job: DetachedTurnJob }>(`/api/turn-jobs/${encodeURIComponent(runId)}`,
+      api<{ job: DetachedTurnJob }>(`/api/turn-jobs/${encodeURIComponent(currentRunId)}`,
         undefined, CONTROL_REQUEST_TIMEOUT_MS).catch(() => null),
     ]);
     if (monitor !== generationMonitorSeqRef.current || activeSessionRef.current !== sid
       || !generationGate.owns(lease) || generationTargetRef.current?.runId !== currentRunId) return;
-    if (history) setMessages(prev => mergeHistory(prev, history.messages));
+    if (history) {
+      setMessages(prev => mergeHistory(prev, history.messages));
+      setArtHistory(history.messages);
+    }
     void fetchTurnState(sid);
     void refreshSessions();
     const job = jobPayload?.job ?? null;
-    const committed = hasRecoveredTurnCommit(job, sid, runId, history?.messages ?? null);
+    const committed = hasRecoveredTurnCommit(job, sid, currentRunId, history?.messages ?? null);
     const draft = readComposerDraft(localStorage, storageNamespace.draftKey(sid, 'composer'));
     if (draft?.state === 'submitted') {
       if (committed && job?.action === 'turn' && draftAttempt?.sessionId === sid
-        && draftAttempt.runId === runId && draftAttempt.text === draft.text
+        && draftAttempt.runId === currentRunId && draftAttempt.text === draft.text
         && draftAttempt.updatedAt === draft.updatedAt) {
         clearSubmittedDraft(sid);
         setRecoveryNotice('已确认本轮生成并同步最新结果。');
@@ -1478,9 +1938,22 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     } else {
       setRecoveryNotice(committed ? '后台生成任务已恢复并同步最新结果。' : '后台任务已结束，请核对最新会话记录。');
     }
-    if (job?.sessionId === sid && job.runId === runId && job.status === 'failed') {
-      setError(sseFailureMessage({ code: job.error?.code }, '本轮生成失败，请重试。'));
-      void loadFailedCandidate(sid, runId);
+    if (job?.sessionId === sid && job.runId === currentRunId && job.status === 'failed') {
+      turnFailureStreakRef.current += 1;
+      setWorldbookLaneFailure(job.error?.code === 'worldbook_preparation_lane_closed'
+        ? { sessionId: sid, preserveComposerDraft: generationTargetRef.current.preserveComposerDraft } : null);
+      setError(withFailureHint(
+        sseFailureMessage({ code: job.error?.code }, '本轮生成失败，请重试。'),
+        job.error?.code,
+        turnFailureStreakRef.current,
+      ));
+      offerPolicyRecovery(sid, currentRunId, { code: job.error?.code });
+      void loadFailedCandidate(sid, currentRunId);
+    }
+    if (committed) {
+      turnFailureStreakRef.current = 0;
+      setWorldbookLaneFailure(null);
+      dismissPolicyRecovery(sid);
     }
     finishGenerationUi(lease);
   };
@@ -1490,7 +1963,6 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     // 不占用 busy：busy 语义 = 生成中（按钮变「停止」）。恢复期间 abortRef 为空，假 busy 会展示一个点了无效的停止键
     const seq = ++resumeSeqRef.current;
     generationMonitorSeqRef.current += 1;
-    storyRequestRef.current += 1;
     setResumeLoading(true);
     setResumingSessionId(sid);
     setError('');
@@ -1507,12 +1979,19 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     setPendingImages([]);
     setStreamCompleted(false);
     setTab('chat');
+    // 预设块勾选按索引绑定，恢复时若预设版本已变，服务端会带回漂移信息 —— 必须让用户看见，
+    // 否则表现是「我明明关掉的块又生效了」，而界面上没有任何线索。
+    let presetDriftNotice = '';
     try {
-      await api(
+      const resumed = await api<{ presetOverridesDrift?: { overrideCount: number } }>(
         '/api/session/resume',
         { method: 'POST', body: JSON.stringify({ db: `${sid}.db` }) },
         SESSION_RESOURCE_TIMEOUT_MS,
       );
+      const drift = resumed?.presetOverridesDrift;
+      if (drift && drift.overrideCount > 0) {
+        presetDriftNotice = `预设文件已更新：${drift.overrideCount} 项按块索引的勾选可能已错位，请到预设面板重新确认。`;
+      }
       if (seq !== resumeSeqRef.current) return;
       const history = await loadHistory(sid);
       const turn = await loadTurnState(sid).catch((): TurnStatePayload => ({ state: null }));
@@ -1520,8 +1999,10 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       // 历史与状态都已绑定目标 sid，统一提交；旧会话的迟到响应没有写状态的机会。
       activateSession(sid);
       setMessages(mergeHistory([], history.messages));
+      setArtHistory(history.messages);
       setTurnState(turn.state ?? null);
-      if (turn.state && turn.state.round > 0) void fetchStoryIndex(sid, turn.state.round, false, { retries: 1 });
+      if (turn.state && turn.state.round > 0) void fetchStoryIndex(sid, turn.state.round);
+      if (turn.postTurnExtract?.status === 'pending') void fetchTurnState(sid, activationEpochRef.current, 1);
       const running = turn.generation;
       if (running?.active && running.runId && running.startedAt != null) {
         const lease = generationGate.claim(sid, running.runId);
@@ -1560,6 +2041,8 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       setMessages([]);
     } finally {
       if (seq === resumeSeqRef.current) {
+        // 放在最后写：恢复过程中的「接续生成/草稿回填」提示不应把勾选错位这件事盖掉。
+        if (presetDriftNotice) setRecoveryNotice(presetDriftNotice);
         setResumeLoading(false);
         setResumingSessionId(null);
       }
@@ -1609,7 +2092,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   /** 公共发送路径：输入框 send 与前端卡 choice/draft 共用。
    *  mode 'send' → 直接作为用户消息发出触发 AI；'draft' → 填入输入框不自动发送（与分支按钮一致）。
    *  不清空输入框（外部调用者不应动用户输入）；输入框清空由 send() 自身处理。 */
-  const sendText = async (raw: string, mode: 'send' | 'draft' = 'send', attachments: PendingImage[] = []) => {
+  const sendText = async (raw: string, mode: 'send' | 'draft' = 'send', attachments: PendingImage[] = [], preserveComposerDraft = false, recoverCandidateRunId?: string) => {
     if (mode === 'draft') { applyBranch(raw); return; }
     const text = String(raw ?? '').trim();
     if (!text && attachments.length === 0) return;
@@ -1630,8 +2113,10 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     const runId = createClientRunId(startedAt);
     const lease = generationGate.claim(sid, runId);
     if (!lease) return;
+    turnStateRequestRef.current += 1;
+    setWorldbookLaneFailure(null);
     const submittedDraft = readComposerDraft(localStorage, storageNamespace.draftKey(sid, 'composer'));
-    if (submittedDraftSessionRef.current === sid && submittedDraft?.state === 'submitted'
+    if (!preserveComposerDraft && submittedDraftSessionRef.current === sid && submittedDraft?.state === 'submitted'
       && submittedDraft.text === raw) {
       submittedDraftAttemptRef.current = { sessionId: sid, runId, text: submittedDraft.text,
         updatedAt: submittedDraft.updatedAt };
@@ -1643,7 +2128,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     const replyId = nextMsgId();
     const ac = new AbortController();
     abortRef.current = ac;
-    generationTargetRef.current = { sessionId: sid, round: optimisticRound, runId, startedAt };
+    generationTargetRef.current = { sessionId: sid, round: optimisticRound, runId, startedAt, preserveComposerDraft };
     logger.info('turn', '发送消息', { session: sid, content_mode: contentMode, via: 'gla', images: attachments.length });
     setBusy(true);
     setTurnProgress(null);
@@ -1665,17 +2150,18 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     let mayFinish = true;
     let terminalFailure: string | null = null;
     const pendingBranch = pendingBranchSelectionRef.current;
-    const branchSelection = pendingBranch?.sessionId === sid
+    const branchSelection = !preserveComposerDraft && pendingBranch?.sessionId === sid
       && raw === input
       ? { round: pendingBranch.round, branchId: pendingBranch.branchId }
       : undefined;
     try {
       await apiStream('/api/turn', { session: sid, runId, input: text,
+        ...(recoverCandidateRunId ? { recoverCandidateRunId } : {}),
         content_mode: contentMode,
         attachments,
         ...(branchSelection ? { branchSelection } : {}),
       }, (ev) => {
-        if (!generationGate.owns(lease)) return;
+        if (!generationGate.owns(lease) || activeSessionRef.current !== sid) return;
         if (ev.type === 'status') {
           const target = generationTargetRef.current;
           if (target?.sessionId === sid) {
@@ -1737,6 +2223,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
           if (ev.turnState && typeof ev.turnState === 'object'
             && typeof (ev.turnState as { round?: unknown }).round === 'number') {
             // 当前 generation lease 已在回调入口校验；旧会话/旧 run 的迟到帧不能覆盖当前 UI。
+            turnStateRequestRef.current += 1;
             setTurnState(ev.turnState as TurnState);
           }
           notifyHostEvent(
@@ -1752,11 +2239,20 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         }
         if (ev.type === 'error') {
           terminalFailure = sseFailureMessage(ev, '回合失败');
+          offerPolicyRecovery(sid, generationTargetRef.current?.runId ?? runId, ev);
           void loadFailedCandidate(sid, generationTargetRef.current?.runId ?? runId);
           logger.error('turn', '回合 SSE error', { message: terminalFailure });
-          setError(`生成失败，本轮未写入：${terminalFailure}。发送内容已恢复，可直接重试。`);
+          const failureCode = sseFailureCode(ev) ?? undefined;
+          if (failureCode === 'worldbook_preparation_lane_closed')
+            setWorldbookLaneFailure({ sessionId: sid, preserveComposerDraft });
+          turnFailureStreakRef.current += 1;
+          const baseMessage = ['provider_content_policy_rejected', 'provider_timeout', 'turn_operation_usage_exceeded'].includes(failureCode ?? '')
+            ? terminalFailure
+            : `生成失败，本轮未写入：${terminalFailure}。发送内容已恢复。`;
+          setError(withFailureHint(baseMessage, failureCode, turnFailureStreakRef.current));
         }
       }, ac.signal, startGenTimeout);
+      if (!terminalFailure && activeSessionRef.current === sid) turnFailureStreakRef.current = 0;
       logger.info('turn', '回合 SSE 完成', { deltaCount, deltaLen, aborted: ac.signal.aborted });
       // 回合结束 → 刷新推进槽（侧栏常驻）+ 拉真实 round（消息操作按 round 定位）+ 会话预览
       void fetchTurnState(sid);
@@ -1789,27 +2285,51 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         }
       }
     }
-    if (!mayFinish || !finishGenerationUi(lease)) return;
+    if (!mayFinish || !finishGenerationUi(lease) || activeSessionRef.current !== sid) return;
     // FE-04-A：回合结束刷新历史 → 取得**稳定内部身份**（chat_log.id）。
     // 前端行身份与后端 id 解耦，但状态读取/事件目标必须用后端身份，否则页面目标对不上。
-    if (activeSessionRef.current === sid) { try { await fetchHistory(sid); } catch { /* 刷新失败不阻塞 */ } }
+    try { await fetchHistory(sid); } catch { /* 刷新失败不阻塞 */ }
+    if (activeSessionRef.current !== sid) return;
     if (terminalFailure) {
-      writeComposerDraft(localStorage, storageNamespace.draftKey(sid, 'composer'), text, 'editing');
-      submittedDraftSessionRef.current = null;
-      setInput((current) => current.trim().length > 0 ? current : text);
-      setPendingImages((current) => current.length > 0 ? current : attachments);
-      setRecoveryNotice('模型服务未完成本轮生成，发送内容已恢复为草稿。');
+      if (!preserveComposerDraft) {
+        const latestDraft = readComposerDraft(localStorage, storageNamespace.draftKey(sid, 'composer'));
+        const text = latestDraft?.state === 'editing' ? latestDraft.text : raw;
+        writeComposerDraft(localStorage, storageNamespace.draftKey(sid, 'composer'), text, 'editing');
+        submittedDraftSessionRef.current = null;
+        setInput((current) => current.trim().length > 0 ? current : text);
+        setPendingImages((current) => current.length > 0 ? current : attachments);
+      }
+      setRecoveryNotice(preserveComposerDraft ? '继续请求未完成，原草稿和继续草稿均已保留。'
+        : '模型服务未完成本轮生成，发送内容已恢复为草稿。');
       return;
     }
-    clearSubmittedDraft(sid);
-    pendingBranchSelectionRef.current = null;
+    if (!preserveComposerDraft) {
+      clearSubmittedDraft(sid);
+      pendingBranchSelectionRef.current = null;
+    }
+    if (!ac.signal.aborted) {
+      dismissPolicyRecovery(sid);
+      if (recoverCandidateRunId) {
+        setFailedCandidate(null);
+        localStorage.removeItem(`jiuguan:failed-candidate:${sid}`);
+        localStorage.removeItem(`jiuguan:pending-failed-candidate:${sid}`);
+      }
+    }
     // 回合结束 → 通知已挂载页面（MESSAGE_RECEIVED）；页面据此刷新视图，不额外触发业务更新
     notifyHostEvent('message', { event: 'MESSAGE_RECEIVED', role: 'assistant' }, { sessionId: sid, sessionRunId });
   };
 
+  const sendPolicyRecovery = async () => {
+    const recovery = policyRecoveryRef.current;
+    if (!recovery || recovery.sessionId !== sessionId || activeSessionRef.current !== recovery.sessionId
+      || !sessionResourcesReady || busy || generationGate.active || worldbookSettingsSaving || !online || !recovery.text.trim()) return;
+    // A separate, explicit new turn: do not consume the original composer or its attachments.
+    await sendText(recovery.text, 'send', [], true);
+  };
+
   /** 输入框发送：先清空输入框再走公共发送路径（busy 守卫在 sendText 内） */
   const send = async () => {
-    if (!input.trim() && pendingImages.length === 0) return;
+    if (worldbookSettingsSaving || (!input.trim() && pendingImages.length === 0)) return;
     if (!sessionId || !sessionResourcesReady || busy || generationGate.active) {
       await sendText(input, 'send', pendingImages);
       return;
@@ -1824,16 +2344,19 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   };
 
   /** 重新生成某条 AI 回复（SSE 流式原地替换目标消息内容；可中止） */
-  const regenerateMessage = async (msg: Message) => {
-    if (!sessionId || !sessionResourcesReady || busy || generationGate.active) return;
+  const regenerateMessage = async (msg: Message, dispute?: { note?: string }) => {
+    if (!sessionId || !sessionResourcesReady || busy || generationGate.active || worldbookSettingsSaving) return;
     const sid = sessionId;
     const startedAt = Date.now();
     const runId = createClientRunId(startedAt);
     const lease = generationGate.claim(sid, runId);
     if (!lease) return;
+    setWorldbookLaneFailure(null);
     const ac = new AbortController();
     abortRef.current = ac;
     generationTargetRef.current = { sessionId: sid, round: msg.round, runId, startedAt };
+    turnStateRequestRef.current += 1;
+    setTurnState((state) => state ? { ...state, worldEcho: undefined } : null);
     logger.info('turn', '重新生成回复', { session: sid, round: msg.round });
     setReplanSuggestion('');
     setBusy(true);
@@ -1848,8 +2371,9 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     let mayFinish = true;
     let terminalFailure: string | null = null;
     try {
-      await apiStream(`/api/session/${sid}/regenerate`, { round: msg.round, runId }, (ev) => {
-        if (!generationGate.owns(lease)) return;
+      await apiStream(`/api/session/${sid}/regenerate`, { round: msg.round, runId,
+        ...(dispute ? { disputeWorldbook: true, disputeNote: dispute.note } : {}) }, (ev) => {
+        if (!generationGate.owns(lease) || activeSessionRef.current !== sid) return;
         if (ev.type === 'status') {
           const target = generationTargetRef.current;
           if (target?.sessionId === sid) {
@@ -1883,11 +2407,17 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         }
         if (ev.type === 'error') {
           terminalFailure = sseFailureMessage(ev, '重新生成失败');
+          offerPolicyRecovery(sid, generationTargetRef.current?.runId ?? runId, ev);
           void loadFailedCandidate(sid, generationTargetRef.current?.runId ?? runId);
           logger.error('turn', '重新生成 SSE error', { message: terminalFailure });
-          setError(terminalFailure);
+          const failureCode = sseFailureCode(ev) ?? undefined;
+          if (failureCode === 'worldbook_preparation_lane_closed')
+            setWorldbookLaneFailure({ sessionId: sid });
+          turnFailureStreakRef.current += 1;
+          setError(withFailureHint(terminalFailure, failureCode, turnFailureStreakRef.current));
         }
       }, ac.signal, startGenTimeout);
+      if (!terminalFailure && activeSessionRef.current === sid) turnFailureStreakRef.current = 0;
       logger.info('turn', '重新生成 SSE 完成', { round: msg.round, deltaCount, deltaLen, aborted: ac.signal.aborted });
       await fetchHistory(sid);
       void fetchTurnState(sid);
@@ -1916,30 +2446,88 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         }
       }
     }
-    if (!mayFinish) return;
-    finishGenerationUi(lease);
+    if (!mayFinish || !finishGenerationUi(lease) || activeSessionRef.current !== sid) return;
+    if (!terminalFailure && !ac.signal.aborted) dismissPolicyRecovery(sid);
   };
 
   /** 删除消息（round 整轮 / fromHere 从该轮到末尾），成功后刷新历史与状态 */
   const deleteMessagesOp = async (round: number, mode: 'round' | 'fromHere') => {
-    if (!sessionId || busy) return;
+    if (!sessionId || busy || generationGate.active) return;
+    const sid = sessionId;
+    const activation = activationEpochRef.current;
     setBusy(true);
     setError('');
     try {
-      await api(`/api/session/${sessionId}/message/delete`, {
+      await api(`/api/session/${sid}/message/delete`, {
         method: 'POST',
         body: JSON.stringify({ round, mode }),
       });
-      await fetchHistory(sessionId);
-      fetchTurnState(sessionId);
+      if (activeSessionRef.current !== sid || activationEpochRef.current !== activation) return;
+      await fetchHistory(sid, activation);
+      if (activeSessionRef.current !== sid || activationEpochRef.current !== activation) return;
+      void fetchTurnState(sid, activation);
       refreshSessions();
-    } catch (e) { setError((e as Error).message); }
-    setBusy(false);
+    } catch (e) {
+      if (activeSessionRef.current === sid) setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
   };
 
-  // 会话级共享运行包（会话打开时由 App 拉取；此处消费给会话宿主）
+  // 会话级共享运行包 & 逐卡信任策略（会话打开时由 App 拉取；此处消费给会话宿主）
   const [sessionBundle, setSessionBundle] = useState(getSharedBundle());
   useEffect(() => subscribeSharedBundle(() => setSessionBundle(getSharedBundle())), []);
+  const bypassBudgetRef = useRef(new BypassGenerateBudget());
+  const [cardTrust, setCardTrust] = useState({
+    cardContentHash: '',
+    allowOptionalPlugins: false,
+    allowBypassGeneration: false,
+    allowHostDomDrawer: false,
+    allowStExtensions: false,
+  });
+  const [stExtensions, setStExtensions] = useState<ClientStExtensionBundle[]>([]);
+  useEffect(() => {
+    if (!sessionId || !cardTrust.allowStExtensions) {
+      setStExtensions([]);
+      return undefined;
+    }
+    let alive = true;
+    void api<{ enabled: boolean; extensions?: ClientStExtensionBundle[] }>(
+      `/api/session/${encodeURIComponent(sessionId)}/st-extensions`,
+      {},
+      SESSION_RESOURCE_TIMEOUT_MS,
+    )
+      .then((res) => {
+        if (alive) setStExtensions(res?.enabled && Array.isArray(res.extensions) ? res.extensions : []);
+      })
+      .catch(() => { if (alive) setStExtensions([]); });
+    return () => { alive = false; };
+  }, [sessionId, cardTrust.allowStExtensions]);
+  const toggleCardTrust = useCallback(async (patch: Partial<Omit<typeof cardTrust, 'cardContentHash'>>) => {
+    if (!sessionId) return;
+    try {
+      const updated = await api<{
+        cardContentHash?: string;
+        policy?: typeof cardTrust;
+      }>(`/api/session/${encodeURIComponent(sessionId)}/script-trust`, {
+        method: 'POST',
+        body: JSON.stringify({ ...patch, cardContentHash: cardTrust.cardContentHash || undefined }),
+      });
+      if (updated?.policy) {
+        setCardTrust({
+          cardContentHash: updated.cardContentHash ?? cardTrust.cardContentHash,
+          allowOptionalPlugins: updated.policy.allowOptionalPlugins === true,
+          allowBypassGeneration: updated.policy.allowBypassGeneration === true,
+          allowHostDomDrawer: updated.policy.allowHostDomDrawer === true,
+          allowStExtensions: updated.policy.allowStExtensions === true,
+        });
+      }
+      await loadSharedBundle(sessionId, (path) => api(path, {}, SESSION_RESOURCE_TIMEOUT_MS), { force: true });
+      if (activeSessionRef.current === sessionId) setSharedBundleOwner(sessionId);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+  }, [sessionId, cardTrust.cardContentHash]);
   // effect 启动新包请求前的首帧也要隔离旧会话脚本。
   const ownedSessionBundle = sharedBundleOwner === sessionId ? sessionBundle : EMPTY_BUNDLE;
 
@@ -1959,6 +2547,16 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       && e.declaration.content.kind === 'session-runtime'
       && e.declaration.sessionRunId === sessionRunId,
   );
+  useEffect(() => {
+    if (!runtimeStageOpen) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      closeSurface('session-runtime');
+      if (sessionId) savePanelUi(storageNamespace, sessionId, 'common-core:session-host', { drawerOpen: false });
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [runtimeStageOpen, sessionId, storageNamespace]);
   // 视图登记探针（只读；供真实浏览器验收读取"为什么这样渲染"）
   useEffect(() => { installMessageViewProbe(); }, []);
   useEffect(() => { installActionBridgeProbe(); }, []);
@@ -2080,7 +2678,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       permissions: { draft: false, send: false, writeState: false },
     });
     // ③ 会话运行实例（session-runtime）：仅当本会话确实需要会话宿主时登记。
-    //    打开面板 = 把**同一个**会话实例 iframe 停靠进可见容器（DOM 移动，不重设 srcdoc、不新建运行时）。
+    //    打开面板只显示承载同一 iframe 的固定容器。
     if (WEB_CLIENT_PROFILE.scriptedCards && planSessionHost(ownedSessionBundle).needed) {
       decls.push({
         panelId: 'session-runtime', moduleId: 'common-core:session-host', title: '会话运行实例',
@@ -2227,6 +2825,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     const decl = listSurfaces().find((s) => s.declaration.panelId === panelId)?.declaration;
     if (action === 'surface.open') {
       const r = openSurface(panelId);
+      if (r.ok) setUtilityPanel(null);
       if (decl) savePanelUi(storageNamespace, decl.sessionId, decl.moduleId, { drawerOpen: true }); // UI 偏好单独写入
       if (decl?.content.kind === 'render-plan') {
         void readSessionStateProjection(decl.sessionId, decl.sessionRunId);
@@ -2390,20 +2989,26 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
 
 
   // 消息行操作稳定容器（引用不变 → React.memo 生效；字段每次渲染更新为最新闭包）
-  const msgOpsRef = useRef<MsgOps>({ regenerate: () => {}, deleteRound: () => {}, deleteFromHere: () => {} });
+  const msgOpsRef = useRef<MsgOps>({ regenerate: () => {}, disputeWorldbook: () => {}, deleteRound: () => {}, deleteFromHere: () => {} });
   msgOpsRef.current = {
     regenerate: regenerateMessage,
+    disputeWorldbook: (message) => {
+      if (!sessionId) return;
+      setWorldbookDisputeNote('');
+      setWorldbookDigestStatus(null);
+      setWorldbookStatusError('');
+      setWorldbookDispute({ sessionId, message });
+    },
     deleteRound: (r) => deleteMessagesOp(r, 'round'),
     deleteFromHere: (r) => deleteMessagesOp(r, 'fromHere'),
   };
 
   // ── GLA 交互桥：__jgfh 协议（iframe ⇄ 宿主） ──
   //  rpc：iframe/外部页经 ns.op 远程调用宿主能力，回发结果给来源帧；所有回复都必须定向到 findFrame(来源)
-  const handleRpcMessage = (e: MessageEvent, d: Extract<JgFrameMessage, { __jgfh: 'rpc' }>) => {
-    if (!d.token) return;
-    const frame = findFrame(e.source, d.token);
-    if (!frame) return;
-    const reply = (result?: unknown, error?: string) => frame.post({ __jgfh: 'rpc', id: d.id, ok: !error, result, error });
+  const dispatchCompatRpc = (
+    d: { ns: string; op: string; payload?: unknown },
+    reply: (result?: unknown, error?: string) => void,
+  ) => {
     const unsupported = (name: string) => reply(undefined, `unsupported host capability: ${name}`);
     // ── FE-06.0 最小接口策略：noop 短路 ──
     // 反例（**不得**这么做）：把 replaceMvuData / replaceVariables 全局改空操作。
@@ -2428,19 +3033,85 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
     }
     if (d.ns === 'theme' && d.op === 'get') return reply({ theme });
     if (d.ns === 'viewport' && d.op === 'get') return reply({ w: window.innerWidth, h: window.innerHeight });
-    // ai.generate：ST 前端 generateQuietPrompt → 宿主 /quiet 静默生成（不落 chat_log），回真实文本
+    // ai.generate：ST 前端 generateQuietPrompt → 受逐卡信任与预算约束的宿主 /quiet 静默生成（不落 chat_log）
     if (d.ns === 'ai' && d.op === 'generate') {
       const p = (d.payload ?? {}) as { prompt?: string };
       const prompt = String(p.prompt ?? '').trim();
       if (!prompt) return reply(undefined, 'empty generation prompt');
       if (!sessionId) return reply(undefined, 'no active session');
+      const gate = bypassBudgetRef.current.consume(sessionId, cardTrust.allowBypassGeneration);
+      if (!gate.allowed) return reply(undefined, gate.reason ?? 'bypass-generation denied');
       (async () => {
         try {
           const r = await api<{ text: string }>(`/api/session/${sessionId}/quiet`, {
             method: 'POST',
-            body: JSON.stringify({ prompt, content_mode: contentMode }),
+            body: JSON.stringify({ prompt, content_mode: contentMode, compatRpc: true }),
           });
           reply({ text: r.text });
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'message' && d.op === 'addOne') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      if (!cardTrust.allowOptionalPlugins && !cardTrust.allowStExtensions) {
+        return reply(undefined, 'message.addOne not trusted (enable allowOptionalPlugins or allowStExtensions)');
+      }
+      const p = (d.payload ?? {}) as { sourceScript?: string; message?: { role?: string; mes?: string; content?: string; is_user?: boolean; is_system?: boolean } };
+      const msg = p.message ?? {};
+      const role = msg.role === 'user' || msg.is_user ? 'user' : (msg.role === 'system' || msg.is_system ? 'system' : 'assistant');
+      const content = String(msg.content ?? msg.mes ?? '').trim();
+      if (!content) return reply(undefined, 'empty compat message');
+      (async () => {
+        try {
+          const r = await api<{ ok: boolean; id: number; round: number }>(`/api/session/${encodeURIComponent(sessionId)}/compat-message`, {
+            method: 'POST',
+            body: JSON.stringify({ role, content, sourceScript: p.sourceScript ?? 'compat-rpc' }),
+          });
+          reply(r);
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'macros' && d.op === 'save') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      const p = (d.payload ?? {}) as { macros?: Record<string, unknown> };
+      const macros = p.macros && typeof p.macros === 'object' ? p.macros : {};
+      (async () => {
+        try {
+          const r = await api<{ ok: boolean; values: Record<string, unknown> }>(`/api/session/${encodeURIComponent(sessionId)}/variables-replace`, {
+            method: 'POST',
+            body: JSON.stringify({ values: { __st_macros__: JSON.stringify(macros) } }),
+          });
+          reply({ ok: r.ok, values: r.values ?? {} });
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'slash' && d.op === 'execute') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      const p = (d.payload ?? {}) as { script?: string };
+      const script = typeof p.script === 'string' ? p.script.trim() : '';
+      if (!script) return reply(undefined, 'empty script');
+      (async () => {
+        try {
+          const r = await api<{
+            ok: boolean;
+            pipe: string;
+            setVars: Record<string, unknown>;
+            delVars: string[];
+            actions: Array<{ type: string; text?: string; content?: string }>;
+          }>(`/api/session/${encodeURIComponent(sessionId)}/compat-slash`, {
+            method: 'POST',
+            body: JSON.stringify({ script, content_mode: contentMode }),
+          });
+          for (const act of r.actions ?? []) {
+            if (act.type === 'send' && act.text) {
+              if (cardTrust.allowOptionalPlugins || cardTrust.allowStExtensions) sendText(act.text);
+              else applyBranch(act.text);
+            }
+          }
+          reply(r);
         } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
       })();
       return;
@@ -2490,16 +3161,134 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       })();
       return;
     }
+    if (d.ns === 'ext' && d.op === 'getSettings') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      (async () => {
+        try {
+          const r = await api<{ settings: Record<string, unknown> }>(`/api/session/${encodeURIComponent(sessionId)}/st-extension-settings`);
+          reply({ settings: r.settings ?? {} });
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'ext' && d.op === 'saveSettings') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      if (!cardTrust.allowStExtensions) return reply(undefined, 'st extensions not trusted (allowStExtensions=false)');
+      const p = (d.payload ?? {}) as { settings?: Record<string, unknown> };
+      (async () => {
+        try {
+          const r = await api<{ ok: boolean; settings: Record<string, unknown> }>(`/api/session/${encodeURIComponent(sessionId)}/st-extension-settings`, {
+            method: 'POST',
+            body: JSON.stringify({ settings: p.settings ?? {} }),
+          });
+          reply(r);
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'assets' && d.op === 'loadPage') {
+      const p = (d.payload ?? {}) as { url?: unknown };
+      const targetUrl = String(p.url ?? '').trim();
+      if (!/^https?:\/\//i.test(targetUrl)) return reply(undefined, 'assets.loadPage requires http(s) url');
+      (async () => {
+        try {
+          const r = await api<{ ok?: boolean; url?: string; html?: string; error?: string }>('/api/assets/page', {
+            method: 'POST',
+            body: JSON.stringify({ url: targetUrl }),
+          });
+          if (r.error) return reply(undefined, r.error);
+          const resolved = resolveRelativeRefs(String(r.html ?? ''), String(r.url || targetUrl)).html;
+          const prepared = await prepareAssetCapabilities(resolved);
+          const rewritten = planResourceRewrite(resolved, prepared.mode === 'secured'
+            ? { assetUrls: prepared.urls, failClosed: true, secureContentSource: prepared.secureContentSource }
+            : {}).html;
+          reply({ ok: true, url: String(r.url || targetUrl), html: rewritten });
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'chat' && d.op === 'get') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      const p = (d.payload ?? {}) as { start?: number; end?: number; includeSwipes?: boolean };
+      const qs = new URLSearchParams();
+      if (typeof p.start === 'number') qs.set('start', String(p.start));
+      if (typeof p.end === 'number') qs.set('end', String(p.end));
+      if (p.includeSwipes === false) qs.set('include_swipes', '0');
+      const sid = sessionId;
+      (async () => {
+        try {
+          const q = qs.toString();
+          const r = await api<{ messages: unknown[] }>(`/api/session/${encodeURIComponent(sid)}/compat-chat${q ? `?${q}` : ''}`);
+          reply({ messages: r.messages ?? [] });
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'chat' && d.op === 'set') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      const p = (d.payload ?? {}) as { updates?: unknown[] };
+      const sid = sessionId;
+      (async () => {
+        try {
+          const r = await api<{ ok: boolean; updatedIds: number[]; activeSwipeId: number }>(`/api/session/${encodeURIComponent(sid)}/compat-chat/set`, {
+            method: 'POST',
+            body: JSON.stringify({ updates: Array.isArray(p.updates) ? p.updates : [] }),
+          });
+          await fetchHistory(sid, activationEpochRef.current);
+          notifyHostEvent('message', { event: 'MESSAGE_UPDATED', swipeId: r.activeSwipeId });
+          reply(r);
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'chat' && d.op === 'create') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      const p = (d.payload ?? {}) as { messages?: unknown[] };
+      const sid = sessionId;
+      (async () => {
+        try {
+          const r = await api<{ ok: boolean; createdIds: number[] }>(`/api/session/${encodeURIComponent(sid)}/compat-chat/create`, {
+            method: 'POST',
+            body: JSON.stringify({ messages: Array.isArray(p.messages) ? p.messages : [] }),
+          });
+          await fetchHistory(sid, activationEpochRef.current);
+          reply(r);
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
+    if (d.ns === 'chat' && d.op === 'delete') {
+      if (!sessionId) return reply(undefined, 'no active session');
+      const p = (d.payload ?? {}) as { messageIds?: unknown[] };
+      const sid = sessionId;
+      (async () => {
+        try {
+          const r = await api<{ ok: boolean; deletedServerIds: number[] }>(`/api/session/${encodeURIComponent(sid)}/compat-chat/delete`, {
+            method: 'POST',
+            body: JSON.stringify({ messageIds: Array.isArray(p.messageIds) ? p.messageIds : [] }),
+          });
+          await fetchHistory(sid, activationEpochRef.current);
+          reply(r);
+        } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
+      })();
+      return;
+    }
     if (d.ns === 'prompt' && d.op === 'setExtensionPrompt') return unsupported('prompt.setExtensionPrompt');
     if (d.ns === 'message' && d.op === 'lastId') {
       return reply({ id: messages.reduce((max, m) => Math.max(max, m.id), 0) });
     }
+    const readSessionWorldbooks = async (): Promise<string[]> => {
+      const cfg = await api<{ config: { worldbooks?: string[]; effectiveWorldbooks?: string[] } }>(`/api/session/${sessionId}/config`);
+      if (Array.isArray(cfg.config?.effectiveWorldbooks) && cfg.config.effectiveWorldbooks.length > 0) {
+        return cfg.config.effectiveWorldbooks;
+      }
+      return Array.isArray(cfg.config?.worldbooks) ? cfg.config.worldbooks : [];
+    };
     if (d.ns === 'worldbook' && d.op === 'names') {
       if (!sessionId) return reply(undefined, 'no active session');
       (async () => {
         try {
-          const cfg = await api<{ config: { worldbooks?: string[] } }>(`/api/session/${sessionId}/config`);
-          const selected = Array.isArray(cfg.config?.worldbooks) ? cfg.config.worldbooks : [];
+          const selected = await readSessionWorldbooks();
           reply({ primary: selected[0] ?? null, selected });
         } catch (err) { reply(undefined, (err as Error).message.slice(0, 120)); }
       })();
@@ -2510,8 +3299,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       const p = (d.payload ?? {}) as { name?: string };
       (async () => {
         try {
-          const cfg = await api<{ config: { worldbooks?: string[] } }>(`/api/session/${sessionId}/config`);
-          const selected = Array.isArray(cfg.config?.worldbooks) ? cfg.config.worldbooks : [];
+          const selected = await readSessionWorldbooks();
           const file = String(p.name ?? selected[0] ?? '').trim();
           if (!file) return reply({ file: '', entries: [] });
           const wb = await api<{ file: string; entries: unknown[]; revision: string }>(`/api/session/${sessionId}/worldbook-entries?name=${encodeURIComponent(file)}`);
@@ -2528,8 +3316,7 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       if (changed.length === 0) return reply(undefined, 'changed is empty');
       (async () => {
         try {
-          const cfg = await api<{ config: { worldbooks?: string[] } }>(`/api/session/${sessionId}/config`);
-          const selected = Array.isArray(cfg.config?.worldbooks) ? cfg.config.worldbooks : [];
+          const selected = await readSessionWorldbooks();
           const file = String(p.name ?? selected[0] ?? '').trim();
           const cacheKey = `${sessionId}:${file}`;
           let revision = worldbookRevisionRef.current.get(cacheKey);
@@ -2639,6 +3426,13 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
       ? `未登记 rpc ${d.ns}.${d.op}（FE-06.0 接口策略默认拒绝）`
       : `rpc ${d.ns}.${d.op} 声明为 ${policy.mode} 但未实现（不静默放行）`);
   };
+  const handleRpcMessage = (e: MessageEvent, d: Extract<JgFrameMessage, { __jgfh: 'rpc' }>) => {
+    if (!d.token) return;
+    const frame = findFrame(e.source, d.token);
+    if (!frame) return;
+    const reply = (result?: unknown, error?: string) => frame.post({ __jgfh: 'rpc', id: d.id, ok: !error, result, error });
+    dispatchCompatRpc(d, reply);
+  };
   const frameMsgHandlerRef = useRef({ sendText, applyBranch, handleRpc: handleRpcMessage });
   frameMsgHandlerRef.current = { sendText, applyBranch, handleRpc: handleRpcMessage };
   // 模块单例：GalStage/ChoiceOverlay 经 getGalRuntime() 取稳定发送入口（不破 memo）
@@ -2662,54 +3456,187 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
   }, []);
 
   // 导演模式：文本选区浮动按钮（启用条件=已有会话）+ 探窗目标（点击 🎬 时快照选区传入弹窗）
-  const { sel: directorSel, dismiss: dismissDirector } = useTextSelectionDirector(Boolean(sessionId));
-  const [directorTarget, setDirectorTarget] = useState<TextSelection | null>(null);
-  const [creativeDirectorTarget, setCreativeDirectorTarget] = useState<TextSelection | null>(null);
+  const directorScope = sessionRunId + '/' + contentMode;
+  const [scriptRun, setScriptRun] = useState<{
+    id: string; active: boolean;
+    jump?: { scope: string; link: ScreenplayLink };
+    production?: { scope: string; target: ProductionTarget };
+  } | null>(null);
+  const scriptLoaded = !!sessionId && scriptRun?.id === sessionRunId
+    && (!scriptRun.production || scriptRun.production.scope === directorScope);
+  const showingScript = tab === 'chat' && scriptLoaded && scriptRun?.active === true;
+  const bodyArt = useBodyArt(sessionId, artHistory, [sessionRunId, showingScript, utilityPanel === 'art'].join(':'), contentMode);
+  const [directorRequest, setDirectorRequest] = useState<{
+    scope: string; kind: 'storyboard' | 'creative'; selection: TextSelection; initialCreativeId?: string; initialStoryLink?: ScreenplayLink;
+  } | null>(null);
+  const directorTarget = directorRequest?.scope === directorScope ? directorRequest : null;
+  const { sel: candidate, dismiss: dismissDirector } = useTextSelectionDirector(
+    !!sessionId && tab === 'chat' && !showingScript && !directorTarget && !busy, directorScope,
+  );
+  const directorSel = candidate?.messageId && !messages.some(m => m.serverId === candidate.messageId
+    && m.role === candidate.role && m.round === candidate.round) ? null : candidate;
+  useEffect(() => {
+    setDirectorRequest(current => current?.scope === directorScope ? current : null);
+    setScriptRun(run => {
+      if (run?.production && run.production.scope !== directorScope) return null;
+      return run?.jump && run.jump.scope !== directorScope ? { id: run.id, active: run.active } : run;
+    });
+  }, [directorScope]);
+  // A later reply may be streaming. Only the row being replaced is unavailable.
+  const produceMessage = useCallback((messageId: number, round: number) => {
+    if (!sessionId || sessionRunRef.current.runId !== sessionRunId || !canManageMedia()) return;
+    const origin = messagesRef.current.find(m => m.serverId === messageId && m.role === 'assistant' && m.round === round);
+    if (!origin || generationTargetRef.current?.round === round) return;
+    setDirectorRequest(null); dismissDirector(); setUtilityPanel(null); closeMobileNav();
+    setScriptRun({ id: sessionRunId, active: true, production: { scope: directorScope, target: { messageId, round } } });
+  }, [sessionId, sessionRunId, directorScope, dismissDirector, closeMobileNav]);
+  const onProduce = canManageMedia() ? produceMessage : undefined;
+  // Detach the old page before submitting an update. Even a lost confirmation
+  // response can mean the old message IDs now refer to a different branch.
+  const beforePackUpdate = (sid: string): string | undefined => {
+    if (resumeLoading || busy || generationGate.active || worldbookSettingsSaving) {
+      return '会话正在切换、生成或保存中，请稍后再更新。';
+    }
+    if (activeSessionRef.current !== sid) return;
+    if (sid !== sessionId || pendingImages.length) return '请先处理输入框中尚未发送的图片。';
+    if (input) {
+      try {
+        const stored = readComposerDraft(localStorage, storageNamespace.draftKey(sid, 'composer'));
+        if (stored?.text !== input) return '输入框与本地草稿不一致，请先另存输入文字，再更新会话。';
+      } catch {
+        return '无法核对本地草稿，请先另存输入文字，再更新会话。';
+      }
+    }
+    resumeSeqRef.current += 1;
+    generationMonitorSeqRef.current += 1;
+    activateSession(null);
+    setMessages([]);
+    setSharedBundleOwner('');
+    setSessionRuleOwner('');
+    setScriptRun(null);
+    setStreamCompleted(false);
+    setTab('setup');
+  };
+  const visitTask = (link: ScreenplayLink, reopen=false) => {
+    if (!sessionId || sessionRunRef.current.runId !== sessionRunId) return;
+    const origin=messages.find(m => m.serverId === link.messageId && m.role === 'assistant' && m.round > 0);
+    if (!origin) {
+      setError('此创作对应的正文已不在当前会话中。');
+      return;
+    }
+    if(reopen){
+      dismissDirector(); setUtilityPanel(null);
+      setDirectorRequest({scope:directorScope,kind:'storyboard',initialStoryLink:link,
+        selection:{x:0,y:0,text:'',messageKey:toMessageKey(origin.round,'assistant'),messageId:link.messageId,
+          round:origin.round,role:'assistant'}});
+      return;
+    }
+    setDirectorRequest(null); dismissDirector(); setUtilityPanel(null); selectMobileTab('chat');
+    setScriptRun({ id: sessionRunId, active: true, jump: { scope: directorScope, link: { ...link } } });
+  };
+  const viewScreenplay = (link:ScreenplayLink) => { if(directorTarget)visitTask(link); };
+  const [characterWorkshop, setCharacterWorkshop] = useState<{ sessionId: string; jobId?: string } | null>(null);
+  const [voiceWorkshopSession, setVoiceWorkshopSession] = useState<string | null>(null);
+  const [voicePrefSync, setVoicePrefSync] = useState(0);
+  const [voiceWorkshopTab, setVoiceWorkshopTab] = useState<'read' | 'voices' | 'folder'>('read');
+  const [voiceWorkshopBackend,setVoiceWorkshopBackend]=useState<TtsBackend>();
+  const [voiceWorkshopMessage, setVoiceWorkshopMessage] = useState<number | undefined>();
+  const [scriptReading, setScriptReading] = useState<ScriptReading | undefined>();
+  useEffect(()=>{setVoiceWorkshopSession(null);setScriptReading(undefined);},[directorScope]);
+  const setUtilityOpen = (panel: NonNullable<typeof utilityPanel>, open: boolean) => {
+    if (open) {
+      for (const entry of listSurfaces()) {
+        if (entry.visible && entry.declaration.sessionRunId === sessionRunId) {
+          handleSurfaceAction(entry.declaration.panelId, 'surface.close');
+        }
+      }
+    }
+    setUtilityPanel(current => open ? panel : current === panel ? null : current);
+  };
+  const openWorldbookSettings = () => setUtilityOpen('worldbook', true);
+  const openVoiceWorkshop = useCallback((tab: 'read' | 'voices' | 'folder' = 'read', messageId?: number, backend?:TtsBackend) => {
+    setVoiceWorkshopBackend(backend);
+    if (!sessionId && tab === 'read') return;
+    setScriptReading(undefined);
+    setCharacterWorkshop(null); setUtilityPanel(null); setVoiceWorkshopTab(tab); setVoiceWorkshopMessage(messageId); setVoiceWorkshopSession(sessionId || '');
+  },[sessionId]);
+  const readMessage = useCallback((messageId: number) => openVoiceWorkshop('read',messageId),[openVoiceWorkshop]);
+  const openCharacterWorkshop = (jobId?: string) => {
+    if (!sessionId) return;
+    setVoiceWorkshopSession(null); setUtilityPanel(null); setCharacterWorkshop({sessionId,jobId});
+  };
+
+  const turnSummary = turnState && (
+    <div className="status-box">
+      <div className="status-head">
+        <span className="status-round">第 {turnState.round} 轮</span>
+        <span className="status-event">{turnState.event_type}</span>
+        {turnState.nsfw_lock.locked && <span className="tag tag-locked">NSFW 锁定 · R{turnState.nsfw_lock.round}</span>}
+      </div>
+      <div className="status-section-title" title="剧情热度指标：每回合自然冷却，实质推进才抬升；不是主角生命/能力数值">剧情推进（热度槽）</div>
+      <div className="bars bars-compact">
+        {(['personal', 'accident', 'main', 'erotic'] as const).map((k) => {
+          const value = Math.max(0, Math.min(100, Number(turnState.bars[k] ?? 0)));
+          const progress = turnState.bar_progress?.round === turnState.round ? turnState.bar_progress : null;
+          const requested = progress?.requested[k] ?? 0;
+          const decay = progress?.decay?.[k] ?? 0;
+          const applied = progress?.delta[k] ?? 0;
+          const clamped = progress?.saturated.includes(k) === true;
+          return (
+            <div key={k} className="bar-row">
+              <span className="bar-label">{k === 'personal' ? '个人' : k === 'accident' ? '意外' : k === 'main' ? '主线' : '情欲'}</span>
+              <div className="bar-track"><div className="bar-fill" style={{ width: `${value}%` }} /></div>
+              <span className="bar-val">{value}</span>
+              {(requested !== 0 || decay !== 0) && (
+                <span
+                  className={`bar-delta ${applied < 0 ? 'bar-delta--down' : ''}`}
+                  title={`请求 ${requested > 0 ? '+' : ''}${requested}｜自然冷却 ${decay}｜净 ${applied > 0 ? '+' : ''}${applied}`}
+                >
+                  {applied > 0 ? '+' : ''}{applied}{decay !== 0 && requested !== 0 ? `（冷却${decay}）` : ''}{clamped ? '（受限）' : ''}
+                </span>
+              )}
+              {value >= 100 && <span className="bar-full">已满</span>}
+            </div>
+          );
+        })}
+      </div>
+      {turnState.protagonist && (
+        <div className="protagonist-status">
+          <div className="status-section-title">
+            主角状态 · {turnState.protagonist.name}
+            <span className="status-asof">核对至 R{turnState.protagonist.asOfRound} · 最近变化 R{turnState.protagonist.lastChangedRound}</span>
+          </div>
+          {turnState.protagonist.entries.length > 0 ? (
+            <dl className="protagonist-fields">
+              {turnState.protagonist.entries.slice(0, 6).map((entry) => (
+                <div key={`${entry.field}:${entry.updatedRound}`}>
+                  <dt>{entry.field}</dt><dd>{entry.value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : <div className="status-empty">尚无已确认的主角状态字段</div>}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <div className="layout">
       {/* DSH 插件可视化加载器：发现的启用 DSH UI 插件自动注入其 widget.js（常驻，不随 tab 切换卸载） */}
       {WEB_CLIENT_PROFILE.remoteWidgets ? <DshWidgetLoader /> : null}
-      {/* FE-04-C 会话级执行宿主：唯一的会话脚本持有者（不随消息轮换；切会话才重建）。
-          FE-06.0：iframe **固定挂载**在这个舞台容器里（绝不迁移 DOM）—— 实测 DOM 迁移会让子文档被重建。
-          需要"抽屉形态"时只切换外层容器的 data-open（显示/定位/尺寸由 CSS 表现），实例始终存活。 */}
-      <div className="jg-surface-stage" data-open={runtimeStageOpen ? '1' : '0'} data-stage="session-host">
-        <div className="jg-surface-stage-head">会话运行实例（固定挂载 · 打开/关闭只改外层容器）</div>
-        {WEB_CLIENT_PROFILE.scriptedCards
-          ? <SessionHost sessionId={sessionId} sessionRunId={sessionRunId} bundle={ownedSessionBundle} />
-          : null}
-      </div>
-      {/* FE-05.1 通用可见表面：同一会话运行实例上的受控面板（打开/关闭只切可见性） */}
-      <SurfaceHost
-        sessionId={sessionId}
-        sessionRunId={sessionRunId}
-        projections={projections}
-        onAction={handleSurfaceAction}
-        renderContent={(d, active) => {
-          if (d.content.kind === 'external-page' && WEB_CLIENT_PROFILE.scriptedCards) {
-            return (
-              <ExternalPage
-                url={d.content.url}
-                target={{ sessionId: d.sessionId, sessionRunId: d.sessionRunId }}
-                active={active}
-              />
-            );
-          }
-          // 标准测试面板（仅 ?jgTestPanel=1 时登记）——按钮全部走同一 action bridge 与生产路由
-          if (d.panelId === TEST_PANEL_ID) {
-            return (
-              <TestPanel
-                panelId={d.panelId}
-                onAction={handleSurfaceAction}
-                busy={busy}
-                subscribed={isPanelSubscribed(d.panelId)}
-                results={testResults}
-              />
-            );
-          }
-          return null;
-        }}
-      />
+      {assetPreloadPrompt ? (
+        <AssetPreloadPrompt
+          target={assetPreloadPrompt}
+          onClose={() => setAssetPreloadPrompt(null)}
+          onSkipForever={(ref) => {
+            try { localStorage.setItem(buildAssetPreloadSkipKey(storageNamespace.preferenceKey('gla'), ref), '1'); } catch { /* ignore */ }
+            setAssetPreloadPrompt(null);
+          }}
+          onCompleted={() => {
+            window.dispatchEvent(new CustomEvent('jg-assets-updated'));
+          }}
+        />
+      ) : null}
       {!adultOk && (
         <div className="adult-overlay">
           <div className="adult-box">
@@ -2780,6 +3707,9 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
               className="story-box--mobile"
               content={storyIndex}
               branches={storyBranches}
+              directorCue={storyDirectorCue}
+              clues={storyClues}
+              branchDetails={storyBranchDetails}
               round={storyDisplayRound}
               loading={storyLoading}
               error={storyError}
@@ -2825,13 +3755,13 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
             <button onClick={() => logger.download()} title="下载前端日志（.log）">📄</button>
           </div>
         </div>
-        <div className="modebar">
-          <label>模式</label>
+        {sessionId && tab !== 'setup' && <div className="modebar">
+          <label>当前会话</label>
           <select value={contentMode} data-pref="content-mode" onChange={(e) => setContentMode(e.target.value as 'nsfw' | 'nsf')}>
             <option value="nsfw">NSFW</option>
             <option value="nsf">NSF</option>
           </select>
-        </div>
+        </div>}
         {/* FE-05.4：界面偏好（**用户配置决定渲染路线**，不按卡名强制；与剧情变量分离存储） */}
         <div className="modebar">
           <label title="场景区段默认渲染路线（通用偏好，不针对特定卡片）">界面</label>
@@ -2849,64 +3779,15 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
             卡面保活
           </label>
         </div>
-        {turnState && (
-          <div className="status-box">
-            <div className="status-head">
-              <span className="status-round">第 {turnState.round} 轮</span>
-              <span className="status-event">{turnState.event_type}</span>
-              {turnState.nsfw_lock.locked && <span className="tag tag-locked">NSFW 锁定 · R{turnState.nsfw_lock.round}</span>}
-            </div>
-            <div className="status-section-title" title="剧情热度指标：每回合自然冷却，实质推进才抬升；不是主角生命/能力数值">剧情推进（热度槽）</div>
-            <div className="bars bars-compact">
-              {(['personal', 'accident', 'main', 'erotic'] as const).map((k) => {
-                const value = Math.max(0, Math.min(100, Number(turnState.bars[k] ?? 0)));
-                const progress = turnState.bar_progress?.round === turnState.round ? turnState.bar_progress : null;
-                const requested = progress?.requested[k] ?? 0;
-                const decay = progress?.decay?.[k] ?? 0;
-                const applied = progress?.delta[k] ?? 0;
-                const clamped = progress?.saturated.includes(k) === true;
-                return (
-                  <div key={k} className="bar-row">
-                    <span className="bar-label">{k === 'personal' ? '个人' : k === 'accident' ? '意外' : k === 'main' ? '主线' : '情欲'}</span>
-                    <div className="bar-track"><div className="bar-fill" style={{ width: `${value}%` }} /></div>
-                    <span className="bar-val">{value}</span>
-                    {(requested !== 0 || decay !== 0) && (
-                      <span
-                        className={`bar-delta ${applied < 0 ? 'bar-delta--down' : ''}`}
-                        title={`请求 ${requested > 0 ? '+' : ''}${requested}｜自然冷却 ${decay}｜净 ${applied > 0 ? '+' : ''}${applied}`}
-                      >
-                        {applied > 0 ? '+' : ''}{applied}{decay !== 0 && requested !== 0 ? `（冷却${decay}）` : ''}{clamped ? '（受限）' : ''}
-                      </span>
-                    )}
-                    {value >= 100 && <span className="bar-full">已满</span>}
-                  </div>
-                );
-              })}
-            </div>
-            {turnState.protagonist && (
-              <div className="protagonist-status">
-                <div className="status-section-title">
-                  主角状态 · {turnState.protagonist.name}
-                  <span className="status-asof">核对至 R{turnState.protagonist.asOfRound} · 最近变化 R{turnState.protagonist.lastChangedRound}</span>
-                </div>
-                {turnState.protagonist.entries.length > 0 ? (
-                  <dl className="protagonist-fields">
-                    {turnState.protagonist.entries.slice(0, 6).map((entry) => (
-                      <div key={`${entry.field}:${entry.updatedRound}`}>
-                        <dt>{entry.field}</dt><dd>{entry.value}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                ) : <div className="status-empty">尚无已确认的主角状态字段</div>}
-              </div>
-            )}
-          </div>
-        )}
+        {turnSummary}
         {storyAvailable && (
           <StoryIndexPanel
             className="story-box--desktop"
             content={storyIndex}
             branches={storyBranches}
+            directorCue={storyDirectorCue}
+            clues={storyClues}
+            branchDetails={storyBranchDetails}
             round={storyDisplayRound}
             loading={storyLoading}
             error={storyError}
@@ -2921,35 +3802,40 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
           sessionId={sessionId}
           contentMode={contentMode}
           refreshKey={`${turnState?.round ?? 0}:${busy ? 'busy' : 'idle'}`}
+          runtime={runtime}
+          busy={busy || worldbookSettingsSaving}
           onMaintenanceTruthChanged={() => setMaintenanceTruthRefreshKey((value) => value + 1)}
         />
         <h2>角色卡</h2>
         <ul>
           <li><button onClick={() => selectMobileTab('setup')} disabled={busy}>＋ 新建会话（选卡/世界书/预设）</button></li>
-          {cards.map((c) => (
-            <li key={c.id}>
-              <button onClick={() => { selectMobileTab('setup'); setError(''); }} disabled={busy}>{c.name.replace(/\.json$/, '')}</button>
-            </li>
-          ))}
         </ul>
-        <h2>会话</h2>
+        <h2 style={{display:'flex',alignItems:'center',justifyContent:'space-between'}}>会话
+          {canPack && <button type="button" disabled={busy} style={{width:'auto',padding:'5px 10px'}}
+            onClick={() => { setConfirmDel(null); closeMobileNav(); setSessionPack('import'); }}>导入会话包</button>}
+        </h2>
         <ul>
           {sessions.map((s) => (
             <li key={s.id} className="session-row">
               <button
                 className={`session-del${confirmDel === s.id ? ' session-del-confirm' : ''}`}
-                title={!s.revision ? '会话快照不可用，暂不能删除' : (confirmDel === s.id ? '再点一次确认删除（历史不可恢复）' : '删除本会话')}
+                title={!s.revision ? '会话文件存在，但内容暂时无法核验；请先排查，暂不能删除' : (confirmDel === s.id ? '再点一次确认删除（历史不可恢复）' : '删除本会话')}
                 onClick={() => deleteSession(s)} disabled={busy || !s.revision}
               >{confirmDel === s.id ? '✕' : '🗑'}</button>
               <button className="session-resume" onClick={() => { setConfirmDel(null); closeMobileNav(); resumeSession(s.id); }} disabled={busy || resumingSessionId === s.id}>
                 <span className="session-name">{s.name}</span>
-                {(s.start || s.preview) && <span className="session-start">{s.start || s.preview}</span>}
+                {!s.revision
+                  ? <span className="session-start" title="会话文件仍在，但内容暂时无法核验；请先排查，不要删除或覆盖。">暂时无法读取 · 文件仍在</span>
+                  : (s.start || s.preview) && <span className="session-start">{s.start || s.preview}</span>}
                 <span className="session-meta">
                   {s.round !== undefined && s.round > 0 && <span className="session-round">R{s.round}</span>}
                   {s.createdAt && <span className="session-time">{formatSessionTime(s.createdAt)}</span>}
                   {resumingSessionId === s.id && <span className="session-round">恢复中</span>}
                 </span>
               </button>
+              {canPack && <button type="button" className="mini-btn" style={{padding:'0 6px',textAlign:'center',fontSize:12}}
+                aria-label={'导出会话包 · '+s.name} title="导出会话包" disabled={busy || !s.revision || !!resumingSessionId}
+                onClick={() => { setConfirmDel(null); closeMobileNav(); setSessionPack(s); }}>导出</button>}
             </li>
           ))}
         </ul>
@@ -2958,13 +3844,12 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         <div className="tabbar">
           <button className={tab === 'chat' ? 'tab-active' : ''} onClick={() => selectMobileTab('chat')}>对话</button>
           <button className={tab === 'memory' ? 'tab-active' : ''} onClick={() => selectMobileTab('memory')}>记忆</button>
-          <button className={tab === 'provider' ? 'tab-active' : ''} onClick={() => selectMobileTab('provider')}>Provider</button>
+          <button className={tab === 'provider' ? 'tab-active' : ''} onClick={() => { setProviderRoutingScope(undefined); selectMobileTab('provider'); }}>Provider</button>
           <button className={tab === 'assets' ? 'tab-active' : ''} onClick={() => selectMobileTab('assets')}>资产</button>
           <button className={tab === 'editor' ? 'tab-active' : ''} onClick={() => selectMobileTab('editor')}>编辑</button>
           <button className={tab === 'skills' ? 'tab-active' : ''} onClick={() => selectMobileTab('skills')}>技能</button>
           <button className={tab === 'plugins' ? 'tab-active' : ''} onClick={() => selectMobileTab('plugins')}>插件</button>
           <button className={tab === 'quality' ? 'tab-active' : ''} onClick={() => selectMobileTab('quality')}>质量</button>
-          <button className={tab === 'promotion' ? 'tab-active' : ''} onClick={() => selectMobileTab('promotion')}>发布</button>
         </div>
         {error && <p className="error">{error}</p>}
       </aside>
@@ -2975,212 +3860,472 @@ export function App({ storageNamespace }: { storageNamespace: ClientStorageNames
         onMouseDown={startSidebarDrag}
         title="拖动调整侧栏宽度"
       />
-      <main ref={mobileMainRef} className="chat">
-        {failedCandidate?.sessionId === sessionId && (
-          <details className="connection-recovery">
-            <summary>查看未提交的候选正文</summary>
-            <p>本正文未写入会话、记忆或角色状态，可选择文字复制。</p>
-            <textarea readOnly value={failedCandidate.prose} aria-label="未提交的候选正文" rows={10} style={{ width: '100%' }} />
-          </details>
-        )}
-        {(!online || recoveryNotice) && (
-          <div className={`connection-recovery${online ? '' : ' connection-recovery--offline'}`} role="status" aria-live="polite">
-            {!online ? '手机当前离线；草稿保留在本设备，联网后可继续。' : recoveryNotice}
-          </div>
-        )}
-        {tab === 'setup' ? (
-          <SessionSetup storageNamespace={storageNamespace} onCreated={onSessionCreated} onCardsChanged={refreshCards} />
-        ) : tab === 'memory' ? (
-          // AM-05：面板真实可见 + 会话就绪 → 自动读取（无需手动刷新）；
-          // 挂载即"打开"、卸载即"关闭"（关闭时面板自行取消在途读取与订阅）
-          <MemoryConsole
-            sessionId={sessionId}
-            sessionRunId={sessionRunId}
-            sessionReady={!!sessionId}
-            visible={tab === 'memory'}
-            refreshKey={maintenanceTruthRefreshKey}
-          />
-        ) : tab === 'provider' ? (
-          <ProviderPanel />
-        ) : tab === 'assets' ? (
-          <AssetsPanel sessionId={sessionId} />
-        ) : tab === 'editor' ? (
-          <EditorPanel />
-        ) : tab === 'skills' ? (
-          <SkillsPanel />
-        ) : tab === 'plugins' ? (
-          <PluginsPanel />
-        ) : tab === 'quality' ? (
-          <QualityPanel sessionId={sessionId} />
-        ) : tab === 'promotion' ? (
-          <PromotionPanel sessionId={sessionId ?? undefined} />
-        ) : (
-          <>
-            <div className="messages" ref={scrollRef}>
-              {busy && (
-                <div className="gen-timer" title="从点击发送开始计时">
-                  <span className="gen-timer-spin" /> {turnProgress ? turnProgressLabel(turnProgress.phase) : '正在生成'}… <b>{genSeconds.toFixed(1)}s</b>
-                </div>
-              )}
-              <ErrorBoundary scope="render" onReset={() => { if (sessionId) void fetchHistory(sessionId); }}>
-              {(resumeLoading || (sessionId && !sessionResourcesReady)) && (
-                <div className='empty'>{resumeLoading ? '正在恢复会话…' : '正在加载当前会话卡面资源…'}</div>
-              )}
-              {!resumeLoading && !sessionId && (
-                <div className='empty'>从左侧选择一张角色卡开始对话</div>
-              )}
-              {!resumeLoading && sessionResourcesReady && messages.length === 0 && !busy && (
-                <div className="empty">{resumeLoading ? '正在恢复会话…' : '从左侧选择一张角色卡开始对话'}</div>
-              )}
-              {sessionResourcesReady && (() => {
-                const target = streamTargetRef.current;
-                const lastAssistantRound = messages.reduce((mx, x) => (x.role === 'assistant' ? Math.max(mx, x.round) : mx), 0);
-                const lastIdx = messages.length - 1;
-                return messages.map((m, i) => {
-                  const streaming = busy && !!target && !!m.content
-                    && ((target.kind === 'id' && m.id === target.id)
-                        || (target.kind === 'round' && m.round === target.round && m.role === 'assistant'));
-                  const isLastAssistant = m.role === 'assistant' && lastAssistantRound > 0 && m.round === lastAssistantRound;
-                  const key = toMessageKey(m.round, m.role);
-                  // FE-05.4：历史页面轻量挂载策略（距离底部 / 展开 / 当前交互目标）
-                  const mountPlan = planHistoryMount({
-                    distanceFromBottom: lastIdx - i,
-                    inViewport: visibleMessageKeys.has(key),
-                    expanded: expandedMsgs.has(key),
-                    interactive: streaming || isLastAssistant,
-                    streaming,
-                  }, historyMountOpts);
-                  return (
-                    <ErrorBoundary key={m.id} scope={'message-' + key}>
-                      <MessageRow
-                        m={m}
-                        busy={busy}
-                        streaming={streaming}
-                        isLastAssistant={isLastAssistant}
-                        showRaw={showRaw}
-                        regexRules={renderRules}
-                        ops={msgOpsRef.current}
-                        streamingMsgRef={streamingMsgRef}
-                        registerAnchor={register}
-                        sessionId={sessionId}
-                        sessionRunId={sessionRunId}
-                        preferredSceneUi={viewPrefs.sceneUi}
-                        mountPlan={mountPlan}
-                        onExpandHistory={(k) => setExpandedMsgs((prev) => new Set(prev).add(k))}
-                      />
-                    </ErrorBoundary>
-                  );
-                });
-              })()}
+      <main ref={mobileMainRef} className="chat" data-page={tab} data-script={showingScript || undefined}>
+        <div className="chat-page">
+          {scriptLoaded && sessionId && (
+            <section className="script-host" aria-label="剧本演绎" hidden={!showingScript}>
+              <ErrorBoundary scope="screenplay" key={sessionRunId+contentMode} onReset={() => setScriptRun(null)}>
+                <ArtPartition.Provider value={contentMode}>
+                  <React.Suspense fallback={<div className="sc-bar" role="status">正在加载剧本演绎…</div>}>
+                    <ScreenplayView sessionId={sessionId} partition={contentMode} active={showingScript && voiceWorkshopSession===null} messages={messages}
+                      productionTarget={scriptRun?.production?.target} layoutKey={storageNamespace.preferenceKey('production-layout')}
+                      jumpTo={scriptRun?.jump?.scope === directorScope ? scriptRun.jump.link : undefined}
+                      onRead={reading => { openVoiceWorkshop('read',reading.messageId); setScriptReading(reading); }} />
+                  </React.Suspense>
+                </ArtPartition.Provider>
               </ErrorBoundary>
-              {busy && !messages.some((m) => m.role === 'assistant' && m.content === '') && (
-                <div className="msg assistant"><div className="bubble typing">思考中…</div></div>
+            </section>
+          )}
+          {/* Recovery may have completed in another tab while this device retained the candidate ID. */}
+          {failedCandidate?.sessionId === sessionId && !messages.some(m =>
+            m.role === 'assistant' && m.round > 0 && m.serverId && m.content === failedCandidate.prose) && (
+            <details className="connection-recovery" open>
+              <summary>查看未提交的候选正文</summary>
+              <p>本正文未写入会话、记忆或角色状态，可选择文字复制。</p>
+              <textarea readOnly value={failedCandidate.prose} aria-label="未提交的候选正文" rows={10} style={{ width: '100%' }} />
+            </details>
+          )}
+          {(!online || showWorldbookLaneFailure || recoveryNotice) && (
+            <div className={`connection-recovery${online ? '' : ' connection-recovery--offline'}`} role="status" aria-live="polite">
+              {!online ? '手机当前离线；草稿保留在本设备，联网后可继续。'
+                : showWorldbookLaneFailure ? sseFailureMessage({ code: 'worldbook_preparation_lane_closed' }, '')
+                  : recoveryNotice}
+              {online && showWorldbookLaneFailure && worldbookLaneFailure?.preserveComposerDraft && (
+                <p>原草稿和继续草稿均已保留。</p>
               )}
-              <div ref={bottomRef} />
+              {online && showWorldbookLaneFailure && mobileLayout && (
+                <> <button type="button" onClick={openMobileNav}>打开侧栏查看 Agent 状态</button></>
+              )}
             </div>
-            <MessageRuler
-              messages={historyForSpy}
-              activeKey={activeKey}
-              sessionKey={sessionId}
-              onJump={scrollToKey}
+          )}
+          {tab === 'setup' ? (
+            <>
+              {canPack && !sessionId && <div style={{display:'flex',gap:12,alignItems:'center',flexWrap:'wrap',padding:'14px 20px 0'}}>
+                <button className="setup-item" type="button" disabled={busy} onClick={() => setSessionPack('import')}>导入会话包</button>
+                <span className="muted">从另一台设备继续创作</span>
+              </div>}
+              <SessionSetup partition={contentMode} sessionId={sessionId ?? undefined} storageNamespace={storageNamespace} onCreated={onSessionCreated} />
+            </>
+          ) : tab === 'memory' ? (
+            // AM-05：面板真实可见 + 会话就绪 → 自动读取（无需手动刷新）；
+            // 挂载即"打开"、卸载即"关闭"（关闭时面板自行取消在途读取与订阅）
+            <MemoryConsole
+              sessionId={sessionId}
+              sessionRunId={sessionRunId}
+              sessionReady={!!sessionId}
+              visible={tab === 'memory'}
+              refreshKey={maintenanceTruthRefreshKey}
             />
-            {messages.length > 0 && showJumpButton && jumpKey && (
-              <button
-                className="jump-to-latest"
-                onClick={() => { scrollToKey(jumpKey); dismissJump(); }}
-              >
-                查看新回复 ↓
-              </button>
-            )}
-            {replanSuggestion && (
-              <div className="replan-card">
-                <strong>🎬 重写方向建议</strong>
-                <span>{replanSuggestion}</span>
-                <button className="op-btn" onClick={() => setReplanSuggestion('')}>收起</button>
-              </div>
-            )}
-            <div
-              className={`inputbar${dragImageOver ? ' inputbar-drag' : ''}`}
-              onDragOver={(e) => {
-                if (Array.from(e.dataTransfer.items).some((it) => it.type.startsWith('image/'))) {
-                  e.preventDefault();
-                  setDragImageOver(true);
-                }
-              }}
-              onDragLeave={() => setDragImageOver(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDragImageOver(false);
-                void addImageFiles(e.dataTransfer.files);
-              }}
-            >
-              <label className="edit-check" title="显示原始文本（含 <think>/<UpdateVariable> 等标记）">
-                <input type="checkbox" checked={showRaw} onChange={(e) => setShowRaw(e.target.checked)} />
-                显示原文
-              </label>
-              <div className="composer">
-                {pendingImages.length > 0 && (
-                  <div className="image-tray">
-                    {pendingImages.map((img) => (
-                      <div className="image-chip" key={img.id}>
-                        <img src={img.dataUrl} alt={img.name} />
-                        <span>{img.name}</span>
-                        <button type="button" title="移除图片" onClick={() => setPendingImages((xs) => xs.filter((x) => x.id !== img.id))}>×</button>
-                      </div>
-                    ))}
+          ) : tab === 'provider' ? (
+            <>
+              <ProviderPanel sessionId={sessionId} />
+              <AgentProviderRoutingControl key={providerRoutingScope ?? 'default'} refreshKey="provider" initialScope={providerRoutingScope} />
+            </>
+          ) : tab === 'assets' ? (
+            <AssetsPanel sessionId={sessionId} />
+          ) : tab === 'editor' ? (
+            <EditorPanel />
+          ) : tab === 'skills' ? (
+            <SkillsPanel />
+          ) : tab === 'plugins' ? (
+            <PluginsPanel />
+          ) : tab === 'quality' ? (
+            <QualityPanel sessionId={sessionId} />
+          ) : (
+            <>
+              <div className="messages" ref={scrollRef} hidden={showingScript}>
+                {busy && (
+                  <div className="gen-timer" title="从点击发送开始计时">
+                    <span className="gen-timer-spin" /> {turnProgress ? turnProgressLabel(turnProgress.phase) : '正在生成'}… <b>{genSeconds.toFixed(1)}s</b>
                   </div>
                 )}
-              <textarea
-                ref={inputRef}
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onPaste={(e) => {
-                  const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
-                  if (files.length > 0) {
-                    e.preventDefault();
-                    void addImageFiles(files);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
-                  if (e.key === 'Escape' && busy) { e.preventDefault(); stopGenerating(); }
-                }}
-                placeholder={sessionId ? '输入你的行动或对话…' : '请先选择角色卡'}
-                rows={2}
-              />
+                <ErrorBoundary scope="render" onReset={() => { if (sessionId) void fetchHistory(sessionId); }}>
+                {(resumeLoading || (sessionId && !sessionResourcesReady)) && (
+                  <div className='empty'>{resumeLoading ? '正在恢复会话…' : '正在加载当前会话卡面资源…'}</div>
+                )}
+                {!resumeLoading && !sessionId && (
+                  <div className='empty'>从左侧选择一张角色卡开始对话</div>
+                )}
+                {!resumeLoading && sessionResourcesReady && messages.length === 0 && !busy && (
+                  <div className="empty">还没有正文。输入第一条指令，或发送“开始”。</div>
+                )}
+                {sessionResourcesReady && (() => {
+                  const target = streamTargetRef.current;
+                  const lastAssistantRound = messages.reduce((mx, x) => (x.role === 'assistant' ? Math.max(mx, x.round) : mx), 0);
+                  const lastIdx = messages.length - 1;
+                  return messages.map((m, i) => {
+                    const streaming = busy && !!target && !!m.content
+                      && ((target.kind === 'id' && m.id === target.id)
+                          || (target.kind === 'round' && m.round === target.round && m.role === 'assistant'));
+                    const isLastAssistant = m.role === 'assistant' && lastAssistantRound > 0 && m.round === lastAssistantRound;
+                    const key = toMessageKey(m.round, m.role);
+                    // FE-05.4：历史页面轻量挂载策略（距离底部 / 展开 / 当前交互目标）
+                    const mountPlan = planHistoryMount({
+                      distanceFromBottom: lastIdx - i,
+                      inViewport: visibleMessageKeys.has(key),
+                      expanded: expandedMsgs.has(key),
+                      interactive: streaming || isLastAssistant,
+                      streaming,
+                    }, historyMountOpts);
+                    return (
+                      <ErrorBoundary key={m.id} scope={'message-' + key}>
+                        <MessageRow
+                          m={m}
+                          busy={busy}
+                          streaming={streaming}
+                          isLastAssistant={isLastAssistant}
+                          worldEcho={isLastAssistant ? turnState?.worldEcho : undefined}
+                          illustration={m.role === 'assistant' && m.serverId ? bodyArt.illustration(m.serverId, m.content) : undefined}
+                          gallery={m.role === 'assistant' && m.serverId ? bodyArt.gallery(m.serverId, m.content) : undefined}
+                          artPartition={contentMode}
+                          showRaw={showRaw}
+                          regexRules={renderRules}
+                          presetBodyRules={sessionRuleOwner === sessionId ? sessionPresetBodyRules : null}
+                          ops={msgOpsRef.current}
+                          streamingMsgRef={streamingMsgRef}
+                          registerAnchor={register}
+                          sessionId={sessionId}
+                          sessionRunId={sessionRunId}
+                          preferredSceneUi={viewPrefs.sceneUi}
+                          mountPlan={mountPlan}
+                          onExpandHistory={(k) => setExpandedMsgs((prev) => new Set(prev).add(k))}
+                          onRead={readMessage}
+                          onProduce={busy && generationTargetRef.current?.round === m.round ? undefined : onProduce}
+                        />
+                      </ErrorBoundary>
+                    );
+                  });
+                })()}
+                </ErrorBoundary>
+                {busy && !messages.some((m) => m.role === 'assistant' && m.content === '') && (
+                  <div className="msg assistant"><div className="bubble typing">思考中…</div></div>
+                )}
+                <div ref={bottomRef} />
               </div>
+              {!showingScript && <MessageRuler
+                messages={historyForSpy}
+                activeKey={activeKey}
+                sessionKey={sessionId}
+                onJump={scrollToKey}
+              />}
+              {!showingScript && messages.length > 0 && showJumpButton && jumpKey && (
+                <button
+                  className="jump-to-latest"
+                  onClick={() => { scrollToKey(jumpKey); dismissJump(); }}
+                >
+                  查看新回复 ↓
+                </button>
+              )}
+              {replanSuggestion && (
+                <div className="replan-card">
+                  <strong>🎬 重写方向建议</strong>
+                  <span>{replanSuggestion}</span>
+                  <button className="op-btn" onClick={() => setReplanSuggestion('')}>收起</button>
+                </div>
+              )}
+              {policyRecovery?.sessionId === sessionId && (
+                <section className="policy-recovery-card" aria-labelledby="policy-recovery-title">
+                  <div className="policy-recovery-heading">
+                    <strong id="policy-recovery-title">{policyRecovery.empty ? '上游未返回可用正文' : '原请求被内容政策拒绝'}</strong>
+                    <button type="button" onClick={() => dismissPolicyRecovery(policyRecovery.sessionId)} disabled={busy}>收起</button>
+                  </div>
+                  <p>如有候选，可在「显示原文」旁打开「正文判断」检查能否直接恢复。没有正文时可编辑下方草稿。</p>
+                  {!policyRecovery.empty && <>
+                  <p>服务方未指出具体触发内容。原草稿仍保留在输入框中；可检查上下文，或编辑下面的中性继续草稿。</p>
+                  <details className="policy-recovery-sources">
+                    <summary>查看当前上下文来源</summary>
+                    <p>这里只能查看当前会话快照，无法重建失败时的完整请求，也不能据此认定哪项违反政策。</p>
+                    {!policyRecovery.runId ? <p>未找到这次请求的记录，暂无来源概览。</p>
+                      : policyRecoveryReview?.sessionId !== sessionId || policyRecoveryReview.runId !== policyRecovery.runId
+                        || policyRecoveryReview.status === 'loading' ? <p role="status">正在读取来源概览…</p>
+                      : policyRecoveryReview.status !== 'ready' ? <p>来源概览暂时不可用。可在会话设置、世界书和记忆面板中检查内容。</p>
+                      : <ul>{policyRecoveryReview.review?.sources.slice(0, 30).map((source) => (
+                        <li key={source.id}>{source.label}：{source.status === 'unavailable' ? '暂不可用'
+                          : `${source.itemCount} 项${source.status === 'metadata-only' ? '（仅配置记录）' : ''}`}</li>
+                      ))}</ul>}
+                  </details>
+                  </>}
+                  <label htmlFor="policy-recovery-draft">方案一 · 继续草稿（发送前可编辑）</label>
+                  <textarea id="policy-recovery-draft" value={policyRecovery.text} maxLength={8_000} rows={3}
+                    onChange={(event) => updatePolicyRecoveryText(event.target.value)} disabled={busy}
+                    aria-describedby="policy-recovery-send-note" />
+                  <p id="policy-recovery-send-note">确认后仅将这段文字作为新消息发送，不附带输入框中的图片。已有历史和上下文仍按当前设置发送，因此仍可能被拒绝。</p>
+                  <div className="policy-recovery-actions">
+                    <button type="button" onClick={() => void sendPolicyRecovery()}
+                      disabled={busy || !sessionResourcesReady || !online || !policyRecovery.text.trim()}>
+                      确认并发送继续草稿
+                    </button>
+                    <span>不会改写已有历史，原草稿不会被替换。</span>
+                  </div>
+                </section>
+              )}
+            </>
+          )}
+        </div>
+        {/* FE-04-C 会话级执行宿主：唯一的会话脚本持有者（不随消息轮换；切会话才重建）。
+            FE-06.0：iframe **固定挂载**在这个舞台容器里（绝不迁移 DOM）—— 实测 DOM 迁移会让子文档被重建。
+            需要"抽屉形态"时只切换外层容器的 data-open（显示/定位/尺寸由 CSS 表现），实例始终存活。 */}
+        <div className="jg-surface-stage" data-open={runtimeStageOpen ? '1' : '0'} data-stage="session-host">
+          <div className="jg-surface-stage-head">
+            <span>会话运行实例（侧栏沙箱抽屉）</span>
+            <div className="jg-trust-bar">
               <button
-                className={busy ? 'btn-stop' : ''}
-                onClick={busy ? stopGenerating : send}
-                disabled={!sessionId || (!busy && !sessionResourcesReady) || stopping}
-              >
-                {busy ? (stopping ? '停止中…' : '停止') : '发送'}
-              </button>
+                type="button"
+                className="jg-trust-pill"
+                data-active={cardTrust.allowOptionalPlugins ? '1' : '0'}
+                onClick={() => void toggleCardTrust({ allowOptionalPlugins: !cardTrust.allowOptionalPlugins, allowHostDomDrawer: !cardTrust.allowOptionalPlugins })}
+              >可选大插件</button>
+              <button
+                type="button"
+                className="jg-trust-pill"
+                data-active={cardTrust.allowBypassGeneration ? '1' : '0'}
+                onClick={() => void toggleCardTrust({ allowBypassGeneration: !cardTrust.allowBypassGeneration })}
+              >旁路生成</button>
+              <button
+                type="button"
+                className="jg-trust-pill"
+                data-active={cardTrust.allowStExtensions ? '1' : '0'}
+                onClick={() => void toggleCardTrust({ allowStExtensions: !cardTrust.allowStExtensions })}
+              >ST扩展</button>
+              <button
+                type="button"
+                className="surface-close jg-stage-close"
+                title="收起抽屉（只隐藏，不重启运行实例）"
+                aria-label="收起会话运行实例"
+                onClick={() => handleSurfaceAction('session-runtime', 'surface.close')}
+              >收起 ✕</button>
             </div>
-          </>
+          </div>
+          {WEB_CLIENT_PROFILE.scriptedCards
+            ? <SessionHost sessionId={sessionId} sessionRunId={sessionRunId} bundle={ownedSessionBundle} drawerOpen={runtimeStageOpen} />
+            : null}
+          {WEB_CLIENT_PROFILE.scriptedCards && cardTrust.allowStExtensions && stExtensions.length > 0
+            ? <StExtensionHost sessionId={sessionId} extensions={stExtensions} onRpc={(msg, r) => dispatchCompatRpc(msg, r)} />
+            : null}
+        </div>
+        {/* FE-05.1 通用可见表面：同一会话运行实例上的受控面板（打开/关闭只切可见性） */}
+        <SurfaceHost
+          leading={tab === 'chat' && sessionId && (
+            <div className="script-mode" role="group" aria-label="导演模式">
+              <button type="button" aria-pressed={!showingScript} onClick={() => setScriptRun(prev => prev && {id:prev.id,active:false})}>正文</button>
+              <button type="button" aria-pressed={showingScript} onClick={() => {
+                dismissDirector(); setUtilityPanel(null); setScriptRun({id:sessionRunId,active:true});
+              }}>剧本演绎</button>
+              <BackstageDrawer
+                key={sessionId + ':' + sessionRunId}
+                sessionId={sessionId}
+                api={api}
+                counts={runtime.data?.l2.backstage}
+                onThreadsChanged={() => {
+                  runtime.refresh();
+                  if (!busy && !storyLoading && turnState?.round) void fetchStoryIndex(sessionId, turnState.round);
+                }}
+              />
+              {showingScript && <span>{busy ? '正文生成中，切回正文可停止' : '每轮一幕 · 独立编辑'}</span>}
+            </div>
+          )}
+          sessionId={sessionId}
+          sessionRunId={sessionRunId}
+          overview={sessionId && <SessionOverview runtime={runtime} sessionId={sessionId}>{turnSummary}</SessionOverview>}
+          projections={projections}
+          onAction={handleSurfaceAction}
+          renderContent={(d, active) => {
+            if (d.content.kind === 'external-page' && WEB_CLIENT_PROFILE.scriptedCards) {
+              return (
+                <ExternalPage
+                  url={d.content.url}
+                  target={{ sessionId: d.sessionId, sessionRunId: d.sessionRunId }}
+                  active={active}
+                />
+              );
+            }
+            // 标准测试面板（仅 ?jgTestPanel=1 时登记）——按钮全部走同一 action bridge 与生产路由
+            if (d.panelId === TEST_PANEL_ID) {
+              return (
+                <TestPanel
+                  panelId={d.panelId}
+                  onAction={handleSurfaceAction}
+                  busy={busy}
+                  subscribed={isPanelSubscribed(d.panelId)}
+                  results={testResults}
+                />
+              );
+            }
+            return null;
+          }}
+        />
+        <VoiceRuntimeControl open={utilityPanel === 'voice'} onOpenChange={open => setUtilityOpen('voice', open)}
+          hasSession={!!sessionId} sessionId={sessionId ?? ''} partition={contentMode} syncKey={voicePrefSync} onOpenWorkshop={(tab,backend)=>openVoiceWorkshop(tab,undefined,backend)}>
+          {sessionId && <VoiceAutoPlayer sessionId={sessionId} partition={contentMode} version={sessionRunId} />}
+        </VoiceRuntimeControl>
+        <CreativeTaskDock key={directorScope} sessionId={sessionId} open={utilityPanel === 'creative'} onOpenChange={open => setUtilityOpen('creative', open)}
+          partition={contentMode} messages={messages} onViewScreenplay={visitTask} onOpenStoryboard={link=>visitTask(link,true)}
+          onOpenVoice={() => openVoiceWorkshop()} onOpenCharacterLearning={openCharacterWorkshop} onOpenCreative={id => {
+            setUtilityPanel(null);
+            setDirectorRequest({ scope: directorScope, kind: 'creative', initialCreativeId: id,
+              selection: { x: 0, y: 0, text: '', messageKey: '', round: 0, role: 'assistant' } });
+          }} />
+        {tab === 'chat' && sessionId && <ComfyDock key={directorScope} feed={bodyArt.feed}
+          open={utilityPanel==='art'} onOpenChange={open=>setUtilityOpen('art',open)}/>}
+        {tab === 'chat' && sessionId && <WorldbookQuickSettings key={sessionId} sessionId={sessionId}
+          open={utilityPanel === 'worldbook'} onOpen={openWorldbookSettings} onClose={closeWorldbookSettings}
+          onModeSavingChange={setWorldbookSettingsSaving} onProviderSettings={() => {
+            setProviderRoutingScope('worldbook-refinement'); selectMobileTab('provider');
+          }} />}
+        {tab === 'chat' && (
+          <div
+            className={`inputbar${dragImageOver ? ' inputbar-drag' : ''}`}
+            onDragOver={(e) => {
+              if (Array.from(e.dataTransfer.items).some((it) => it.type.startsWith('image/'))) {
+                e.preventDefault();
+                setDragImageOver(true);
+              }
+            }}
+            onDragLeave={() => setDragImageOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragImageOver(false);
+              void addImageFiles(e.dataTransfer.files);
+            }}
+          >
+            <label className="edit-check" title="显示原始文本（含 <think>/<UpdateVariable> 等标记）">
+              <input type="checkbox" checked={showRaw} onChange={(e) => setShowRaw(e.target.checked)} />
+              显示原文
+            </label>
+            <BodyRuleMenu key={sessionId} sessionId={sessionId ?? ''} api={api}
+              sample={messages.findLast(m => m.role === 'assistant')?.content ?? ''}
+              busy={busy || !sessionResourcesReady || !online || worldbookSettingsSaving}
+              recover={id => void sendText('恢复未提交的候选正文', 'send', [], true, id)} />
+            <button type="button" className="character-workshop-entry" disabled={!sessionId}
+              onClick={() => openCharacterWorkshop()}
+              title="在后台创建角色，不影响当前对话">角色工坊</button>
+            <div className="composer">
+              {pendingImages.length > 0 && (
+                <div className="image-tray">
+                  {pendingImages.map((img) => (
+                    <div className="image-chip" key={img.id}>
+                      <img src={img.dataUrl} alt={img.name} />
+                      <span>{img.name}</span>
+                      <button type="button" title="移除图片" onClick={() => setPendingImages((xs) => xs.filter((x) => x.id !== img.id))}>×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            <textarea
+              ref={inputRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onPaste={(e) => {
+                const files = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith('image/'));
+                if (files.length > 0) {
+                  e.preventDefault();
+                  void addImageFiles(files);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+                if (e.key === 'Escape' && busy) { e.preventDefault(); stopGenerating(); }
+              }}
+              placeholder={sessionId ? '输入你的行动或对话…' : '请先选择角色卡'}
+              rows={2}
+            />
+            </div>
+            <button
+              className={busy ? 'btn-stop' : ''}
+              onClick={busy ? stopGenerating : send}
+              disabled={!sessionId || (!busy && (!sessionResourcesReady || worldbookSettingsSaving)) || stopping}
+            >
+              {busy ? (stopping ? '停止中…' : '停止') : '发送'}
+            </button>
+          </div>
         )}
       </main>
 
-      {directorSel && !busy && (
+      {worldbookDispute && worldbookDispute.sessionId === sessionId && (
+        <div role="dialog" aria-modal="true" aria-label="质疑世界书设定"
+          style={{ position: 'fixed', inset: 0, zIndex: 1000, display: 'grid', placeItems: 'center', background: 'rgba(0,0,0,.55)' }}>
+          <div style={{ background: 'var(--bg, #202126)', color: 'var(--text, #eee)', padding: 20, borderRadius: 10, width: 'min(90vw, 480px)', maxHeight: '80vh', overflow: 'auto' }}>
+            <h3>质疑设定</h3>
+            <p>退回本轮相关设定的原版并重新生成；后台会根据备注补漏精炼。</p>
+            <label>遗漏的细节（可选）<input value={worldbookDisputeNote} maxLength={2000}
+              onChange={event => setWorldbookDisputeNote(event.target.value)} placeholder="例如：漏了冷却时间限制" style={{ width: '100%' }} /></label>
+            {worldbookStatusError && <p role="alert">{worldbookStatusError}</p>}
+            {worldbookDigestStatus?.latestDispatch && <details>
+              <summary>最近一轮装配记录 · 第 {worldbookDigestStatus.latestDispatch.round} 轮 · {worldbookDigestStatus.latestDispatch.entries.length} 条</summary>
+              {worldbookDigestStatus.latestDispatch.nonsexual && <p>本轮采用非性化设定。</p>}
+              {worldbookDigestStatus.latestDispatch.entries.map(entry => <p key={entry.entryId}>#{entry.entryId} · {
+                { 'shared-digest': '共享简档', 'session-digest': '会话补漏版', 'local-digest': '本地简档', 'short-source': '简短设定',
+                  'explicit-raw': '已选原版', 'full-source': '完整条目', 'full-reviewed': '完整条目（非性化整理）' }[entry.projection] ?? entry.projection
+              }</p>)}
+            </details>}
+            {worldbookDigestStatus?.pinned_raw.map(entry => (
+              <p key={entry.entryId}>{entry.comment || `条目 ${entry.entryId}`} · 已锁定原版 · v{entry.revision} {entry.status !== 'ready' && `（${entry.status}）`}
+                <button className="op-btn op-btn-text" disabled={busy || entry.status !== 'ready'} onClick={() => {
+                  const sid = worldbookDispute.sessionId;
+                  void api<NonNullable<typeof worldbookDigestStatus>>(`/api/session/${sid}/worldbook/unpin`, {
+                    method: 'POST', body: JSON.stringify({ entryIds: [entry.entryId] }),
+                  }).then(status => { if (activeSessionRef.current === sid) setWorldbookDigestStatus(status); })
+                    .catch(error => setWorldbookStatusError((error as Error).message));
+                }}>切回新版精炼</button>
+              </p>
+            ))}
+            <div style={{ display: 'flex', gap: 8, marginTop: 16 }}>
+              <button onClick={() => setWorldbookDispute(null)}>取消</button>
+              <button disabled={busy} onClick={() => {
+                const target = worldbookDispute.message;
+                setWorldbookDispute(null);
+                void regenerateMessage(target, { note: worldbookDisputeNote.trim() || undefined });
+              }}>退回原版并重新生成</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {directorSel && !busy && !showingScript && (
         <><button
           className="director-float"
           style={{ left: directorSel.x, top: directorSel.y }}
-          onClick={() => { setDirectorTarget(directorSel); dismissDirector(); }}
-          title="🎬 导演模式：基于该片段 + 剧情上下文生成分镜"
+          onClick={() => { setDirectorRequest({ scope: directorScope, kind: 'storyboard', selection: directorSel }); dismissDirector(); }}
+          title="选区导演 · 用选中文字和剧情上下文生成分镜、运镜和起止画面"
         >🎬</button><button className="director-float" style={{ left: directorSel.x + 48, top: directorSel.y }}
-          onClick={() => { setCreativeDirectorTarget(directorSel); dismissDirector(); }} title="改编创作">改编</button></>
+          onClick={() => { setDirectorRequest({ scope: directorScope, kind: 'creative', selection: directorSel }); dismissDirector(); }} title="改编创作 · 按整轮设计两种演法，比较走位、动作和声音节奏">改编</button></>
       )}
 
-      {creativeDirectorTarget && sessionId && <CreativeDirectorModal sessionId={sessionId} selection={creativeDirectorTarget}
-        onClose={() => setCreativeDirectorTarget(null)} />}
+      {canPack && sessionPack && <ErrorBoundary scope="session-pack" onReset={() => setSessionPack(null)}>
+        <React.Suspense fallback={<div role="status">正在打开会话包…</div>}>
+          <SessionPackDialog session={sessionPack === 'import' ? undefined : sessionPack}
+            activeId={sessionId} hasPendingImages={pendingImages.length > 0} beforeUpdate={beforePackUpdate}
+            existingIds={sessions.map(s => s.id)} onImported={refreshSessions} onClose={() => setSessionPack(null)} />
+        </React.Suspense>
+      </ErrorBoundary>}
 
-      <DirectorModal
-        open={Boolean(directorTarget && sessionId)}
+      {directorTarget?.kind === 'creative' && sessionId && <CreativeDirectorModal sessionId={sessionId}
+        key={directorTarget.initialCreativeId ?? directorTarget.selection.messageKey}
+        selection={directorTarget.selection} initialCreativeId={directorTarget.initialCreativeId}
+        onViewScreenplay={viewScreenplay} onClose={() => setDirectorRequest(null)} />}
+
+      {characterWorkshop && sessionId === characterWorkshop.sessionId && <CharacterLearningModal key={characterWorkshop.sessionId} sessionId={characterWorkshop.sessionId}
+        initialJobId={characterWorkshop.jobId} onClose={() => setCharacterWorkshop(null)} />}
+
+      {voiceWorkshopSession !== null && (sessionId || '') === voiceWorkshopSession && <VoiceWorkshopModal
+        key={JSON.stringify([sessionRunId,contentMode,voiceWorkshopSession,scriptReading])}
+        sessionId={voiceWorkshopSession}
+        screenplay={scriptReading && {sourceDigest:scriptReading.sourceDigest,revision:scriptReading.revision}}
+        initialTab={voiceWorkshopTab} initialBackend={voiceWorkshopBackend}
+        initialMessageId={voiceWorkshopMessage}
+        partition={contentMode} messages={scriptReading ? [{id:scriptReading.messageId,label:`第 ${scriptReading.round} 幕`}] : messages.filter(m => m.role === 'assistant' && Number.isSafeInteger(m.serverId) && (m.serverId ?? 0) > 0)
+          .map(m => ({ id: m.serverId!, label: `第 ${m.round} 轮` }))} onClose={() => { setVoiceWorkshopSession(null); setVoicePrefSync(n => n + 1); }} />}
+
+      {directorTarget?.kind === 'storyboard' && sessionId && <DirectorModal
+        open
         sessionId={sessionId}
-        selection={directorTarget}
-        onClose={() => setDirectorTarget(null)}
+        partition={contentMode}
+        initialStoryLink={directorTarget.initialStoryLink}
+        selection={directorTarget.selection}
+        onViewScreenplay={viewScreenplay}
+        onClose={() => setDirectorRequest(null)}
         onSaved={refreshSessions}
-      />
+      />}
     </div>
   );
 }

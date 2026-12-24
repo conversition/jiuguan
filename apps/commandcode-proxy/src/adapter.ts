@@ -364,7 +364,7 @@ async function streamResponse(
     thinkingSignature,
   );
   const writeState = { started: false };
-  const bufferedAnthropicStart: string[] = [];
+  const bufferedStart: string[] = [];
   try {
     await consumeNdjson(
       response,
@@ -374,16 +374,15 @@ async function streamResponse(
       async (event) => {
         const frames = translator.pushEvent(event);
         if (
-          prepared.protocol === 'anthropic'
-          && !writeState.started
+          !writeState.started
           && !OUTPUT_EVENT_TYPES.has(String(ownValue(event, 'type') ?? ''))
         ) {
-          bufferedAnthropicStart.push(...frames);
+          bufferedStart.push(...frames);
           return;
         }
         await writeFrames(
           res,
-          [...bufferedAnthropicStart.splice(0), ...frames],
+          [...bufferedStart.splice(0), ...frames],
           writeState,
         );
       },
@@ -396,7 +395,7 @@ async function streamResponse(
     }
     await writeFrames(
       res,
-      [...bufferedAnthropicStart, ...final.frames],
+      [...bufferedStart, ...final.frames],
       writeState,
     );
     if (!res.writableEnded) res.end();

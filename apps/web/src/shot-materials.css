@@ -1,0 +1,59 @@
+.sc-visual-references .sc-row, .sc-use-video .sc-row, .sc-coverage-dialog .sc-row {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.sc-visual-references button[aria-pressed="true"] {
+  border-color: var(--accent-ink);
+  color: var(--accent-ink);
+  background: var(--bg-hover);
+}
+.sc-visual-brief {
+  display: grid;
+  grid-template-columns: max-content minmax(0,1fr);
+  margin: 8px 0;
+  gap: 6px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.sc-visual-brief dt { color: var(--ink-3); }
+.sc-visual-brief dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sc-ref-choices { max-height: 28dvh; overflow: auto; }
+.sc-inspector .sc-ref-choices label { flex-direction: row; align-items: center; padding: 6px; }
+.sc-use-video { width: 100%; }
+.sc-use-video summary { color: var(--accent-ink); cursor: pointer; padding-block: 7px; }
+.sc-coverage-dialog[open] {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  width: min(560px,94vw);
+  max-height: 90dvh;
+  gap: 12px;
+  margin: auto;
+  padding: clamp(12px,3vw,22px);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--ink-1);
+  background: var(--bg-card);
+  box-shadow: 0 18px 64px #0004;
+  box-sizing: border-box;
+  overflow: auto;
+}
+.sc-coverage-dialog::backdrop { background: #10152288; }
+.sc-coverage-dialog .sc-coverage { min-width: 0; border: 1px solid var(--border); border-radius: 6px; }
+.sc-coverage-dialog .sc-coverage > div { max-height: 20dvh; }
+.sc-coverage-dialog .sc-coverage label { padding-block: 6px; font-variant-numeric: tabular-nums; }
+.sc-coverage-dialog strong { flex: 1; overflow-wrap: anywhere; }
+.sc-coverage-dialog [role=alert] { color: var(--warn); }
+.sc-use-video select, .sc-coverage-dialog select, .sh-dialog select { min-width: 0; max-width: 100%; }
+@media(max-width:680px){
+  .sc-coverage-dialog .sc-coverage label { min-height: 40px; }
+  .sc-visual-brief { grid-template-columns: minmax(0,1fr); gap: 2px; }
+  .sc-visual-brief dd { margin-bottom: 6px; }
+}
+.sc-shot-pictures {
+  display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+  min-width:0; margin-block:6px; color:var(--ink-3);
+}
+.sc-shot-pictures > small { font-variant-numeric:tabular-nums; }
+.sc-related .sc-art-badges { flex-basis:100%; }
+.sc-shot-pictures .sc-art-badges { flex:1 1 180px; }
+.sc-shot-pictures .sc-art-badge .sc-thumbnail { width:54px; height:38px; }

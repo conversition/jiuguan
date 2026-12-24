@@ -101,6 +101,8 @@ export type SnapshotCrashStage =
 export interface SnapshotCoordinatorOptions {
   readonly dataDir: string;
   readonly serverLock: ServerProcessLock;
+  readonly voiceDataDir?: string;
+  readonly voiceLock?: ServerProcessLock;
   readonly freeze: SnapshotFreezeAdapter;
   readonly sqlite?: SnapshotSqliteCaptureAdapter;
   readonly now?: () => string;
@@ -450,6 +452,8 @@ export function verifySnapshotDirectory(snapshotDir: string): JiuguanSnapshotMan
 
 export class SnapshotCoordinator {
   readonly #dataDir: string;
+  readonly #voiceDataDir: string;
+  readonly #voiceLock: ServerProcessLock;
   readonly #rootDir: string;
   readonly #serverLock: ServerProcessLock;
   readonly #freeze: SnapshotFreezeAdapter;
@@ -460,6 +464,15 @@ export class SnapshotCoordinator {
 
   constructor(options: SnapshotCoordinatorOptions) {
     this.#dataDir = resolve(options.dataDir);
+    this.#voiceDataDir = resolve(options.voiceDataDir ?? options.dataDir);
+    if(this.#voiceDataDir!==this.#dataDir){
+      const nested=(a:string,b:string)=>{const r=relative(a,b);return !r||r!=='..'&&!r.startsWith(`..${sep}`)&&!isAbsolute(r);};
+      if(nested(this.#dataDir,this.#voiceDataDir)||nested(this.#voiceDataDir,this.#dataDir))throw new SnapshotCoordinatorError('snapshot-invalid','snapshot 数据根不能嵌套');
+    }
+    this.#voiceLock = options.voiceLock ?? options.serverLock;
+    if (resolve(this.#voiceLock.dataDir) !== this.#voiceDataDir) {
+      throw new SnapshotCoordinatorError('snapshot-invalid', 'snapshot voiceDataDir 与 voice process lock 不一致');
+    }
     if (resolve(options.serverLock.dataDir) !== this.#dataDir) {
       throw new SnapshotCoordinatorError('snapshot-invalid', 'snapshot dataDir 与 server process lock 不一致');
     }
@@ -474,6 +487,7 @@ export class SnapshotCoordinator {
 
   recover(): void {
     this.#serverLock.assertOwned();
+    this.#voiceLock.assertOwned();
     mkdirSync(this.#rootDir, { recursive: true, mode: 0o700 });
     const intentPath = join(this.#rootDir, CAPTURE_INTENT_FILE);
     const lockPath = join(this.#rootDir, CAPTURE_LOCK_DIR);
@@ -527,6 +541,7 @@ export class SnapshotCoordinator {
 
   create(options: CreateSnapshotOptions): SnapshotCaptureResult {
     this.#serverLock.assertOwned();
+    this.#voiceLock.assertOwned();
     const plans = validatePlans(options.components);
     const snapshotId = this.#snapshotIdFactory();
     if (!SNAPSHOT_ID_RE.test(snapshotId)) {
@@ -610,8 +625,10 @@ export class SnapshotCoordinator {
       const captured: SnapshotComponentManifest[] = [];
       for (const [index, plan] of plans.entries()) {
         this.#serverLock.assertOwned();
+        this.#voiceLock.assertOwned();
         this.#freeze.assert(leaseId, snapshotId);
-        const sourcePath = assertPlainAncestorChain(this.#dataDir, plan.sourceRelativePath);
+        const sourceRoot = plan.sourceRelativePath.startsWith('voice/') ? this.#voiceDataDir : this.#dataDir;
+        const sourcePath = assertPlainAncestorChain(sourceRoot, plan.sourceRelativePath);
         if (sourcePath.startsWith(this.#rootDir + sep)) {
           throw new SnapshotCoordinatorError('snapshot-invalid', '不得把快照目录自身纳入快照');
         }
@@ -677,6 +694,7 @@ export class SnapshotCoordinator {
       crash('after-manifest');
 
       this.#serverLock.assertOwned();
+      this.#voiceLock.assertOwned();
       this.#freeze.assert(leaseId, snapshotId);
       intent = { ...intent, phase: 'publishing' };
       persistIntent();

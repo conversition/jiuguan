@@ -202,14 +202,41 @@ export function parseSharedStatus(data: unknown): SharedRuntimeStatus | null {
 
 // ── 宿主侧状态汇集（供 UI / 浏览器测试读取最近一次真实状态） ──
 let lastStatus: SharedRuntimeStatus | null = null;
+const statusByScope = new Map<'page' | 'session', SharedRuntimeStatus>();
 const statusListeners = new Set<() => void>();
 
+function sharedStatusTimestamp(st: SharedRuntimeStatus): number {
+  if (typeof st.realm?.bootAt === 'number' && Number.isFinite(st.realm.bootAt)) {
+    return st.realm.bootAt;
+  }
+  const match = /^sh-([0-9a-z]+)-/i.exec(st.instanceId);
+  if (!match) return 0;
+  const parsed = Number.parseInt(match[1], 36);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isStaleSharedStatus(incoming: SharedRuntimeStatus, current: SharedRuntimeStatus): boolean {
+  if (incoming.instanceId === current.instanceId) {
+    return (incoming.realm?.memMarker ?? 0) < (current.realm?.memMarker ?? 0);
+  }
+  return sharedStatusTimestamp(incoming) < sharedStatusTimestamp(current);
+}
+
 export function recordSharedStatus(st: SharedRuntimeStatus): void {
-  // 旧实例迟到上报：若已有更新实例的状态，忽略（instanceId 单调性由时间戳前缀保证）
-  lastStatus = st;
+  const scope: 'page' | 'session' = st.scope === 'session' ? 'session' : 'page';
+  const currentScoped = statusByScope.get(scope);
+  if (currentScoped && isStaleSharedStatus(st, currentScoped)) return;
+  statusByScope.set(scope, st);
+  if (!lastStatus || !isStaleSharedStatus(st, lastStatus)) {
+    lastStatus = st;
+  }
   for (const l of [...statusListeners]) {
     try { l(); } catch { /* ignore */ }
   }
+}
+
+export function getSharedStatus(scope: 'page' | 'session'): SharedRuntimeStatus | null {
+  return statusByScope.get(scope) ?? null;
 }
 
 export function getLastSharedStatus(): SharedRuntimeStatus | null {
@@ -223,6 +250,7 @@ export function subscribeSharedStatus(fn: () => void): () => void {
 
 export function resetSharedStatus(): void {
   lastStatus = null;
+  statusByScope.clear();
 }
 
 /**

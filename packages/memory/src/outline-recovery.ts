@@ -23,6 +23,8 @@ export interface OutlineRecoveryInput {
   context: RecallStructuredContext;
   recallHits?: readonly RecallHit[];
   budgetTokens?: number;
+  /** Preserve every selected persisted record; the caller must budget the final prompt. */
+  preserveSelectedContent?: boolean;
   recentCount?: number;
   relevantCount?: number;
   /** 防止超长会话每轮无界全表扫描；显式 AM 码会另外直查补回。 */
@@ -132,7 +134,7 @@ function safePositiveInt(value: number | undefined, fallback: number, max: numbe
     : fallback;
 }
 
-function renderLine(candidate: RankedRow): string {
+function renderLine(candidate: RankedRow, preserveSelectedContent = false): string {
   const { row, reason } = candidate;
   const round = /^R\d+$/iu.test(row.title) ? row.title.toUpperCase() : row.title;
   const source = reason === 'am-ref' ? 'AM直引'
@@ -140,7 +142,7 @@ function renderLine(candidate: RankedRow): string {
       : reason === 'lexical' ? '词面补召回'
         : '近期脊柱';
   const status = row.status && row.status !== 'active' ? `|${row.status}` : '';
-  return `[${row.code}|${source}${status}|${round || `seq-${row.seq}`}] ${row.summary.trim()}`;
+  return `[${row.code}|${source}${status}|${round || `seq-${row.seq}`}] ${preserveSelectedContent ? row.summary : row.summary.trim()}`;
 }
 
 /**
@@ -153,7 +155,7 @@ export function buildOutlineRecovery(
   mem: MemoryDb,
   input: OutlineRecoveryInput,
 ): OutlineRecoveryResult {
-  const budgetTokens = safePositiveInt(input.budgetTokens, 900, 4_000);
+  const budgetTokens = input.preserveSelectedContent ? Number.MAX_SAFE_INTEGER : safePositiveInt(input.budgetTokens, 900, 4_000);
   const recentCount = safePositiveInt(input.recentCount, 4, 12);
   const relevantCount = safePositiveInt(input.relevantCount, 4, 12);
   const maxScanRows = safePositiveInt(input.maxScanRows, 5_000, 20_000);
@@ -234,13 +236,13 @@ export function buildOutlineRecovery(
   const kept: RankedRow[] = [];
   for (const candidate of ranked) {
     const next = [...kept, candidate].sort((a, b) => a.row.seq - b.row.seq);
-    const block = open + note + next.map(renderLine).join('\n') + close;
+    const block = open + note + next.map(entry => renderLine(entry, input.preserveSelectedContent)).join('\n') + close;
     if (estimateTokens(block) > budgetTokens) continue;
     kept.push(candidate);
   }
   if (kept.length === 0) return EMPTY_RESULT;
   kept.sort((a, b) => a.row.seq - b.row.seq);
-  const block = open + note + kept.map(renderLine).join('\n') + close;
+  const block = open + note + kept.map(entry => renderLine(entry, input.preserveSelectedContent)).join('\n') + close;
   const keptCodes = new Set(kept.map((entry) => entry.row.code.toUpperCase()));
   return Object.freeze({
     block,

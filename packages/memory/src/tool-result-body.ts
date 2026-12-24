@@ -4,6 +4,7 @@ import { types } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 import type { MemoryDb } from './db.ts';
 import { SCHEMA_VERSION } from './schema.ts';
+import { SESSION_V17_PREDECESSOR_VERSION } from './session-storage-contract.ts';
 import { validateSessionAuthorityForOwnedAdapter } from './session-authority.ts';
 import { boundToolResult, type ToolResultContractMetadata } from '../../harness/public/tool-result-contract.ts';
 
@@ -133,7 +134,8 @@ export function inspectToolResultBodyStorage(db: DatabaseSync): boolean {
         .all() as Array<{ name: string; type: string; sql: string }>;
     const temporary = db.prepare("SELECT name FROM sqlite_temp_master WHERE name GLOB '*tool_result_body*' OR tbl_name='tool_result_body'").all();
     if (!marker && objects.length === 0 && temporary.length === 0) return false;
-    if (db.prepare('PRAGMA user_version').get()?.user_version !== SCHEMA_VERSION
+    const storageVersion = db.prepare('PRAGMA user_version').get()?.user_version;
+    if ((storageVersion !== SCHEMA_VERSION && storageVersion !== SESSION_V17_PREDECESSOR_VERSION)
         || marker?.value !== MARKER || objects.length !== OBJECTS.length || temporary.length) fail('storage-invalid');
     for (const expected of OBJECTS) {
         const actual = objects.find(item => item.name === expected.name);

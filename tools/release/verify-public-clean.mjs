@@ -91,6 +91,12 @@ for (const file of files) {
   let text = buffer.toString('utf8');
   text = text.replaceAll('https://your-host.your-tailnet.ts.net', 'https://example.invalid');
   text = text.replaceAll('https://pc.example.ts.net', 'https://example.invalid');
+  // Only these literal network + prefix pairs belong to the TTS address validator.
+  if (file.rel === 'apps/server/voice/tts-config.ts') {
+    for (const subnet of ["['10.0.0.0',8]", "['172.16.0.0',12]", "['192.168.0.0',16]", "['100.64.0.0',10]"]) {
+      text = text.replace(subnet, '');
+    }
+  }
   const realTailnet = /(?:https?:\/\/)?[A-Za-z0-9-]+\.[A-Za-z0-9-]+\.ts\.net/i;
   if (realTailnet.test(text)) errors.push(`${file.rel}: non-placeholder tailnet hostname`);
   for (const [label, pattern] of contentRules) {

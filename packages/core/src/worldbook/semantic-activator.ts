@@ -29,6 +29,10 @@ export function defaultActivatorOptions(): Required<SemanticActivatorOptions> {
     const v = Number(process.env[k]);
     return Number.isFinite(v) ? v : d;
   };
+  const rawMinimum = process.env.JG_WB_MIN_SEMANTIC_COSINE;
+  const minSemanticCosine = rawMinimum === undefined ? 0.5 : Number(rawMinimum);
+  if (rawMinimum !== undefined && (!rawMinimum.trim() || !Number.isFinite(minSemanticCosine)
+    || minSemanticCosine < -1 || minSemanticCosine > 1)) throw new Error('worldbook-min-semantic-cosine-invalid');
   return {
     weights: {
       keyword: num('JG_WB_W_KEYWORD', 0.35),
@@ -40,6 +44,7 @@ export function defaultActivatorOptions(): Required<SemanticActivatorOptions> {
     thresholdHigh: num('JG_WB_THRESHOLD_HIGH', 0.6),
     thresholdMedium: num('JG_WB_THRESHOLD_MEDIUM', 0.5),
     semanticTemperature: num('JG_WB_SEM_TEMP', 1.0),
+    minSemanticCosine,
   };
 }
 
@@ -130,9 +135,9 @@ export class SemanticWorldbookActivator {
       if (!entry.enabled) continue;
 
       const keywordScore = scoreKeyword(entry, context.currentInput);
-      const semanticScore = queryVec && entry.embedding
-        ? scaleSimilarity(cosine(queryVec, entry.embedding), this.options.semanticTemperature)
-        : 0;
+      const rawCosine = queryVec && entry.embedding ? cosine(queryVec, entry.embedding) : null;
+      const semanticScore = rawCosine !== null && Number.isFinite(rawCosine)
+        ? scaleSimilarity(rawCosine, this.options.semanticTemperature) : 0;
       const entityScore = this.scoreEntity(entry, activeEntities);
       // 概率信号：启用概率门时 = prob/100（0% 强拉低、100% 拉满）；未启用 = 1（中性先验，不惩罚）
       const probability = entry.useProbability ? Math.max(0, Math.min(1, entry.probability / 100)) : 1;
@@ -156,6 +161,10 @@ export class SemanticWorldbookActivator {
         });
         continue;
       }
+      // Probability is not evidence of relevance. Vector-only supplements
+      // require the raw cosine minimum; lexical/entity signals retain fusion.
+      if (keywordScore === 0 && entityScore === 0
+        && (rawCosine === null || !Number.isFinite(rawCosine) || rawCosine < this.options.minSemanticCosine)) continue;
       if (activationScore >= this.options.thresholdMedium) {
         out.push({
           entryId: entry.id,

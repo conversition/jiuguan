@@ -279,6 +279,18 @@ try {
       correction: result.correction,
       evidence: store.evidence('interactive'),
     }, null, 2));
+  } else if (command === 'reconcile-expired-started-reservation') {
+    if (valueOf('--ack') !== 'p14-expired-started-reservation-reconcile-v1') {
+      throw new Error('reconcile requires explicit p14-expired-started-reservation-reconcile-v1 acknowledgement');
+    }
+    const reservationDigest = valueOf('--reservation-digest');
+    const expectedDeadlineAt = valueOf('--expected-deadline');
+    if (!reservationDigest || !expectedDeadlineAt) throw new Error('reservation digest and expected deadline required');
+    const lane = laneOf();
+    const result = store.reconcileExpiredStartedReservation({
+      reservationDigest, lane, expectedWindowSequence: expectedWindowSequenceOf(), expectedDeadlineAt,
+    });
+    console.log(JSON.stringify({ lane, ...result, authorizationWindow: store.authorizationWindow(lane) }, null, 2));
   } else if (command === 'record-evaluation') {
     const lane = laneOf();
     const file = valueOf('--report');
@@ -305,7 +317,7 @@ try {
     });
     console.log(JSON.stringify({ lane, evidence: store.evidence(lane) }, null, 2));
   } else {
-    throw new Error('command must be status|set|kill|clear-kill|recover|reopen|recover-maintenance-capabilities|correct-known-interactive-sovereignty-defect|record-evaluation');
+    throw new Error('command must be status|set|kill|clear-kill|recover|reopen|recover-maintenance-capabilities|correct-known-interactive-sovereignty-defect|reconcile-expired-started-reservation|record-evaluation');
   }
 } finally {
   store.close();

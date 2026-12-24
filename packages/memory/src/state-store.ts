@@ -18,6 +18,7 @@
 
 import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { runSqliteTransaction } from './db.ts';
 import { CONTROL_HISTORY_EPOCH, DEFAULT_BRANCH_KEY, SCOPE_CHARACTER, SCOPE_MESSAGE, SCOPE_SESSION, SESSION_SCOPE_KEY } from './schema.ts';
 
 export interface StateScope {
@@ -156,7 +157,8 @@ function scopeKeyOf(s: StateScope, fallbackSessionKey?: string): ResolvedScope {
   if (s.kind === 'character') {
     const ns = (s.sessionKey ?? fallbackSessionKey ?? '').trim();
     if (!ns) throw new Error('character 作用域必须提供 sessionKey（会话命名空间，禁止跨局串写）');
-    if (!s.key || !/^char_[A-Za-z0-9_]+$/.test(s.key)) {
+    // The character workshop registers its generated UUIDv4 directly as character_id.
+    if (!s.key || !/^(?:char_[A-Za-z0-9_]+|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/.test(s.key)) {
       throw new Error(`非法人物作用域键：${JSON.stringify(s.key)}（应为代码分配的稳定 characterId）`);
     }
     return { scope: SCOPE_CHARACTER, key: `${ns}:${s.key}`, branch, sessionKey: ns };
@@ -237,7 +239,7 @@ export function deletePath(target: Record<string, unknown>, path: string): void 
 export class StateStore {
   constructor(
     private db: DatabaseSync,
-    private readonly transactionActive: () => boolean = () => false,
+    _transactionActive: () => boolean = () => false,
   ) {}
 
   // ── AM-02：历史代际控制（存放在 session_control，**不随剧情回滚退回**） ──
@@ -299,70 +301,74 @@ export class StateStore {
 
   /** 显式初始化（幂等：已初始化则不覆盖，返回现有版本） */
   initialize(scope: StateScope, state: Record<string, unknown>, opts: { round?: number; instanceId?: string; source?: SnapshotSource; note?: string; historyEpoch?: number; sessionKey?: string } = {}): CommitResult {
-    const r = scopeKeyOf(scope, opts.sessionKey);
-    const cur = this.read(scope);
-    if (cur.exists) return { stateVersion: cur.stateVersion, changed: [], deduped: true };
-    return this.write(r, state, {
-      round: opts.round, instanceId: opts.instanceId, changed: flatPaths(state),
-      source: opts.source ?? 'card-write', note: opts.note,
-      historyEpoch: opts.historyEpoch ?? this.historyEpoch(r.sessionKey),
+    return runSqliteTransaction(this.db, false, () => {
+      const r = scopeKeyOf(scope, opts.sessionKey);
+      const cur = this.read(scope);
+      if (cur.exists) return { stateVersion: cur.stateVersion, changed: [], deduped: true };
+      return this.write(r, state, {
+        round: opts.round, instanceId: opts.instanceId, changed: flatPaths(state),
+        source: opts.source ?? 'card-write', note: opts.note,
+        historyEpoch: opts.historyEpoch ?? this.historyEpoch(r.sessionKey),
+      });
     });
   }
 
-  /** 提交完整快照（幂等 + 乐观锁 + 实例归属 + 历史代际 + 合法前驱） */
+  /** 提交完整快照（单事务内完成幂等 + 乐观锁 + 实例归属 + 历史代际 + 合法前驱） */
   commit(input: CommitInput): CommitResult {
-    const r = scopeKeyOf(input.scope, input.sessionKey);
-    const { scope: s, key, branch } = r;
-    const intentHash = sha256(stableJson({ scope: s, key, branch, state: input.state }));
+    return runSqliteTransaction(this.db, false, () => {
+      const r = scopeKeyOf(input.scope, input.sessionKey);
+      const { scope: s, key, branch } = r;
+      const intentHash = sha256(stableJson({ scope: s, key, branch, state: input.state }));
 
-    // 幂等：同一 operationId 已提交 → 返回首次结果，不再生效
-    // （历史回执可读 ≠ 可重新应用：不同意图已被 intent_hash 拒绝）
-    if (input.operationId) {
-      const prev = this.db.prepare('SELECT state_version, changes_json, intent_hash, result_json FROM state_commit WHERE operation_id = ?')
-        .get(input.operationId) as { state_version: number; changes_json: string | null; intent_hash?: string | null; result_json?: string | null } | undefined;
-      if (prev) {
-        if (prev.intent_hash && prev.intent_hash !== intentHash) throw new StateOperationIntentConflictError(input.operationId);
-        if (prev.result_json) {
-          try {
-            const parsed = JSON.parse(prev.result_json) as CommitResult;
-            return { ...parsed, deduped: true };
-          } catch { /* legacy fallback */ }
+      // 幂等：同一 operationId 已提交 → 返回首次结果，不再生效
+      // （历史回执可读 ≠ 可重新应用：不同意图已被 intent_hash 拒绝）
+      if (input.operationId) {
+        const prev = this.db.prepare('SELECT state_version, changes_json, intent_hash, result_json FROM state_commit WHERE operation_id = ?')
+          .get(input.operationId) as { state_version: number; changes_json: string | null; intent_hash?: string | null; result_json?: string | null } | undefined;
+        if (prev) {
+          if (prev.intent_hash && prev.intent_hash !== intentHash) throw new StateOperationIntentConflictError(input.operationId);
+          if (prev.result_json) {
+            try {
+              const parsed = JSON.parse(prev.result_json) as CommitResult;
+              return { ...parsed, deduped: true };
+            } catch { /* legacy fallback */ }
+          }
+          return { stateVersion: prev.state_version, changed: parseChanges(prev.changes_json), deduped: true };
         }
-        return { stateVersion: prev.state_version, changed: parseChanges(prev.changes_json), deduped: true };
       }
-    }
 
-    const cur = this.read(input.scope);
+      const cur = this.read(input.scope);
 
-    // 历史代际：低于当前代际的候选一律拒绝（不能换成最新版本后原样再提交）
-    const controlEpoch = this.historyEpoch(r.sessionKey);
-    if (input.historyEpoch !== undefined && input.historyEpoch < controlEpoch) {
-      throw new StateEpochStaleError(input.historyEpoch, controlEpoch);
-    }
-    if (cur.historyEpoch !== undefined && input.historyEpoch !== undefined && input.historyEpoch < cur.historyEpoch) {
-      throw new StateEpochStaleError(input.historyEpoch, cur.historyEpoch);
-    }
+      // 历史代际：低于当前代际的候选一律拒绝（不能换成最新版本后原样再提交）
+      const controlEpoch = this.historyEpoch(r.sessionKey);
+      if (input.historyEpoch !== undefined && input.historyEpoch < controlEpoch) {
+        throw new StateEpochStaleError(input.historyEpoch, controlEpoch);
+      }
+      if (cur.historyEpoch !== undefined && input.historyEpoch !== undefined && input.historyEpoch < cur.historyEpoch) {
+        throw new StateEpochStaleError(input.historyEpoch, cur.historyEpoch);
+      }
 
-    // 合法前驱：源正文必须仍然存在且轮次一致（回滚后源行被删除 → 旧候选失效）
-    if (input.predecessor) this.assertPredecessor(input.predecessor);
+      // 合法前驱：源正文必须仍然存在且轮次一致（回滚后源行被删除 → 旧候选失效）
+      if (input.predecessor) this.assertPredecessor(input.predecessor);
 
-    if (input.expectedVersion !== undefined && input.expectedVersion !== cur.stateVersion) {
-      throw new StateVersionConflictError(input.expectedVersion, cur.stateVersion);
-    }
-    // 归属校验：只有当前实例可写（拒绝旧页面/旧实例的迟到写入）
-    if (cur.exists && cur.instanceId && input.instanceId && cur.instanceId !== input.instanceId) {
-      throw new StateInstanceStaleError(input.instanceId, cur.instanceId);
-    }
+      if (input.expectedVersion !== undefined && input.expectedVersion !== cur.stateVersion) {
+        throw new StateVersionConflictError(input.expectedVersion, cur.stateVersion);
+      }
+      // 归属校验：只有当前实例可写（拒绝旧页面/旧实例的迟到写入）
+      if (cur.exists && cur.instanceId && input.instanceId && cur.instanceId !== input.instanceId) {
+        throw new StateInstanceStaleError(input.instanceId, cur.instanceId);
+      }
 
-    const changed = diffPaths(cur.exists ? cur.state : {}, input.state);
-    return this.write(r, input.state, {
-      round: input.round, instanceId: input.instanceId, changed,
-      operationId: input.operationId,
-      intentHash,
-      prevVersion: cur.exists ? cur.stateVersion : 0,
-      source: input.source ?? 'card-write', note: input.note,
-      historyEpoch: input.historyEpoch ?? controlEpoch,
-      predecessor: input.predecessor,
+      const changed = diffPaths(cur.exists ? cur.state : {}, input.state);
+      return this.write(r, input.state, {
+        round: input.round, instanceId: input.instanceId, changed,
+        operationId: input.operationId,
+        intentHash,
+        prevVersion: cur.exists ? cur.stateVersion : 0,
+        source: input.source ?? 'card-write', note: input.note,
+        historyEpoch: input.historyEpoch ?? controlEpoch,
+        predecessor: input.predecessor,
+      });
     });
   }
 
@@ -399,9 +405,7 @@ export class StateStore {
     const now = new Date().toISOString();
     const version = (opts.prevVersion ?? this.version({ kind: scope === SCOPE_SESSION ? 'session' : scope === SCOPE_CHARACTER ? 'character' : 'message', key, branch, sessionKey: r.sessionKey })) + 1;
     const epoch = opts.historyEpoch ?? 0;
-    const ownsTransaction = !this.transactionActive();
-    if (ownsTransaction) this.db.exec('BEGIN IMMEDIATE');
-    try {
+    return runSqliteTransaction(this.db, false, () => {
       this.db.prepare(
         `INSERT INTO state_snapshot (scope, scope_key, branch_key, state_json, state_version, instance_id, initialized, updated_round, updated_at, source, note, history_epoch)
          VALUES (?,?,?,?,?,?,1,?,?,?,?,?)
@@ -419,18 +423,12 @@ export class StateStore {
       if (opts.operationId) {
         const result: CommitResult = { stateVersion: version, changed: opts.changed, deduped: false };
         this.db.prepare(
-          `INSERT OR IGNORE INTO state_commit (operation_id, scope, scope_key, branch_key, instance_id, state_version, changes_json, intent_hash, result_json, status, created_at, history_epoch, predecessor_json)
+          `INSERT INTO state_commit (operation_id, scope, scope_key, branch_key, instance_id, state_version, changes_json, intent_hash, result_json, status, created_at, history_epoch, predecessor_json)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         ).run(opts.operationId, scope, key, branch, opts.instanceId ?? null, version, JSON.stringify(opts.changed), opts.intentHash ?? null, JSON.stringify(result), 'committed', now, epoch, opts.predecessor ? JSON.stringify(opts.predecessor) : null);
       }
-      if (ownsTransaction) this.db.exec('COMMIT');
-    } catch (e) {
-      if (ownsTransaction) {
-        try { this.db.exec('ROLLBACK'); } catch { /* 已回滚 */ }
-      }
-      throw e;
-    }
-    return { stateVersion: version, changed: opts.changed, deduped: false };
+      return { stateVersion: version, changed: opts.changed, deduped: false };
+    });
   }
 }
 

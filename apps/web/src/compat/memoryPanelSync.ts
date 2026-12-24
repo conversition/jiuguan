@@ -36,6 +36,7 @@ export type MemoryPanelPhase = 'idle' | 'loading' | 'ready' | 'empty' | 'error' 
 
 /** 只读数据（全部来自既有只读入口；本类型不引入任何权威状态） */
 export interface MemoryPanelData {
+  visuals?: import('../../../../packages/core/public/visual.ts').VisualRow[];
   states: unknown[];
   arcs: unknown[];
   meta: unknown;

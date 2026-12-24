@@ -191,6 +191,13 @@ export const DEFAULT_HOST_PROVIDERS: HostProviderDeclaration[] = [
   { capability: 'mvu-schema', providerId: 'host:mvu-schema', version: 'none', available: false, note: '待 FE-C3：真实 Zod + registerMvuSchema' },
 ];
 
+/** 离线无头 MVU 提供者（服务端 MvuSandbox + vendor/mvu-headless-runtime.js + Zod v4） */
+export const OFFLINE_MVU_HOST_PROVIDERS: HostProviderDeclaration[] = [
+  ...DEFAULT_HOST_PROVIDERS.filter((p) => p.capability !== 'mvu-adapter' && p.capability !== 'mvu-schema'),
+  { capability: 'mvu-adapter', providerId: 'host:mvu-offline', version: '1.0.0', available: true, note: '离线无头 MagVarUpdate 兼容内核（SHA-256 验真）' },
+  { capability: 'mvu-schema', providerId: 'host:mvu-offline-zod', version: '4.x', available: true, note: '沙箱内置 Zod v4 + registerMvuSchema' },
+];
+
 export const ALL_OPERATION_CAPABILITIES: OperationCapability[] = [
   'worldbook-write', 'draft', 'variable-store', 'variables-write', 'mvu-adapter', 'mvu-schema',
 ];
@@ -256,6 +263,29 @@ export interface SessionScriptPlan {
 
 export type RunEnvironment = 'browser' | 'headless';
 
+export interface CardTrustPolicy {
+  /** 绑定角色卡导入清单摘要（不一致时授权失效，fail-closed） */
+  cardContentHash?: string;
+  /** 允许加载可选大插件 / scoped-out 模块（如手机、飞讯 shell） */
+  allowOptionalPlugins: boolean;
+  /** 允许脚本调用旁路生成 API（generateRaw / generateQuietPrompt / TavernHelper.generate） */
+  allowBypassGeneration: boolean;
+  /** 允许挂载宿主独立侧栏抽屉容器 */
+  allowHostDomDrawer: boolean;
+  /** 允许接入 SillyTavern 前端扩展兼容容器 */
+  allowStExtensions: boolean;
+}
+
+export function createDefaultCardTrustPolicy(cardContentHash = ''): CardTrustPolicy {
+  return {
+    cardContentHash,
+    allowOptionalPlugins: false,
+    allowBypassGeneration: false,
+    allowHostDomDrawer: false,
+    allowStExtensions: false,
+  };
+}
+
 export interface BuildPlanOptions {
   /** 运行环境；默认 browser。headless（CLI / 单测）会把 dom-ui 脚本推迟而非失败 */
   environment?: RunEnvironment;
@@ -263,6 +293,10 @@ export interface BuildPlanOptions {
   adapters?: CardScriptAdapter[];
   /** 宿主能力声明（默认 DEFAULT_HOST_PROVIDERS）。用于「用户显式选择兼容实现」而不改卡片内容 */
   hostProviders?: HostProviderDeclaration[];
+  /** 是否启用离线 MVU 无头内核解析（放行白名单 MVU/Zod CDN import 并激活 mvu-adapter/mvu-schema） */
+  offlineMvu?: boolean;
+  /** 逐卡显式信任策略（默认全部关闭；与 cardContentHash 一致时才解锁高危扩展能力） */
+  trustPolicy?: Partial<CardTrustPolicy>;
 }
 
 // ────────────────────────── 内容分析工具（通用，无卡名） ──────────────────────────
@@ -347,6 +381,20 @@ const MVU_RUNTIME_RE = /\bMvu\s*\.\s*(?:events|getMvuData|replaceMvuData|setMvuV
 const BYPASS_GENERATION_RE = /\bgenerateRaw\s*\(|\bgenerateQuietPrompt\s*\(|\bTavernHelper\s*\.\s*generate\b/;
 /** DOM 界面挂载特征（含 jQuery 的 `$(` 惯用法：选择器 / ready 回调均需 DOM） */
 const DOM_RE = /document\s*\.\s*(?:getElementById|createElement|querySelector|head|body)\b|\$\(/;
+/** 真实 DOM 节点操作（用于区分「仅使用 $(fn) 就绪回调的 Schema」与真实页面 DOM 插件） */
+const DOM_MUTATION_RE = /\bdocument\s*\.\s*(?:getElementById|createElement|querySelector|head|body)\b|\$\(\s*['"`#<]/;
+/** 离线 MVU 白名单 CDN URL */
+const OFFLINE_MVU_WHITELIST_PATTERNS: readonly RegExp[] = [
+  /^https:\/\/(?:testingcf\.)?cdn\.jsdelivr\.net\/gh\/MagicalAstrogy\/MagVarUpdate(?:@[^/]+)?\/artifact\/bundle\.js$/i,
+  /^https:\/\/testingcf\.jsdelivr\.net\/gh\/MagicalAstrogy\/MagVarUpdate(?:@[^/]+)?\/artifact\/bundle\.js$/i,
+  /^https:\/\/(?:testingcf\.jsdelivr\.net|cdn\.jsdelivr\.net)\/gh\/StageDog\/tavern_resource(?:@[^/]+)?\/dist\/util\/mvu_zod\.js$/i,
+];
+
+/** 判定远程 import URL 是否属于已内置离线无头运行时的 MVU 白名单 */
+export function isOfflineMvuWhitelistUrl(url: string): boolean {
+  const clean = url.trim();
+  return OFFLINE_MVU_WHITELIST_PATTERNS.some((re) => re.test(clean));
+}
 /** 存储特征 */
 const STORAGE_RE = /\blocalStorage\b|\bIndexedDB\b|\bindexedDB\b|\bGM_setValue\b/;
 
@@ -389,6 +437,24 @@ export function pickMvuKernel(plan: SessionScriptPlan, manifest: CardImportManif
     .map((id) => plan.descriptors.find((x) => x.id === id))
     .find((x) => x?.capabilities.includes('mvu-kernel'));
   return d ? byId.get(d.id) : undefined;
+}
+
+/** 选取当前计划中所有已准入的 MVU 内核与 Schema 脚本 */
+export function pickMvuScripts(
+  plan: SessionScriptPlan,
+  manifest: CardImportManifest,
+): { kernel?: NormalizedCardScript; schemas: NormalizedCardScript[] } {
+  const byId = new Map(manifest.scripts.map((s) => [s.id, s]));
+  let kernel: NormalizedCardScript | undefined;
+  const schemas: NormalizedCardScript[] = [];
+  for (const id of plan.executionOrder) {
+    const desc = plan.descriptors.find((x) => x.id === id);
+    const script = byId.get(id);
+    if (!desc || !script) continue;
+    if (!kernel && desc.capabilities.includes('mvu-kernel')) kernel = script;
+    if (desc.capabilities.includes('mvu-schema')) schemas.push(script);
+  }
+  return { kernel, schemas };
 }
 
 // ══════════════════════════ §C 卡片适配配置 ══════════════════════════
@@ -614,7 +680,17 @@ function topoSort(descriptors: SessionScriptDescriptor[]): { order: string[]; cy
 export function buildSessionScriptPlan(manifest: CardImportManifest, opts: BuildPlanOptions = {}): SessionScriptPlan {
   const environment: RunEnvironment = opts.environment ?? 'browser';
   const adapters = opts.adapters ?? BUILTIN_CARD_ADAPTERS;
-  const hostProviders = opts.hostProviders ?? DEFAULT_HOST_PROVIDERS;
+  const offlineMvu = opts.offlineMvu === true;
+  const hostProviders = opts.hostProviders ?? (offlineMvu ? OFFLINE_MVU_HOST_PROVIDERS : DEFAULT_HOST_PROVIDERS);
+  const rawTrust = opts.trustPolicy;
+  const trustHashMismatch = Boolean(rawTrust?.cardContentHash && rawTrust.cardContentHash !== manifest.contentHash);
+  const effectiveTrust: CardTrustPolicy = trustHashMismatch
+    ? createDefaultCardTrustPolicy(manifest.contentHash)
+    : { ...createDefaultCardTrustPolicy(manifest.contentHash), ...rawTrust };
+  const trustWarnings: string[] = [];
+  if (trustHashMismatch) {
+    trustWarnings.push('信任策略已忽略：提供的 cardContentHash 与当前角色卡清单不一致（需重新授权）');
+  }
 
   // 1) 通用字段抽取（能力/导出/依赖线索）
   const analyzed = manifest.scripts.map((s) => {
@@ -724,7 +800,7 @@ export function buildSessionScriptPlan(manifest: CardImportManifest, opts: Build
       .filter((ad) => ad.match(manifest))
       .flatMap((ad) => (ad.hints?.defer ?? []).map((h) => ({ ad, h })))
       .find(({ h }) => h.pattern.test(d.name));
-    if (scopedOut) {
+    if (scopedOut && !effectiveTrust.allowOptionalPlugins) {
       deferred.push({
         id: d.id, name: d.name, kind: 'scoped-out', optional: true,
         reason: `本批不装载（卡片配置 ${scopedOut.ad.id}，适用版本：${scopedOut.h.appliesTo}）：${scopedOut.h.reason}`,
@@ -735,10 +811,21 @@ export function buildSessionScriptPlan(manifest: CardImportManifest, opts: Build
       });
       continue;
     }
-    if (d.adapterTags.includes('plugin') || d.capabilities.includes('bypass-generation')) {
-      // 插件 = 可选模块（持久实例 + 旁路生成）：不阻止普通开局，准确降级
-      deferred.push({ id: d.id, name: d.name, reason: 'optional-plugin（持久插件/旁路生成，本轮不加载）', kind: 'optional-plugin', optional: true });
+    const isPluginOnly = d.adapterTags.includes('plugin') && !d.capabilities.includes('bypass-generation');
+    const needsBypass = d.capabilities.includes('bypass-generation');
+    if (isPluginOnly && !effectiveTrust.allowOptionalPlugins) {
+      deferred.push({ id: d.id, name: d.name, reason: 'optional-plugin（持久插件，需按卡授权后加载）', kind: 'optional-plugin', optional: true });
       continue;
+    }
+    if (needsBypass && !effectiveTrust.allowBypassGeneration) {
+      deferred.push({ id: d.id, name: d.name, reason: 'optional-plugin（含旁路生成能力 bypass-generation，需显式授权 allowBypassGeneration 后加载）', kind: 'optional-plugin', optional: true });
+      continue;
+    }
+    if (scopedOut && effectiveTrust.allowOptionalPlugins) {
+      trustWarnings.push(`已按逐卡信任策略解锁原 scoped-out 模块：${d.name}（${scopedOut.ad.id}）`);
+    }
+    if ((isPluginOnly || needsBypass) && (effectiveTrust.allowOptionalPlugins || effectiveTrust.allowBypassGeneration)) {
+      trustWarnings.push(`已按逐卡信任策略启用扩展脚本：${d.name}`);
     }
     if (d.capabilities.length === 0 && d.provides.length === 0) {
       deferred.push({ id: d.id, name: d.name, reason: 'unrecognized（无任何可识别能力/导出，不猜测执行）', kind: 'unrecognized', optional: true });
@@ -746,11 +833,21 @@ export function buildSessionScriptPlan(manifest: CardImportManifest, opts: Build
       continue;
     }
     // 运行环境不支持的能力 → 推迟（不是失败：无头路径不应被浏览器依赖破坏，反之亦然）
-    //  · page（需要 DOM）
-    //  · network-module（远程 ESM）：Node 沙箱 / vm 无法加载远程模块
-    const envBlocker = d.environment === 'page'
+    //  · page（需要 DOM；若 offlineMvu=true 且仅含 $(fn) 就绪回调的 mvu-schema，沙箱可离线运行）
+    //  · network-module（远程 ESM；若 offlineMvu=true 且全部命中白名单，由本地 vendor 离线解析）
+    const rawScript = manifest.scripts.find((s) => s.id === d.id);
+    const scriptImports = moduleImports(rawScript?.content ?? '');
+    const offlineNetOk = offlineMvu
+      && scriptImports.length > 0
+      && scriptImports.every((u) => isOfflineMvuWhitelistUrl(u));
+    const offlineSchemaReadyOnly = offlineMvu
+      && d.capabilities.includes('mvu-schema')
+      && !DOM_MUTATION_RE.test(stripComments(rawScript?.content ?? ''));
+    const envBlocker = d.environment === 'page' && !offlineSchemaReadyOnly
       ? '需要 DOM 页面'
-      : (environment === 'headless' && d.capabilities.includes('network-module') ? '需要远程 ESM 模块（Node 沙箱不支持）' : null);
+      : (environment === 'headless' && d.capabilities.includes('network-module') && !offlineNetOk
+        ? '需要远程 ESM 模块（Node 沙箱不支持）'
+        : null);
     if (environment === 'headless' && envBlocker) {
       deferred.push({ id: d.id, name: d.name, reason: `environment-unsupported（${envBlocker}，当前为 ${environment}）`, kind: 'environment-unsupported', optional: true });
       continue;
@@ -768,7 +865,7 @@ export function buildSessionScriptPlan(manifest: CardImportManifest, opts: Build
     (d.provides.length > 0 || d.capabilities.includes('dom-ui') || d.capabilities.includes('storage'))
       ? 'page' : 'session';
 
-  const warnings: string[] = [];
+  const warnings: string[] = [...trustWarnings];
   // 同名脚本消歧（真实卡里存在同名但启用状态不同的脚本，例如"资源预载"的禁用副本）
   const nameCount = new Map<string, number>();
   for (const d of descriptors) nameCount.set(d.name, (nameCount.get(d.name) ?? 0) + 1);
@@ -857,8 +954,10 @@ export function buildSessionScriptPlan(manifest: CardImportManifest, opts: Build
   const used = [...new Set(enabledDescriptors.flatMap((d) => d.capabilities))];
   const providedCaps = new Set(enabledDescriptors.flatMap((d) => d.capabilities));
   const missing: ScriptCapability[] = [];
-  // mvu-schema 需要 mvu-kernel 提供者（无内核则结构无法注册）
-  if (providedCaps.has('mvu-schema') && !providedCaps.has('mvu-kernel')) missing.push('mvu-kernel');
+  // mvu-schema 需要 mvu-kernel 提供者（离线 MVU 开启时由宿主 offline runtime 提供内核）
+  if (providedCaps.has('mvu-schema') && !providedCaps.has('mvu-kernel') && !(offlineMvu && hostProviderOk('mvu-adapter'))) {
+    missing.push('mvu-kernel');
+  }
   // 共享导出消费者需要提供者：以「读取了共享形状全局符号」为准（不限于清单内已知符号），
   // 否则「提供者被移除」时无法识别为必需能力缺失（会误判为"无需提供者"）。
   const hasConsumer = enabledDescriptors.some((d) => {

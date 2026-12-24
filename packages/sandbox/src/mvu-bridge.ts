@@ -15,7 +15,7 @@
  *  - 引擎的"防火墙"：chat 最后一条是 user/system 时跳过计算 → 只在 AI 回复落库后驱动 tick
  */
 import { MvuSandbox } from './mvu-sandbox.ts';
-import { lodashGet, lodashSet, lodashIsEqual, lodashCloneDeep } from './lodash.ts';
+import { assertSafePathSegments, lodashGet, lodashSet, lodashIsEqual, lodashCloneDeep } from './lodash.ts';
 import type { MemoryDb } from '../../memory/src/db.ts';
 import type { VariableManager } from '../../variable/src/vms.ts';
 import type { VarValue } from '../../variable/src/dsl.ts';
@@ -23,8 +23,12 @@ import type { VarValue } from '../../variable/src/dsl.ts';
 export interface MvuBridgeOptions {
   /** 角色卡名（持久化 entity_id / VMS source 标识） */
   cardName: string;
-  /** 引擎脚本源码（tavern_helper.scripts 中 >10KB 的监控器脚本） */
+  /** 引擎脚本源码（tavern_helper.scripts 中的内核脚本或传统监控器脚本） */
   engineScript: string;
+  /** 离线 MVU 变量结构（Schema）脚本列表 */
+  schemaScripts?: string[];
+  /** 是否显式启用离线无头 MVU 内核运行时（含 Zod v4 / registerMvuSchema / <UpdateVariable>） */
+  useOfflineRuntime?: boolean;
   /** 记忆库（持久化 stat_data 快照） */
   db: MemoryDb;
   /** 变量管理器（叶子同步目标） */
@@ -121,6 +125,8 @@ export class MvuBridge {
   readonly source = 'mvu';
 
   private state: Record<string, unknown>;
+  private hasPersistedState: boolean;
+  private offlineMode: boolean;
   private sandbox: MvuSandbox;
   private registeredPaths = new Set<string>();
   private synced = new Map<string, VarValue>();
@@ -128,12 +134,48 @@ export class MvuBridge {
   private stateVersion = 0;
 
   constructor(private opts: MvuBridgeOptions) {
-    this.state = this.loadPersisted() ?? opts.starterState ?? defaultStarterState();
+    this.offlineMode = Boolean(opts.useOfflineRuntime || (opts.schemaScripts && opts.schemaScripts.length > 0));
+    const persisted = this.loadPersisted();
+    this.hasPersistedState = persisted !== null;
+    this.state = persisted ?? opts.starterState ?? (this.offlineMode ? {} : defaultStarterState());
     this.sandbox = new MvuSandbox({ timeoutMs: opts.timeoutMs ?? 5000 });
   }
 
-  /** 启动：注入 lodash → 安装 Mvu mock（桥接 state）→ 运行引擎 → 等待 init → 首次同步 */
+  /** 启动：按 offlineMode 选择离线无头 MVU 运行时或传统 Mvu mock 路径 */
   async start(): Promise<void> {
+    if (this.offlineMode) {
+      this.startOfflineRuntime();
+      return;
+    }
+    await this.startLegacyMock();
+  }
+
+  private startOfflineRuntime(): void {
+    const sb = this.sandbox;
+    sb.installLodash();
+    sb.loadBundle();
+    sb.setChat([]);
+    if (this.opts.engineScript.trim().length > 0) {
+      sb.runOfflineScript(this.opts.engineScript, 'card-engine.js');
+    }
+    for (const [idx, schemaSrc] of (this.opts.schemaScripts ?? []).entries()) {
+      sb.runOfflineScript(schemaSrc, `card-schema-${idx}.js`);
+    }
+    if (!sb.getMvu()) {
+      this.ready = false;
+      console.warn('[mvu] offline runtime did not expose Mvu; bridge stays not-ready');
+      return;
+    }
+    if (this.hasPersistedState || (this.opts.starterState && Object.keys(this.opts.starterState).length > 0)) {
+      this.pushStateToOfflineMvu();
+    }
+    this.pullStateFromOfflineMvu();
+    this.syncToVms();
+    this.persist(0);
+    this.ready = true;
+  }
+
+  private async startLegacyMock(): Promise<void> {
     const sb = this.sandbox;
     sb.installLodash();
     sb.installMvuMock({
@@ -156,6 +198,19 @@ export class MvuBridge {
     this.ready = true;
   }
 
+  private pushStateToOfflineMvu(): void {
+    this.sandbox.injectGlobal('__mvuBridgePayloadJson__', JSON.stringify({ stat_data: this.state }));
+    this.sandbox.evalInSandbox('window.Mvu?.replaceMvuData?.(JSON.parse(__mvuBridgePayloadJson__))');
+  }
+
+  private pullStateFromOfflineMvu(): void {
+    const json = this.sandbox.evalInSandbox('JSON.stringify(window.Mvu?.getMvuData?.().stat_data ?? {})') as string;
+    const parsed = JSON.parse(json) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      this.state = parsed;
+    }
+  }
+
   /** AI 回合后驱动引擎 tick（同步）：聊天上下文末条必须是 assistant，否则引擎防火墙跳过 */
   tickAfterAiTurn(chat: { is_user?: boolean; is_system?: boolean; content?: string }[], round: number): EngineTickResult {
     const before = this.getFlatLeaves();
@@ -163,6 +218,7 @@ export class MvuBridge {
     if (this.ready) {
       this.sandbox.setChat(chat);
       this.sandbox.emitMvuEvent('VARIABLE_UPDATE_ENDED', { stat_data: this.state });
+      if (this.offlineMode) this.pullStateFromOfflineMvu();
     }
     const after = this.getFlatLeaves();
     const changed: string[] = [];
@@ -189,13 +245,19 @@ export class MvuBridge {
   restoreSnapshot(snapshot: { state: Record<string, unknown>; stateVersion: number }): void {
     this.state = lodashCloneDeep(snapshot.state);
     this.stateVersion = snapshot.stateVersion;
+    if (this.offlineMode && this.ready) this.pushStateToOfflineMvu();
     this.syncToVms();
   }
 
   replaceState(state: Record<string, unknown>, round: number, opts: { persist?: boolean } = {}): MvuUpdateResult {
     const before = this.getFlatLeaves();
     this.state = lodashCloneDeep(state);
+    if (this.offlineMode && this.ready) {
+      this.pushStateToOfflineMvu();
+      this.pullStateFromOfflineMvu();
+    }
     this.stateVersion++;
+    if (this.offlineMode && this.ready) this.pushStateToOfflineMvu();
     const after = this.getFlatLeaves();
     const changed = this.changedPaths(before, after);
     const deleted = [...before.keys()].filter((path) => !after.has(path));
@@ -210,13 +272,13 @@ export class MvuBridge {
     }
     const before = this.getFlatLeaves();
     for (const op of ops) {
-      if (!op.path || op.path.includes('__proto__') || op.path.includes('constructor')) {
-        throw new Error(`invalid MVU path: ${op.path}`);
-      }
+      if (!op.path) throw new Error(`invalid MVU path: ${op.path}`);
+      assertSafePathSegments(op.path.split('.').filter((s) => s.length > 0));
       if (op.op === 'set') lodashSet(this.state, op.path, op.value);
       else this.deletePath(op.path);
     }
     this.stateVersion++;
+    if (this.offlineMode && this.ready) this.pushStateToOfflineMvu();
     const after = this.getFlatLeaves();
     const changed = this.changedPaths(before, after);
     const deleted = [...before.keys()].filter((path) => !after.has(path));

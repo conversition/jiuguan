@@ -15,10 +15,12 @@ import {
 export { parseNsfwAgentState } from './nsfw-agent-generator.ts';
 
 export const ADMISSION_TICKET_VERSION = 'p14-admission-ticket-v2' as const;
+export const WORLDBOOK_PREPARATION_POLICY_VERSION = 'worldbook-preparation-v1' as const;
 
 export const AGENT_TASK_KINDS = Object.freeze([
   'interactive_prelude',
   'context_compiler',
+  'worldbook_preparation',
   'memory_consolidation',
   'branch_index',
   'rolling_summary',
@@ -133,6 +135,9 @@ export interface AdmissionLease {
 }
 
 const TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,239}$/u;
+// Model identifiers follow the same Unicode contract as ModelRuntimeProfile;
+// all other admission identities retain the stricter opaque ASCII contract.
+const MODEL_ID_RE = /^[\p{L}\p{N}][\p{L}\p{N}._:/@-]{0,239}$/u;
 const TOOL_RE = /^[a-z][a-z0-9._:-]{0,127}$/u;
 const DIGEST_RE = /^sha256:[a-f0-9]{64}$/u;
 const REQUEST_KEYS = new Set<keyof AdmissionRequest>([
@@ -145,7 +150,7 @@ const LIMIT_KEYS = new Set<keyof AdmissionLimits>([
   'maxModelCalls', 'maxToolCalls', 'maxInputTokens', 'maxOutputTokens', 'maxCostMicrousd', 'maxWallMs',
 ]);
 const LANE_TASKS: Readonly<Record<AgentLane, ReadonlySet<AgentTaskKind>>> = Object.freeze({
-  interactive: new Set<AgentTaskKind>(['interactive_prelude', 'context_compiler', 'aql_replan']),
+  interactive: new Set<AgentTaskKind>(['interactive_prelude', 'context_compiler', 'worldbook_preparation', 'aql_replan']),
   maintenance: new Set<AgentTaskKind>([
     'memory_consolidation', 'branch_index', 'rolling_summary', 'npc_state',
     'worldbook_repair', 'arc_maintenance', 'npc_maintenance',
@@ -296,7 +301,11 @@ export function normalizeAdmissionRequest(input: AdmissionRequest): AdmissionReq
     lane,
     taskKind,
     policyVersion: token(input.policyVersion, 'policyVersion'),
-    modelId: token(input.modelId, 'modelId'),
+    modelId: (() => {
+      if (typeof input.modelId !== 'string' || !MODEL_ID_RE.test(input.modelId))
+        throw new TypeError('modelId must be an opaque stable token');
+      return input.modelId;
+    })(),
     budgetProfileDigest: digest(input.budgetProfileDigest, 'budgetProfileDigest'),
     toolSetDigest,
     mode: enumValue(input.mode, ['nsf', 'nsfw'] as const, 'mode'),

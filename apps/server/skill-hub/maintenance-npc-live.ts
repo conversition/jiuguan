@@ -112,10 +112,12 @@ export function createMaintenanceNpcSkillLiveCall(input: {
                 } else if (name === 'complete_npc_state_noop' && 'allowedCharacterIds' in proposalContext) {
                     terminalKind = 'noop';
                     terminalDigest = maintenanceNpcSkillDigest(normalizeNpcMaintenanceNoopTerminal(envelope.tool.args, proposalContext));
-                } else if (!['query_memory', 'get_worldbook', 'get_variables'].includes(name)) {
-                    return fail('maintenance-npc-skill-output-invalid');
                 }
-            } catch { return fail('maintenance-npc-skill-output-invalid'); }
+            } catch {
+                // Harness owns protocol and tool validation. Leave no terminal proof
+                // for rejected output and let its bounded correction loop respond.
+                terminalDigest = null; terminalKind = null;
+            }
         },
         observeResult(result: HarnessResult): void {
             if (finished || resultObserved) return;

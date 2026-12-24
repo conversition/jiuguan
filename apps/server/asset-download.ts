@@ -60,6 +60,7 @@ export function contentDisposition(displayName: string, format: AssetDownloadFor
 export function prepareAssetDownload(
   identity: LocalAssetIdentity,
   format: AssetDownloadFormat,
+  readWorldbook: (file: string) => { raw: string } | null = file => readRevisionedAsset('worldbook', file),
 ): PreparedAssetDownload | null {
   let body: Buffer;
   let mediaType: PreparedAssetDownload['mediaType'];
@@ -77,7 +78,7 @@ export function prepareAssetDownload(
     }
   } else {
     if (format !== 'json') return null;
-    const asset = readRevisionedAsset(identity.kind, identity.storageKey);
+    const asset = identity.kind === 'worldbook' ? readWorldbook(identity.storageKey) : readRevisionedAsset(identity.kind, identity.storageKey);
     if (!asset) return null;
     body = Buffer.from(asset.raw, 'utf8');
     mediaType = 'application/json';

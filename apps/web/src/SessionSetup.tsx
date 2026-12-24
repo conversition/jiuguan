@@ -1,9 +1,12 @@
 import React, { useState, useRef } from 'react';
 import { authClient, authFetch, eventUrl } from './authClient.ts';
 import { StoryboardPanel } from './StoryboardPanel.tsx';
+import { NovelWorkshop } from './NovelWorkshop.tsx';
 import { downloadText, downloadBase64 } from './filetools.ts';
 import { downloadLocalAsset } from './assetDownloads.ts';
 import type { ClientStorageNamespace } from '../../../packages/client-runtime/src/index.ts';
+import { GENERATION_NUMERIC_FIELDS, type GenerationNumericField, type ModelGenerationParameters } from '../../../packages/core/public/model-generation-settings.ts';
+import type { PresetBodyRules } from '../../../packages/core/public/preset-body-rules.ts';
 import {
   ABSENT_REVISION,
   conflictDetails,
@@ -12,10 +15,12 @@ import {
 } from './revisionApi.ts';
 
 interface AssetRefInfo { id: string; assetId: string; name: string; revision: string }
-interface CardInfo extends AssetRefInfo { source: 'user' | 'asset' }
-interface WorldbookInfo extends AssetRefInfo { source: 'user' | 'asset' }
+type BookRole = 'story-sovereign' | 'seasoning';
+interface CardInfo extends AssetRefInfo { formats?: ('png' | 'json')[]; pairedFile?: string; source: 'user' | 'asset' }
+interface WorldbookInfo extends AssetRefInfo { defaultRole?: BookRole; roleReason?: string; source: 'user' | 'asset' }
 interface PresetInfo extends AssetRefInfo {}
 interface PresetBlock { index: number; role: string; name: string; enabled: boolean; contentLen: number; preview: string }
+interface PresetDetails { prompts?: PresetBlock[]; generation?: ModelGenerationParameters; bodyRules?: PresetBodyRules | null }
 
 const stableAssetRef = (asset: AssetRefInfo): string => asset.assetId || asset.id;
 const matchesAssetRef = (asset: AssetRefInfo, reference: string): boolean =>
@@ -36,16 +41,18 @@ interface SetupSnapshot {
   card: string;
   mode: CreateMode;
   worldbooks: string[];
+  worldbook_roles?: Record<string, BookRole>;
   preset: string;
   overrides: Record<number, boolean>;
   style: string;
 }
 
 /** 新建创作前置面板（创作模式三项并列：NSFW / NSF / 导演分镜；对话走会话入参，分镜走编排器） */
-export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
+export function SessionSetup({ sessionId, partition, storageNamespace, onCreated }: {
+  partition?:'nsf'|'nsfw';
+  sessionId?:string;
   storageNamespace: ClientStorageNamespace;
-  onCreated: (sid: string, greeting: string, card: string, mode: string) => void;
-  onCardsChanged?: () => void;
+  onCreated: (sid: string, greeting: string, card: string, mode: string, cardRef?: string) => void;
 }) {
   const setupKey = storageNamespace.preferenceKey('session-setup');
   const [cards, setCards] = useState<CardInfo[] | null>(null);
@@ -53,11 +60,16 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
   const [presets, setPresets] = useState<PresetInfo[] | null>(null);
   const [card, setCard] = useState('');
   const [mode, setMode] = useState<CreateMode>('nsfw');
+  const [roles, setRoles] = useState<Record<string, BookRole>>({});
+  const roleOf = (book: WorldbookInfo) => roles[stableAssetRef(book)] ?? book.defaultRole ?? 'story-sovereign';
   const [selectedBooks, setSelectedBooks] = useState<string[]>([]);
   const [preset, setPreset] = useState('');
   const [style, setStyle] = useState('文风-底座-轻小说');
   const [styleSkills, setStyleSkills] = useState<{ name: string; description: string; default?: boolean }[] | null>(null);
   const [blocks, setBlocks] = useState<PresetBlock[] | null>(null);
+  const [presetGeneration, setPresetGeneration] = useState<ModelGenerationParameters>({});
+  const [bodyRules, setBodyRules] = useState<PresetBodyRules | null>(null);
+  const presetRead = useRef(0);
   const [overrides, setOverrides] = useState<Record<number, boolean>>({});
   const [busy, setBusy] = useState(false);
   const [stage, setStage] = useState('');
@@ -97,22 +109,30 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
         let snap: SetupSnapshot | null = null;
         try { snap = JSON.parse(localStorage.getItem(setupKey) ?? 'null'); } catch { snap = null; }
         if (snap) {
+          const restored: Record<string, BookRole> = {};
           const books = (snap.worldbooks ?? []).flatMap((reference) => {
             const item = (w.worldbooks ?? []).find((candidate: WorldbookInfo) => matchesAssetRef(candidate, reference));
+            const role = snap.worldbook_roles?.[reference];
+            if (item && (role === 'story-sovereign' || role === 'seasoning')) restored[stableAssetRef(item)] = role;
             return item ? [stableAssetRef(item)] : [];
           });
           const savedCard = (c.cards ?? []).find((item: CardInfo) => matchesAssetRef(item, snap.card));
           if (savedCard) setCard(stableAssetRef(savedCard));
           if (snap.mode === 'nsf' || snap.mode === 'director') setMode(snap.mode);
+          setRoles(restored);
           setSelectedBooks(books);
           if (snap.style && styleOpts.some((x: { name: string }) => x.name === snap.style)) setStyle(snap.style);
-          if (snap.preset) {
+          if (snap.preset && presetRead.current === 0) {
             const savedPreset = (p.presets ?? []).find((item: PresetInfo) => matchesAssetRef(item, snap.preset));
             const presetRef = savedPreset ? stableAssetRef(savedPreset) : '';
             setPreset(presetRef);
-            const prompts = presetRef ? await fetchPresetPrompts(presetRef) : null;
-            if (prompts) {
+            const read = ++presetRead.current;
+            const details = presetRef ? await fetchPresetDetails(presetRef) : null;
+            if (details && presetRead.current === read) {
+              const prompts = details.prompts ?? [];
               setBlocks(prompts);
+              setPresetGeneration(details.generation ?? {});
+              setBodyRules(details.bodyRules ?? null);
               const o: Record<number, boolean> = {};
               for (const b of prompts) {
                 o[b.index] = snap.overrides && snap.overrides[b.index] !== undefined ? snap.overrides[b.index] : b.enabled;
@@ -130,34 +150,41 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
     load();
   }, []);
 
+  const selectedRoles = () => Object.fromEntries((worldbooks ?? [])
+    .filter(book => selectedBooks.includes(stableAssetRef(book)))
+    .map(book => [stableAssetRef(book), roleOf(book)]));
+
   // 记住最近一次新建配置（含预设块勾选）；切换标签页/刷新后自动回填
   // 预设已选但块未加载完成时跳过（避免切换预设中途把旧勾选瞬时写入）
   React.useEffect(() => {
     if (!loadedRef.current) return;
     if (preset && !blocks) return;
-    const snap: SetupSnapshot = { card, mode, worldbooks: selectedBooks, preset, overrides, style };
+    const snap: SetupSnapshot = { card, mode, worldbooks: selectedBooks, worldbook_roles: selectedRoles(), preset, overrides, style };
     try { localStorage.setItem(setupKey, JSON.stringify(snap)); } catch { /* localStorage 不可用则跳过 */ }
-  }, [card, mode, selectedBooks, preset, overrides, blocks, style, setupKey]);
+  }, [card, mode, selectedBooks, worldbooks, roles, preset, overrides, blocks, style, setupKey]);
 
-  /** 拉取预设块列表（失败返回 null，不抛错） */
-  const fetchPresetPrompts = async (file: string): Promise<PresetBlock[] | null> => {
-    try {
-      const d = await authFetch(`/api/preset/${encodeURIComponent(file)}`).then((r) => r.json());
-      if (d.error) return null;
-      return d.prompts ?? [];
-    } catch { return null; }
+  const fetchPresetDetails = async (file: string): Promise<PresetDetails | null> => {
+    try { return await responseJson<PresetDetails>(await authFetch(`/api/preset/${encodeURIComponent(file)}`)); }
+    catch { return null; }
   };
 
   const openPreset = async (file: string) => {
+    const read = ++presetRead.current;
     setPreset(file);
     setBlocks(null);
+    setPresetGeneration({});
+    setBodyRules(null);
     setOverrides({});
     if (!file) return;
     setError('');
     try {
-      const prompts = await fetchPresetPrompts(file);
-      if (!prompts) throw new Error('预设加载失败');
+      const details = await fetchPresetDetails(file);
+      if (presetRead.current !== read) return;
+      if (!details) throw new Error('预设加载失败');
+      const prompts = details.prompts ?? [];
       setBlocks(prompts);
+      setPresetGeneration(details.generation ?? {});
+      setBodyRules(details.bodyRules ?? null);
       const o: Record<number, boolean> = {};
       prompts.forEach((b: PresetBlock) => { o[b.index] = b.enabled; });
       setOverrides(o);
@@ -177,6 +204,45 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
     return authFetch('/api/assets/import', { method: 'POST', body: form });
   };
 
+  // Preserve confirmed uploads on a partial failure; retries only send missing or edited files.
+  const novelUploads = useRef<Partial<Record<'card'|'worldbook', { text: string; id: string }>>>({});
+  const [novelNotice, setNovelNotice] = useState<{ cardId: string; count: number }>();
+  const importNovel = async (cardFile: File, bookFile: File) => {
+    setBusy(true);
+    setError('');
+    const upload = async (kind: 'card'|'worldbook', file: File) => {
+      const text = await file.text();
+      const old = novelUploads.current[kind];
+      if (old?.text === text) return old.id;
+      const { assetId } = await responseJson<{ assetId:string }>(await uploadAsset(kind, file));
+      novelUploads.current[kind] = { text, id:assetId };
+      return assetId;
+    };
+    try {
+      const cardId = await upload('card', cardFile);
+      const bookId = await upload('worldbook', bookFile);
+      const [c,w] = await Promise.all([
+        authFetch('/api/cards').then(r => responseJson<{ cards:CardInfo[] }>(r)),
+        authFetch('/api/worldbooks').then(r => responseJson<{ worldbooks:WorldbookInfo[] }>(r)),
+      ]);
+      setCards(c.cards);
+      setWorldbooks(w.worldbooks);
+      if (!c.cards.some(item => matchesAssetRef(item,cardId))) delete novelUploads.current.card;
+      if (!w.worldbooks.some(item => matchesAssetRef(item,bookId))) delete novelUploads.current.worldbook;
+      if (!novelUploads.current.card || !novelUploads.current.worldbook) throw new Error('资产列表未找到卡书，请重试');
+      // Read the count from the confirmed upload. The original File carries all V3 extensions.
+      const backstage = JSON.parse(novelUploads.current.card.text.replace(/^\uFEFF/, '')).data?.extensions?.jiuguanBackstage;
+      await openPreset('');
+      setMode('nsf');
+      setSelectedBooks([bookId]);
+      setCard(cardId);
+      setNovelNotice(Array.isArray(backstage) && backstage.length ? { cardId, count: backstage.length } : undefined);
+    } catch (e) {
+      const completed = [novelUploads.current.card && '角色卡',novelUploads.current.worldbook && '世界书'].filter(Boolean);
+      throw new Error((completed.length ? completed.join('、') + '已有导入记录，可在本页重试。' : '') + (e as Error).message);
+    } finally { setBusy(false); }
+  };
+
   const importCard = async (file: File) => {
     try {
       const r = await uploadAsset('card', file);
@@ -188,7 +254,6 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
       setError('');
       const c = await authFetch('/api/cards').then((x) => x.json());
       setCards(c.cards ?? []);
-      onCardsChanged?.(); // 同步 App 侧栏卡列表，导入后立即可选
       // 内嵌世界书：弹窗告知并确认是否单独导入世界书库（卡与内嵌世界书分别记录）
       const embeddedWorldbook = d.embeddedWorldbook;
       if (typeof embeddedWorldbook?.count === 'number' && embeddedWorldbook.count > 0) {
@@ -263,7 +328,7 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
     } catch (e) { setError((e as Error).message); }
   };
 
-  /** 删除角色卡（仅用户导入；两步确认 → 刷新列表 + 同步侧栏；删除选中卡时清空选择） */
+  /** 删除角色卡（仅用户导入；两步确认 → 刷新列表；删除选中卡时清空选择） */
   const deleteCard = async (c: CardInfo) => {
     const assetId = stableAssetRef(c);
     if (confirmDel?.kind !== 'card' || confirmDel.id !== assetId) { setConfirmDel({ kind: 'card', id: assetId }); return; }
@@ -279,7 +344,6 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
       if (card === assetId) setCard('');
       const list = await authFetch('/api/cards').then((x) => x.json());
       setCards(list.cards ?? []);
-      onCardsChanged?.(); // 同步 App 侧栏卡列表，删除后立即消失
     } catch (e) { setError((e as Error).message); }
     setBusy(false);
   };
@@ -308,13 +372,16 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
   };
 
   const importPreset = async (file: File) => {
+    setBusy(true);
     try {
       const r = await uploadAsset('preset', file);
-      await responseJson(r);
+      const { assetId } = await responseJson<{ assetId: string }>(r);
       setError('');
       const p = await authFetch('/api/presets').then((x) => x.json());
       setPresets(p.presets ?? []);
+      await openPreset(assetId);
     } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
   };
 
   const exportPreset = async (assetId: string) => {
@@ -339,6 +406,7 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
       const body: Record<string, unknown> = {
         card, content_mode: mode,
         worldbooks: selectedBooks.length > 0 ? selectedBooks : undefined,
+        worldbook_roles: selectedBooks.length ? selectedRoles() : undefined,
         preset: preset || undefined,
         preset_overrides: Object.keys(overrides).length > 0 ? overrides : undefined,
         style: style || undefined,
@@ -381,7 +449,7 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
         }
       }
       if (!sid) throw new Error('会话创建失败（未收到 ready）');
-      onCreated(sid, greeting, cardName, modeName);
+      onCreated(sid, greeting, cardName, modeName, card);
     } catch (e) { setError((e as Error).message); }
     setBusy(false);
   };
@@ -400,6 +468,10 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
         </div>
       </section>
 
+      <div hidden={mode === 'director'}>
+        <NovelWorkshop partition={partition} sessionId={sessionId} disabled={busy || !cards || !worldbooks} onImport={importNovel} />
+        {novelNotice?.cardId === card && <p role="status">含 {novelNotice.count} 条幕后暗线，已隔离随卡保存。</p>}
+      </div>
       {mode !== 'director' && (
         <section className="console-section">
           <h3>文风（默认轻小说；随会话稳定注入 &lt;文风指令&gt;，可从文风库切换作者风格）</h3>
@@ -423,7 +495,7 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
           <section className="console-section">
             <h3>1. 角色卡</h3>
             <div className="console-bar">
-              <label className="btn-file">导入卡片（.png / .json）
+              <label className="btn-file">添加角色卡（PNG / JSON）
                 <input type="file" accept=".json,.png" style={{ display: 'none' }}
                   onChange={(e) => { const f = e.target.files?.[0]; if (f) importCard(f); e.target.value = ''; }} />
               </label>
@@ -434,6 +506,9 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
                   <div key={stableAssetRef(c)} className="setup-cell">
                     <button className={`setup-item${card === stableAssetRef(c) ? ' setup-active' : ''}`} onClick={() => setCard(stableAssetRef(c))}>
                       {c.name}
+                      {!!c.formats?.length && <small className="asset-format" title={c.pairedFile}>
+                        [{c.formats.length === 2 ? 'PNG/JSON' : c.formats[0].toUpperCase()}]
+                      </small>}
                     </button>
                     <button className="mini-btn" title="导出为酒馆兼容 PNG" onClick={() => exportCard(c)}>⇩</button>
                     {c.source === 'user' && (
@@ -453,9 +528,9 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
           </section>
 
           <section className="console-section">
-            <h3>2. 世界书（多选；留空 = 按 content_mode 默认）</h3>
+            <h3>2. 世界书（多选，留空沿用分支默认设置）</h3>
             <div className="console-bar">
-              <label className="btn-file">导入世界书（.json）
+              <label className="btn-file">添加世界书（JSON）
                 <input type="file" accept=".json" style={{ display: 'none' }}
                   onChange={(e) => { const f = e.target.files?.[0]; if (f) importWorldbook(f); e.target.value = ''; }} />
               </label>
@@ -468,6 +543,14 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
                       <input type="checkbox" checked={selectedBooks.includes(stableAssetRef(w))} onChange={() => toggleBook(stableAssetRef(w))} />
                       {w.name}
                     </label>
+                    <button type="button" className="book-role" data-role={roleOf(w)} disabled={busy}
+                      title={['点击切换归属并选中', w.roleReason].filter(Boolean).join(' · ')}
+                      aria-label={w.name + '，切换为' + (roleOf(w) === 'seasoning' ? '主权' : '调味')}
+                      onClick={() => {
+                        const id = stableAssetRef(w);
+                        setRoles(prev => ({ ...prev, [id]: roleOf(w) === 'seasoning' ? 'story-sovereign' : 'seasoning' }));
+                        if (!selectedBooks.includes(id)) toggleBook(id);
+                      }}>{roleOf(w) === 'seasoning' ? '调味' : '主权'}</button>
                     <button className="mini-btn" title="导出" onClick={() => exportWorldbook(w)}>⇩</button>
                     <button
                       className={`mini-btn${confirmDel?.kind === 'worldbook' && confirmDel.id === stableAssetRef(w) ? ' mini-btn-danger' : ''}`}
@@ -486,18 +569,33 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
           </section>
 
           <section className="console-section">
-            <h3>3. 预设（可选；勾选生效块，未勾选 = 不加载预设）</h3>
+            <h3>3. 会话预设（可选）</h3>
             <div className="console-bar">
-              <select value={preset} onChange={(e) => openPreset(e.target.value)}>
+              <select value={preset} disabled={busy} onChange={(e) => openPreset(e.target.value)}>
                 <option value="">（不加载预设）</option>
                 {(presets ?? []).map((p) => <option key={stableAssetRef(p)} value={stableAssetRef(p)}>{p.name}</option>)}
               </select>
               {preset && <button className="mini-btn" title="导出当前预设" onClick={() => exportPreset(preset)}>⇩</button>}
               <label className="btn-file">导入预设
-                <input type="file" accept=".json" style={{ display: 'none' }}
+                <input type="file" accept=".json" disabled={busy} style={{ display: 'none' }}
                   onChange={(e) => { const f = e.target.files?.[0]; if (f) importPreset(f); e.target.value = ''; }} />
               </label>
             </div>
+            {preset && Object.keys(presetGeneration).length > 0 && (
+              <div className="preset-generation">
+                <strong>预设生成参数</strong>
+                <ul>
+                  {Object.entries(presetGeneration).map(([key, value]) => (
+                    <li key={key}>{key === 'reasoning_effort' ? '思考强度' : GENERATION_NUMERIC_FIELDS[key as GenerationNumericField]?.label} {value}</li>
+                  ))}
+                </ul>
+                <small>随本会话的预设生效。实际发送值和手动覆盖可在 Provider 页查看。</small>
+              </div>
+            )}
+            {bodyRules && <p className="console-meta">预设正文规则 · {[
+              bodyRules.background && '背景剧情', bodyRules.innerVoice && '角色内心',
+              bodyRules.panel && '行动选项、小总结、评论', bodyRules.summaryDepth && '历史摘要',
+            ].filter(Boolean).join(' / ')}</p>}
             {blocks && (
               <div className="preset-blocks">
                 <div className="preset-block-head">
@@ -516,14 +614,6 @@ export function SessionSetup({ storageNamespace, onCreated, onCardsChanged }: {
                 ))}
               </div>
             )}
-          </section>
-
-          <section className="console-section">
-            <h3>4. 内容分支（{mode === 'nsfw' ? 'NSFW 成年向' : 'NSF 纯净'}）</h3>
-            <select value={mode} onChange={(e) => setMode(e.target.value as 'nsfw' | 'nsf')}>
-              <option value="nsfw">NSFW（成年向）</option>
-              <option value="nsf">NSF（纯净）</option>
-            </select>
           </section>
 
           {stage && <p className="progress">{STAGE_LABEL[stage] ?? stage}</p>}

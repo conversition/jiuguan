@@ -1,4 +1,4 @@
-import { classifyContextCompilerRepair } from '../../packages/harness/context-compiler.ts';
+import { classifyContextCompilerRepair, ContextCapsuleCapacityError } from '../../packages/harness/context-compiler.ts';
 import { AbortTurnError, OpenAICompatibleError } from '../../packages/proxy/public/client.ts';
 import { ProviderRegistryError, providerFailureDiagnosticCode } from '../../packages/proxy/public/provider-runtime.ts';
 import { AdmissionTicketError } from './agent-admission-broker.ts';
@@ -30,6 +30,7 @@ const hostCodes: Readonly<Record<string, ContextCompilerFailureCategory>> = Obje
   'context-canary-authority-stale': 'authority',
   'context-canary-authority-missing': 'authority',
   'turn-operation-host-configuration-stale': 'authority',
+  'turn-operation-host-run-unavailable': 'runtime',
   'turn-operation-provider-binding-stale': 'authority',
   'turn-operation-runtime-binding-stale': 'authority',
   'context-compiler-skill-runtime-invalid': 'runtime',
@@ -53,6 +54,7 @@ const hostCodes: Readonly<Record<string, ContextCompilerFailureCategory>> = Obje
   'context-compiler-merge-content-unbacked': 'format_or_validation',
   'context-compiler-merge-conflict-unbacked': 'format_or_validation',
   'context-compiler-merge-coverage-lost': 'format_or_validation',
+  'context-compiler-capacity-repair-content-lost': 'format_or_validation',
 });
 const ticketCodes = new Set([
   'ticket-id-invalid', 'ticket-id-collision', 'ticket-request-expired', 'ticket-lane-disabled',
@@ -79,8 +81,18 @@ const gatewayCategories: Readonly<Record<string, ContextCompilerFailureCategory>
 /** Diagnostic classification only: this must never decide eligibility for a retry. */
 export function contextCompilerFailureDiagnostic(error: unknown): {
   category: ContextCompilerFailureCategory; code: string; upstreamStatus?: number;
+  capacityMetric?: 'normalized-json' | 'response-json' | 'rendered';
+  actualTokens?: number; limitTokens?: number; excessTokens?: number;
 } {
   try {
+    if (error instanceof ContextCapsuleCapacityError && capacityCodes.has(error.message)
+      && ['normalized-json', 'response-json', 'rendered'].includes(error.metric)
+      && Number.isSafeInteger(error.actualTokens) && Number.isSafeInteger(error.limitTokens)
+      && error.actualTokens >= 0 && error.actualTokens <= 200_000 && error.limitTokens >= 0 && error.limitTokens <= 200_000) {
+      return { category: 'capacity', code: error.message, capacityMetric: error.metric,
+        actualTokens: error.actualTokens, limitTokens: error.limitTokens,
+        excessTokens: Math.max(0, error.actualTokens - error.limitTokens) };
+    }
     const gatewayCode = safeAdmittedModelGatewayErrorCode(error);
     if (gatewayCode) return { category: gatewayCategories[gatewayCode] ?? 'gateway', code: gatewayCode };
     if (error instanceof AdmissionTicketError && ticketCodes.has(error.code))

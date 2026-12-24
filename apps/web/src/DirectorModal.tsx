@@ -1,13 +1,15 @@
 /**
- * 导演模式探窗（对话内选区触发）：POST /api/session/:id/director SSE 流式
- * 展示选中片段 → 分镜各阶段进度 → 完成后渲染后端组装的完整 Markdown（含下载 .md 与重生成）。
- * 分镜完成后可按需生成 MiniMax H3 视频提示词（POST /api/session/:id/director/video-prompt，
- * panels 回传 + 会话上下文提取对白 → 逐镜独立 H3 三字段提示词，复制/下载拼接）。
- * 样式沿用酒馆前端（overlay + 卡片 + markdown 排版），SSE 解析抽 readSse 供两流程共用。
+ * 对话内选区触发：分镜和 MiniMax H3 提示词均由后台任务执行。
+ * 弹窗只轮询任务；最小化或刷新不取消任务，可从创作任务窗口重新查看。
  */
-import React, { useState, useEffect, useCallback } from 'react';
-import { authFetch, eventUrl } from './authClient.ts';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { authFetch } from './authClient.ts';
+import { createStoryboardSubmitter, screenplayOriginFor, type ScreenplayLink } from './background-creation-client.ts';
+import { DirectorJobUnavailable, readDirectorJob, readStorySource } from './director-review.ts';
+import './director-review.css';
 import { MarkdownMessage } from './MarkdownMessage.tsx';
+import { ArtActions } from './ComfyArt.tsx';
+import { sessionArtUrl } from './artClient.ts';
 import type { TextSelection } from './hooks/useTextSelectionDirector.ts';
 
 /** 面板全字段（后端 done payload 已全量下发；视频提示词转写的回传输入） */
@@ -40,52 +42,65 @@ interface VideoPromptResult {
   passed: boolean; speakers: string[]; prompts: VideoPromptItem[];
   validation: ValidationIssue[]; errors: string[]; warnings: string[]; markdown: string;
 }
-interface StageEvent { label: string; detail: string }
-
-/** SSE 流解析（分镜与视频提示词两流程共用）：逐行剥 data: 前缀 → JSON 事件回调 */
-async function readSse(res: Response, onEvent: (ev: Record<string, unknown>) => void): Promise<void> {
-  if (!res.body) throw new Error('SSE response body is empty');
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    const lines = buf.split('\n');
-    buf = lines.pop() ?? '';
-    for (const line of lines) {
-      const t = line.trim();
-      if (!t.startsWith('data:')) continue;
-      try { onEvent(JSON.parse(t.slice(5).trim()) as Record<string, unknown>); } catch { /* 忽略坏 SSE 块 */ }
-    }
-  }
-}
-
-/** 发起 SSE POST（错误响应统一抛 Error(message)），返回 Response 供 readSse 消费 */
-async function postSse(path: string, body: unknown): Promise<Response> {
-  const res = await authFetch(eventUrl(path), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok || !res.body) {
-    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-    throw new Error((err as { error?: string }).error ?? `HTTP ${res.status}`);
-  }
-  return res;
-}
+interface StageEvent { label: string; detail?: string }
 
 interface DirectorModalProps {
   open: boolean;
+  partition?: 'nsf'|'nsfw';
   sessionId: string | null;
   selection: TextSelection | null;
+  initialStoryLink?: ScreenplayLink;
   onClose: () => void;
   /** 分镜结果落库后回调（App 刷新会话预览等） */
   onSaved?: () => void;
+  onViewScreenplay?: (link: ScreenplayLink) => void;
 }
 
-export function DirectorModal({ open, sessionId, selection, onClose, onSaved }: DirectorModalProps) {
+function useDirectorJob<T>(sessionId:string|null,id:string|null,kind:'storyboard'|'video-prompt',
+  stages:(s:StageEvent[])=>void,report:(s:string)=>void,finish:(result?:T)=>void) {
+  const done=useRef(finish);
+  useEffect(()=>{done.current=finish;},[finish]);
+  useEffect(()=>{
+    if(!sessionId || !id)return;
+    const controller=new AbortController(),{signal}=controller;
+    let timer:number|undefined;
+    const poll=async()=>{
+      try{
+        const job=await readDirectorJob<T>(authFetch,sessionId,kind,id,signal);
+        if(signal.aborted)return;
+        stages(job.stages??[]);
+        report('');
+        if(job.status==='succeeded'&&job.result){done.current(job.result);return;}
+        if(job.status!=='running'&&job.status!=='queued'){
+          report(job.error || (job.status==='interrupted'?'服务已重启，阶段结果保存在创作任务中。':'任务没有完整结果，请在创作任务中核对。'));
+          done.current();return;
+        }
+      }catch(error){
+        if(signal.aborted)return;
+        if(error instanceof DirectorJobUnavailable){report(error.message);done.current();return;}
+        report('暂时读不到任务进度，正在重试。也可在创作任务中查看。');
+      }
+      timer=window.setTimeout(()=>void poll(),1500);
+    };
+    void poll();
+    return ()=>{controller.abort();window.clearTimeout(timer);};
+  },[sessionId,id,kind,stages,report]);
+}
+
+export function DirectorModal(props: DirectorModalProps) {
+  if (!props.open) return null;
+  const s=props.selection;
+  return <DirectorReview key={JSON.stringify([props.sessionId,props.partition,s?.messageKey,s?.messageId,
+    props.initialStoryLink?.id,props.initialStoryLink?.messageId,s?.text])} {...props}/>;
+}
+
+function DirectorReview({ sessionId, partition, selection: source, initialStoryLink, onClose, onSaved, onViewScreenplay }: DirectorModalProps) {
+  const [original,setOriginal] = useState<{text:string;digest:string}>();
+  const selection = source && original ? {...source,text:original.text} : source;
+  const [reading,setReading] = useState(!!initialStoryLink);
+  const [retry,reread] = useState(0);
+  const guard = useRef<AbortController>();
+  const submitting = useRef(false);
   const [shots, setShots] = useState(3);
   const [voice, setVoice] = useState('');
   const [workflow, setWorkflow] = useState('');
@@ -95,16 +110,48 @@ export function DirectorModal({ open, sessionId, selection, onClose, onSaved }: 
   const [stages, setStages] = useState<StageEvent[]>([]);
   const [result, setResult] = useState<DirectorResult | null>(null);
   const [error, setError] = useState('');
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [storyLink, setStoryLink] = useState<ScreenplayLink | null>();
+  const submit = useRef(createStoryboardSubmitter(authFetch));
   // H3 视频提示词（按需旁路）
   const [vpBusy, setVpBusy] = useState(false);
   const [vpStages, setVpStages] = useState<StageEvent[]>([]);
   const [vp, setVp] = useState<VideoPromptResult | null>(null);
   const [vpError, setVpError] = useState('');
+  const [vpJobId, setVpJobId] = useState<string | null>(null);
+  const [videoLink, setVideoLink] = useState<ScreenplayLink | null>();
+  const submitVideo = useRef(createStoryboardSubmitter(authFetch));
   const [copied, setCopied] = useState<number | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    guard.current = controller;
+    return () => controller.abort();
+  }, []);
+  const linkedId = initialStoryLink?.id, linkedMessage = initialStoryLink?.messageId;
+  useEffect(() => {
+    if (!linkedId || !linkedMessage || !sessionId || source?.role !== 'assistant' || source.messageId !== linkedMessage) {
+      if (initialStoryLink) {setReading(false);setError('无法确认原分镜所在的幕次。');}
+      return;
+    }
+    const link = {id:linkedId,messageId:linkedMessage};
+    const controller = new AbortController(), {signal} = controller;
+    setReading(true);setError('');setStoryLink(link);
+    void (async () => {
+      const bound = await readStorySource(authFetch,sessionId,link,signal);
+      const job = await readDirectorJob<DirectorResult>(authFetch,sessionId,'storyboard',link.id,signal);
+      if (job.status!=='succeeded'||!job.result?.passed||!job.result.panels?.length)
+        throw new Error('任务没有完整的分镜，请回创作任务查看。');
+      if (signal.aborted) return;
+      setOriginal(bound);setResult(job.result);setShots(job.result.panels.length);
+    })().catch(e=>{if(!signal.aborted)setError((e as Error).message);})
+      .finally(()=>{if(!signal.aborted)setReading(false);});
+    return () => controller.abort();
+  }, [sessionId,linkedId,linkedMessage,source?.messageId,source?.role,retry]);
 
   // 工作流注册表（导演之声池 + 工作流列表）
   useEffect(() => {
-    if (!open) return;
+    if (initialStoryLink) return;
     let alive = true;
     authFetch('/api/storyboard/workflows')
       .then((r) => r.json())
@@ -116,64 +163,80 @@ export function DirectorModal({ open, sessionId, selection, onClose, onSaved }: 
       })
       .catch(() => { /* 工作流列表拉取失败不阻塞分镜（服务端会回落默认） */ });
     return () => { alive = false; };
-  }, [open]);
+  }, []);
 
   const run = useCallback(async () => {
-    if (busy || !sessionId || !selection || !selection.text.trim()) return;
+    if (initialStoryLink || busy || vpBusy || submitting.current || !sessionId || !selection?.text.trim()) return;
+    if (result && !window.confirm('重新生成将再次调用模型，原结果可在创作任务中查看。继续吗？')) return;
+    submitting.current = true;
     setBusy(true); setError(''); setStages([]); setResult(null); setVp(null); setVpStages([]); setVpError('');
+    setStoryLink(undefined); setVideoLink(undefined);
     try {
-      const res = await postSse(`/api/session/${sessionId}/director`, {
+      const payload = {
+        sessionId,
         selectedText: selection.text,
+        screenplayOrigin: screenplayOriginFor(selection),
         round: selection.round,
         role: selection.role,
         shots,
         voice: voice || undefined,
         workflow: workflow || undefined,
-      });
-      await readSse(res, (ev) => {
-        if (ev.type === 'stage') setStages((s) => [...s, { label: String(ev.label ?? ''), detail: String(ev.detail ?? '') }]);
-        if (ev.type === 'done') { setResult(ev as unknown as DirectorResult); onSaved?.(); }
-        if (ev.type === 'error') setError(String(ev.message ?? '导演分镜执行失败'));
-      });
+      };
+      const job = await submit.current(payload);
+      submitting.current = false;
+      setStoryLink(job.screenplayLink);
+      setJobId(job.id);
+      return;
     } catch (e) {
+      submitting.current = false;
       setError((e as Error).message);
     }
     setBusy(false);
-  }, [busy, sessionId, selection, shots, voice, workflow, onSaved]);
+  }, [busy, vpBusy, sessionId, selection, shots, voice, workflow,initialStoryLink]);
+
+  useDirectorJob<DirectorResult>(sessionId,jobId,'storyboard',setStages,setError,value=>{
+    setResult(value??null);setBusy(false);setJobId(null);
+    if(value)onSaved?.();
+  });
 
   /** H3 视频提示词：分镜完成后按需生成（panels 回传，会话上下文提取对白） */
   const runVideoPrompt = useCallback(async () => {
-    if (vpBusy || !sessionId || !result?.panels?.length) return;
-    setVpBusy(true); setVpError(''); setVpStages([]); setVp(null);
+    const signal = guard.current?.signal;
+    if (submitting.current || busy || vpBusy || !sessionId || !result?.panels?.length || !signal || signal.aborted) return;
+    if (vp && !window.confirm('重新转写 H3 提示词将再次调用模型，原结果仍可在创作任务中查看。继续吗？')) return;
+    submitting.current = true;
+    setVpBusy(true); setVpError(''); setVpStages([]); setVp(null); setVideoLink(undefined);
     try {
-      const res = await postSse(`/api/session/${sessionId}/director/video-prompt`, {
+      if(original && storyLink){
+        const latest = await readStorySource(authFetch,sessionId,storyLink,signal);
+        if(latest.digest!==original.digest || latest.text!==original.text)throw new Error('原选段已变化，请回剧本核对。');
+        signal.throwIfAborted();
+      }
+      const payload = { type: 'video-prompt', sessionId,
         panels: result.panels,
         sequenceSfx: result.sequence?.sfx,
         selectedText: selection?.text,
+        screenplayOrigin: screenplayOriginFor(selection),
         round: selection?.round,
-      });
-      await readSse(res, (ev) => {
-        if (ev.type === 'stage') setVpStages((s) => [...s, { label: String(ev.label ?? ''), detail: String(ev.detail ?? '') }]);
-        if (ev.type === 'done') setVp(ev as unknown as VideoPromptResult);
-        if (ev.type === 'error') setVpError(String(ev.message ?? '视频提示词生成失败'));
-      });
+      };
+      const job = await submitVideo.current(payload);
+      submitting.current = false;
+      setVideoLink(job.screenplayLink);
+      setVpJobId(job.id); return;
     } catch (e) {
+      submitting.current = false;
       setVpError((e as Error).message);
     }
     setVpBusy(false);
-  }, [vpBusy, sessionId, result, selection]);
+  }, [busy,vpBusy,sessionId,result,selection,storyLink,original,vp]);
 
-  // 打开 + 有选中文本 → 立即执行一次（调整镜数/导演之声后由按钮手动重跑）
-  useEffect(() => {
-    if (open && selection && selection.text.trim() && sessionId) {
-      run();
-    }
-    // 仅在打开/选文变化时自动执行
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, selection?.text]);
+  useDirectorJob<VideoPromptResult>(sessionId,vpJobId,'video-prompt',setVpStages,setVpError,value=>{
+    setVp(value??null);setVpBusy(false);setVpJobId(null);
+  });
 
-  if (!open) return null;
-
+  const tracked = !!screenplayOriginFor(selection);
+  const canReviewStory = result?.passed && !result.errors.length && !!result.panels.length;
+  const canReviewVideo = vp?.passed && !vp.errors.length && !!vp.prompts.length;
   const download = (): void => {
     // 分镜 markdown + 视频提示词小节拼接（按需生成过才追加）
     const base = result?.markdown ?? '';
@@ -199,38 +262,66 @@ export function DirectorModal({ open, sessionId, selection, onClose, onSaved }: 
   const passedWarns = (result?.validation ?? []).flatMap((v) => v.warnings).length;
 
   return (
-    <div className="director-modal" role="dialog" aria-modal="true">
-      <div className="director-panel">
+    <div className="director-modal" role="dialog" aria-modal="true" aria-label="选区导演">
+      <div className="director-panel dr-review">
         <div className="director-head">
           <div>
-            <h2>🎬 导演模式</h2>
-            <p className="director-source" title={selection?.text}>
-              选中片段：{selection?.text.slice(0, 60)}{(selection?.text.length ?? 0) > 60 ? '…' : ''}
-              <span className="muted">　(第 {selection?.round || '-'} 轮 · {selection?.role || 'assistant'})</span>
+            <h2>选区导演</h2>
+            <p className="director-source">
+              {selection?.round ? '第 '+selection.round+(selection.role==='assistant'?' 幕':' 轮') : '未指定幕次'}
+              {selection?.text && <>　·　{selection.role==='user'?'玩家输入':'正文选段'}　·　{selection.text.length} 字</>}
+              {initialStoryLink&&'　·　已保存分镜'}
             </p>
           </div>
-          <button className="op-btn" title="关闭" onClick={onClose} disabled={busy}>✕</button>
+          <button className="op-btn" aria-label="最小化" title="最小化" onClick={onClose}>—</button>
         </div>
-
+        {!result && !busy && !initialStoryLink && <div className="dr-before">
+          <h3>核对选段</h3>
+          <blockquote>{selection?.text.trim() || '请回到正文选择一段文字。'}</blockquote>
+          <p>{tracked?'结果会关联到原幕，回填时再核对段落和已有镜头。':'本次没有可关联的已提交正文，结果只保存在创作任务中。'}</p>
+          <p>确认后将调用模型，使用选段和会话上下文生成分镜，可能消耗额度。H3 提示词需另行生成。</p>
+        </div>}
+        {(result||busy)&&<details className="dr-original"><summary>查看原选段</summary>
+          <blockquote>{selection?.text}</blockquote></details>}
         <div className="director-bar">
-          <label className="edit-check">镜数
-            <input type="number" min={1} max={30} value={shots} onChange={(e) => setShots(Math.max(1, Math.min(30, Number(e.target.value))))} style={{ width: 56 }} />
-          </label>
-          <select value={voice} onChange={(e) => setVoice(e.target.value)}>
-            <option value="">导演之声（自动选择）</option>
-            {voices.map((v) => <option key={v} value={v}>{v}</option>)}
-          </select>
-          <select value={workflow} onChange={(e) => setWorkflow(e.target.value)}>
-            {workflows.map((w) => <option key={w} value={w}>{w}</option>)}
-          </select>
-          <button onClick={run} disabled={busy || !sessionId}>🔄 {busy ? '执行中…' : '重新生成'}</button>
-          <button onClick={runVideoPrompt} disabled={!result?.panels?.length || vpBusy}>🎞 {vpBusy ? '生成中…' : '生成视频提示词'}</button>
-          <button onClick={download} disabled={!result?.markdown}>📥 下载 .md</button>
-          <span className={`director-status ${result && result.passed && !passedErrors ? 'ok' : ''}`}>
-            {busy ? '分镜生成中…' : result ? `${result.passed && !passedErrors ? '✅' : '⚠'} ${result.passed ? 'PASS' : 'FAIL'} ｜ ${result.panels.length} 镜 ｜ e${passedErrors}/w${passedWarns}` : '就绪'}
-          </span>
+          {!initialStoryLink&&<>
+            <label>镜数 <input type="number" min={1} max={30} value={shots} disabled={busy||vpBusy}
+              onChange={e=>setShots(Math.max(1,Math.min(30,Math.trunc(Number(e.target.value))||1)))} style={{width:64}}/></label>
+            <select aria-label="导演之声" value={voice} disabled={busy||vpBusy} onChange={e=>setVoice(e.target.value)}>
+              <option value="">导演之声（自动选择）</option>
+              {voices.map(v=><option key={v} value={v}>{v}</option>)}
+            </select>
+            <select aria-label="导演工作流" value={workflow} disabled={busy||vpBusy} onChange={e=>setWorkflow(e.target.value)}>
+              {!workflow&&<option value="">默认工作流</option>}
+              {workflows.map(w=><option key={w} value={w}>{w}</option>)}
+            </select>
+            <button className={result?'':'dr-primary'} onClick={run} disabled={busy||vpBusy||!sessionId||!selection?.text.trim()}>
+              {busy?'分镜生成中…':result?'重新生成分镜':'确认生成分镜'}
+            </button>
+            {!result&&!busy&&<button onClick={onClose}>返回正文</button>}
+          </>}
+          {reading&&<span role="status">正在核对原幕和分镜…</span>}
+          {initialStoryLink&&!reading&&!result&&<button onClick={()=>reread(n=>n+1)}>重新读取</button>}
+          {result&&<>
+            <button onClick={runVideoPrompt} disabled={!result.panels.length||vpBusy}>
+              {vpBusy?'H3 转写中…':vp?'重新生成 H3 提示词':'生成 H3 视频提示词'}
+            </button>
+            <button onClick={download} disabled={!result.markdown}>下载 .md</button>
+            <span role="status" className={`director-status ${canReviewStory && !passedErrors ? 'ok' : ''}`}>
+              {result.panels.length} 镜 · {canReviewStory&&!passedErrors?'通过校验':'待核对'} · {passedWarns} 项提示
+            </span>
+          </>}
         </div>
-
+        {(storyLink||videoLink)&&onViewScreenplay&&!reading&&<div className="director-bar dr-links">
+          {storyLink&&<button className={canReviewStory&&!canReviewVideo?'dr-primary':''}
+            onClick={()=>onViewScreenplay(storyLink)}>{canReviewStory?'回填分镜到剧本':'回剧本核对素材'}</button>}
+          {videoLink&&canReviewVideo&&<button className="dr-primary" onClick={()=>onViewScreenplay(videoLink)}>去剧本直接定稿 H3</button>}
+          <small>{vpBusy||busy?'任务在后台继续，可从创作任务重新打开。':
+            canReviewVideo?'使用已有提示词，在剧本中预览并确认定稿。':'回填前可核对段落和替换范围。转写 H3 会额外调用模型。'}</small>
+        </div>}
+        {(storyLink === null || videoLink === null) && <p className="director-warn" role="status">
+          {[storyLink === null && '分镜', videoLink === null && '视频提示词'].filter(Boolean).join('、')}未关联到剧本，可在创作任务中查看。
+        </p>}
         {error && <p className="director-error">⚠ {error}</p>}
 
         {result && (result.errors.length > 0 || passedWarns > 0) && (
@@ -284,12 +375,14 @@ export function DirectorModal({ open, sessionId, selection, onClose, onSaved }: 
           </div>
         )}
 
-        {result?.markdown ? (
+        {sessionId && selection?.messageId && result?.panels.map(panel=><div className="art-line" key={panel.panel}>
+          <span>镜头 {panel.panel} · {panel.shot_size}</span>
+          <ArtActions url={sessionArtUrl(sessionId)} messageId={selection.messageId!} partition={partition} panel={panel}/>
+        </div>)}
+        {result?.markdown && (
           <div className="director-markdown">
             <MarkdownMessage text={result.markdown} />
           </div>
-        ) : (
-          <div className="director-empty">{busy ? '🎬 正在组装剧本上下文并生成分镜…' : '选中一条 AI 回复中的文字，点击 🎬 开始导演分镜。'}</div>
         )}
       </div>
     </div>

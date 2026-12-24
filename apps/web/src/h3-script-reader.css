@@ -1,0 +1,57 @@
+.script-host .h3-example { color:var(--accent-ink); background:var(--bg-elev); }
+.h3-reader {
+  margin:auto; padding:0; width:min(1020px,94vw); max-width:none; max-height:92dvh;
+  overflow:auto; color:var(--ink-2); border:1px solid var(--border); border-radius:12px;
+  background:var(--bg); box-shadow:0 18px 70px #0006; font-size:14px;
+  scrollbar-width:thin; overscroll-behavior:contain;
+}
+.h3-reader::backdrop { background:#040911b8; }
+.h3-head,.h3-buttons,.h3-notice,.h3-track,.h3-tabs,.h3-meta {
+  display:flex; gap:8px; align-items:center;
+}
+.h3-head,.h3-notice,.h3-meta { justify-content:space-between; flex-wrap:wrap; }
+.h3-head { padding:16px 24px; border-bottom:1px solid var(--border); background:var(--bg-elev); }
+.h3-title small { font:11px/1.4 monospace; letter-spacing:.14em; color:var(--accent-ink); }
+.h3-title h2 { font:600 22px/1.4 'Songti SC','SimSun',serif; margin:3px 0 0; color:var(--ink-1); }
+.h3-buttons button:first-child:not(:only-child) { background:var(--accent); color:white; }
+.h3-notice { padding:9px 24px; font-size:12px; background:var(--bg-elev); color:var(--ink-3); }
+.h3-content,.h3-state { padding:20px 24px; }
+.h3-track { gap:4px; align-items:stretch; }
+.script-host .h3-track button {
+  flex-basis:0; display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px;
+  padding:9px 13px; align-items:center; border-radius:4px; border-top:3px solid var(--border);
+}
+.h3-track time { font:12px/1.4 monospace; }
+.h3-meta { color:var(--ink-3); margin:8px 0 18px; font-size:12px; }
+.script-host :is(.h3-track,.h3-tabs,.h3-seek) button[aria-pressed="true"] {
+  background:var(--bg-hover); color:var(--accent-ink); border-color:var(--accent-ink);
+}
+.h3-sheets { display:grid; grid-template-columns:minmax(0,2fr) minmax(0,3fr); gap:24px; }
+.h3-sheets :is(p,blockquote,pre) { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.8; margin:0 0 16px; }
+.h3-plan h3 { font-size:13px; font-weight:600; margin:6px 0; color:var(--accent-ink); }
+.h3-plan blockquote { border-left:2px solid var(--accent-ink); padding:5px 12px; font:16px/1.8 'Songti SC','SimSun',serif; color:var(--ink-1); }
+.h3-plan summary { cursor:pointer; color:var(--accent-ink); padding:10px 0; border-top:1px solid var(--border); }
+.h3-output { background:var(--bg-elev); border:1px solid var(--border); border-radius:8px; align-self:start; min-width:0; }
+.h3-tabs { padding:10px 14px; border-bottom:1px solid var(--border); }
+.h3-revision { border-bottom:1px solid var(--border); }
+.h3-revision summary { padding:10px 14px; cursor:pointer; color:var(--accent-ink); }
+.h3-revision-body { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; padding:0 14px 14px; }
+.h3-revision-body small { color:var(--ink-3); line-height:1.6; }
+.h3-revision-body [role="alert"] { color:var(--warn); }
+.h3-revision-body .sc-row { flex-wrap:wrap; }
+.h3-revision-body textarea { width:100%; box-sizing:border-box; resize:vertical; line-height:1.5; }
+.h3-revision-diff { overflow:auto; overflow-wrap:anywhere; max-height:24dvh; scrollbar-width:thin; }
+.h3-prompt { max-height:clamp(180px,43dvh,560px); overflow:auto; scrollbar-width:thin; padding:16px 18px; }
+.h3-prompt pre { font:14px/1.7 system-ui; }
+.h3-prompt .h3-audio { border-top:1px solid var(--border); padding-top:12px; color:var(--ink-3); font-size:13px; }
+.h3-prompt > :last-child { margin-bottom:0; }
+.h3-commands button { flex:auto; }
+@media(max-width:760px) {
+  .h3-sheets { grid-template-columns:minmax(0,1fr); gap:12px; }
+  .h3-head,.h3-notice,.h3-content { padding:10px 12px; }
+  .h3-head { position:sticky; top:0; }
+  .h3-title h2 { font-size:17px; }
+  .h3-track { flex-wrap:wrap; }
+  .script-host .h3-track button { min-width:70px; padding:7px 5px; }
+  .h3-track time { font-size:11px; }
+}

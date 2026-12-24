@@ -5,11 +5,10 @@
  * 不负责：卡片业务、固定联系人、特定变量字段（这些由调用方以内容渲染器提供）。
  *
  * 关键实现纪律：
- *  - `session-runtime` 内容**复用唯一会话执行实例**：把 `SessionHost` 的 iframe 通过 DOM 移动停靠进抽屉，
- *    **不重设 srcdoc、不新建第二个 iframe**（打开/关闭只改变可见性与停靠位置）。
+ *  - `session-runtime` 由 App 的固定舞台呈现，这里保留开关入口。
  *  - `external-page` / `card-html` 内容由调用方渲染（协议适配层负责形状转换）。
  *  - `render-plan` 内容渲染数据投影结果（纯数据形状，不重新计算剧情）。
- *  - 关闭抽屉 → 停靠归还隐藏锚点，会话实例继续存活（≠ 取消任务）。
+ *  - 关闭抽屉只隐藏面板，会话实例继续存活。
  */
 import React, { useEffect, useMemo, useRef } from 'react';
 import type { PanelDeclaration } from './surfaceRegistry.ts';
@@ -18,6 +17,8 @@ import { dockSessionHostFrame, undockSessionHostFrame, getSessionHostFrameEl, pi
 import type { PanelProjection } from './panelProjection.ts';
 
 export interface SurfaceHostProps {
+  overview?: React.ReactNode;
+  leading?: React.ReactNode;
   /** 当前会话身份（面板按运行实例有效性过滤） */
   sessionId: string | null;
   sessionRunId: string;
@@ -30,19 +31,23 @@ export interface SurfaceHostProps {
 }
 
 /** 通用数据面板：把投影结果渲染成"键 → 值"表格（**不解释业务字段含义**） */
-function ProjectionView({ projection, panelId, onAction }: { projection?: PanelProjection; panelId?: string; onAction?: SurfaceHostProps['onAction'] }) {
+function ProjectionView({ projection, panelId, onAction, overview }: { overview?: React.ReactNode; projection?: PanelProjection; panelId?: string; onAction?: SurfaceHostProps['onAction'] }) {
+  if (!projection && overview) return <>{overview}</>;
   if (!projection) return <div className="surface-empty">无数据投影（面板尚未读取状态）</div>;
   const rows = Object.entries(projection.state?.fields ?? {});
   return (
     <div className="surface-projection">
-      <div className="surface-row"><span className="surface-k">状态来源</span><span className="surface-v">{projection.stateSourceText}</span></div>
-      {projection.state && (
-        <>
-          <div className="surface-row"><span className="surface-k">作用域</span><span className="surface-v">{projection.scope}</span></div>
-          <div className="surface-row"><span className="surface-k">存在</span><span className="surface-v">{projection.state.exists ? '是' : '否'}</span></div>
-          <div className="surface-row"><span className="surface-k">版本</span><span className="surface-v">{projection.state.stateVersion ?? '-'}</span></div>
-        </>
-      )}
+      {overview}
+      {(!overview || projection.state?.exists) && <>
+        <div className="surface-row"><span className="surface-k">状态来源</span><span className="surface-v">{projection.stateSourceText}</span></div>
+        {projection.state && (
+          <>
+            <div className="surface-row"><span className="surface-k">作用域</span><span className="surface-v">{projection.scope}</span></div>
+            <div className="surface-row"><span className="surface-k">存在</span><span className="surface-v">{projection.state.exists ? '是' : '否'}</span></div>
+            <div className="surface-row"><span className="surface-k">版本</span><span className="surface-v">{projection.state.stateVersion ?? '-'}</span></div>
+          </>
+        )}
+      </>}
       {rows.length > 0 && (
         <table className="surface-fields">
           <tbody>
@@ -52,7 +57,7 @@ function ProjectionView({ projection, panelId, onAction }: { projection?: PanelP
           </tbody>
         </table>
       )}
-      {projection.empty.length > 0 && (
+      {!overview && projection.empty.length > 0 && (
         <ul className="surface-empty-list">{projection.empty.map((e, i) => <li key={i}>{e}</li>)}</ul>
       )}
       <div className="surface-actions">
@@ -66,7 +71,7 @@ function ProjectionView({ projection, panelId, onAction }: { projection?: PanelP
         ))}
         {projection.actions.length === 0 && <span className="surface-hint">当前无允许动作（只读）</span>}
       </div>
-      <p className="surface-hint">投影只转换数据形状，不重新计算剧情（computed={projection.computed}）</p>
+      {!overview && <p className="surface-hint">投影只转换数据形状，不重新计算剧情（computed={projection.computed}）</p>}
     </div>
   );
 }
@@ -76,7 +81,7 @@ function ExternalPageFallback({ url }: { url: string }) {
   return <div className="surface-empty">外部前端页（由协议适配层渲染）：<code>{url}</code></div>;
 }
 
-export function SurfaceHost({ sessionId, sessionRunId, renderContent, projections, onAction }: SurfaceHostProps) {
+export function SurfaceHost({ sessionId, sessionRunId, leading, overview, renderContent, projections, onAction }: SurfaceHostProps) {
   const [, force] = React.useState(0);
 
   useEffect(() => { installSurfaceProbe(); }, []);
@@ -107,12 +112,14 @@ export function SurfaceHost({ sessionId, sessionRunId, renderContent, projection
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dockPlan.docked, dockPlan.container]);
 
-  if (!sessionId || entries.length === 0) return null;
+  if (!sessionId || (!leading && entries.length === 0)) return null;
 
   return (
     <div className="surface-host" data-scope="surfaces">
       {/* 面板切换条：登记的面板在此列出，点击即"打开/关闭可见性"（不重启会话脚本） */}
-      <div className="surface-tabs" role="tablist">
+      <div className="surface-tabs">
+        {leading}
+        {entries.length > 0 && <div className="surface-launchers" role="tablist">
         {entries.map((e) => {
           const isStatusLauncher = e.declaration.panelId === 'session-state-view';
           const actionLabel = `${e.visible ? '收起' : '打开'}${e.declaration.title}`;
@@ -134,42 +141,42 @@ export function SurfaceHost({ sessionId, sessionRunId, renderContent, projection
           </button>
           );
         })}
+        </div>}
       </div>
-      {entries.map((e) => {
-        const d = e.declaration;
-        // Mount on first open, then retain the same component/iframe while
-        // hidden. This preserves card tabs, scroll and in-frame state.
-        const shouldMount = e.visible || e.openCount > 0;
-        return (
-          <section
-            key={d.panelId}
-            className={`surface-panel slot-${d.slot}`}
-            hidden={!e.visible}
-            aria-hidden={!e.visible}
-            data-panel={d.panelId}
-            data-content={d.content.kind}
-            data-lifecycle={d.lifecycle}
-          >
-            <header className="surface-head">
-              <span className="surface-title">{d.title}</span>
-              <span className="surface-meta">{d.content.kind} · {d.lifecycle} · {d.actionMode}</span>
-              <button className="surface-close" title="关闭面板（只隐藏，不取消任务）"
-                onClick={() => onAction?.(d.panelId, 'surface.close')}>✕</button>
-            </header>
-            <div className="surface-body">
-              {!shouldMount ? null : d.content.kind === 'session-runtime'
-                ? <div className="surface-dock-note" data-dock="session-runtime">
-                  会话运行实例**固定挂载**在舞台容器（不移动 DOM、不重设 srcdoc）：打开/关闭本面板只改变外层容器的显示与尺寸。
-                </div>
-                : d.content.kind === 'render-plan'
-                  ? (renderContent?.(d, e.visible) ?? <ProjectionView projection={projections?.[d.panelId]} panelId={d.panelId} onAction={onAction} />)
-                  : d.content.kind === 'external-page'
-                    ? (renderContent?.(d, e.visible) ?? <ExternalPageFallback url={d.content.url} />)
-                    : (renderContent?.(d, e.visible) ?? <ExternalPageFallback url="card-html（待适配层渲染）" />)}
-            </div>
-          </section>
-        );
-      })}
+      <div className="surface-panels">
+        {entries.map((e) => {
+          const d = e.declaration;
+          if (d.content.kind === 'session-runtime') return null;
+          // Mount on first open, then retain the same component/iframe while
+          // hidden. This preserves card tabs, scroll and in-frame state.
+          const shouldMount = e.visible || e.openCount > 0;
+          return (
+            <section
+              key={d.panelId}
+              className={`surface-panel slot-${d.slot}`}
+              hidden={!e.visible}
+              aria-hidden={!e.visible}
+              data-panel={d.panelId}
+              data-content={d.content.kind}
+              data-lifecycle={d.lifecycle}
+            >
+              <header className="surface-head">
+                <span className="surface-title">{d.title}</span>
+                <span className="surface-meta">{d.content.kind} · {d.lifecycle} · {d.actionMode}</span>
+                <button className="surface-close" title="关闭面板（只隐藏，不取消任务）"
+                  onClick={() => onAction?.(d.panelId, 'surface.close')}>✕</button>
+              </header>
+              <div className="surface-body">
+                {!shouldMount ? null : d.content.kind === 'render-plan'
+                    ? (renderContent?.(d, e.visible) ?? <ProjectionView overview={d.panelId === 'session-state-view' ? overview : undefined} projection={projections?.[d.panelId]} panelId={d.panelId} onAction={onAction} />)
+                    : d.content.kind === 'external-page'
+                      ? (renderContent?.(d, e.visible) ?? <ExternalPageFallback url={d.content.url} />)
+                      : (renderContent?.(d, e.visible) ?? <ExternalPageFallback url="card-html（待适配层渲染）" />)}
+              </div>
+            </section>
+          );
+        })}
+      </div>
     </div>
   );
 }

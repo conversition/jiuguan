@@ -1,6 +1,6 @@
 /** Existing domain contracts only. This static index neither grants authority nor reports rollout state. */
 import type { AgentSkillPhase } from '@jiuguan/skill-hub';
-import { POLICY_ROUTER_VERSION, POLICY_ROUTER_LEGACY_VERSION, DIRECTOR_CRITIC_SHADOW_VERSION }
+import { INTERACTIVE_PRELUDE_POLICY_VERSIONS }
   from '../../../packages/agent-policy/public/interactive-policy.ts';
 import type { PreludeSourceManifest } from '../../../packages/harness/public/prelude-source.ts';
 import type { PreludeSkillSourceReceiptV1 } from '../../../packages/memory/public/prelude-skill-source.ts';
@@ -183,7 +183,7 @@ export const SERVER_DOMAIN_SOURCE_CONTRACTS: readonly ServerDomainSourceContract
   contract('interactive.critic', 'critic_revision', 'validate', CRITIC_SOURCE, CRITIC_RECEIPT,
     [CRITIC_POLICY], 'accepted-revision-source-receipt'),
   contract('interactive.prelude', 'interactive_prelude', 'plan', PRELUDE_SOURCE, PRELUDE_RECEIPT,
-    [POLICY_ROUTER_VERSION, POLICY_ROUTER_LEGACY_VERSION, DIRECTOR_CRITIC_SHADOW_VERSION],
+    INTERACTIVE_PRELUDE_POLICY_VERSIONS,
     'accepted-series-source-receipt'),
 ]);
 

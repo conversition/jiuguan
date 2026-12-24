@@ -5,9 +5,10 @@
  *  - manifest 加载/保存/合并（<全局缓存根>/manifest.json；env JG_ASSETS_DIR 覆盖供测试隔离）
  *  - downloadOne/downloadAll：并发限流 + 单 URL 超时 + 模块级 inflight 去重 + 失败记录
  */
-import { mkdirSync, existsSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { mkdirSync, existsSync, readFileSync, writeFileSync, renameSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import type { AssetEntry, AssetManifest } from './asset-types.ts';
 import { emptyManifest } from './asset-types.ts';
 import { assetId, buildAssetIndex, normalizeUrl } from './build-index.ts';
@@ -23,12 +24,25 @@ export interface AssetDownloadOptions {
   allowNonStandardPortForTests?: boolean;
   /** 调用方生命周期；存在 signal 时禁用跨请求 inflight 共享，避免一个调用方取消其他调用方。 */
   signal?: AbortSignal;
+  /** 可选 HTTP CONNECT 代理 URL（AUTH_RUNTIME 下传 `''` 强制禁用）。 */
+  proxyUrl?: string;
 }
 
 /** 全局缓存根：默认在系统临时目录下（对所有卡共享一份、与启动目录无关），env JG_ASSETS_DIR 可覆盖 */
 export const DEFAULT_ASSETS_DIR = process.env.JG_ASSETS_DIR
   ? resolve(process.env.JG_ASSETS_DIR)
   : join(tmpdir(), 'jiuguan-assets');
+
+function writeFileAtomic(filePath: string, data: string | Buffer): void {
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmpPath, data);
+    renameSync(tmpPath, filePath);
+  } catch (error) {
+    try { rmSync(tmpPath, { force: true }); } catch { /* 清理失败忽略 */ }
+    throw error;
+  }
+}
 
 /** 磁盘缓存：按内容寻址 id 存二进制（无扩展名），MIME 由 URL 推断 */
 export class DiskCache {
@@ -62,7 +76,7 @@ export class DiskCache {
   put(id: string, buf: Buffer): void {
     if (buf.length > MAX_ASSET_DOWNLOAD_BYTES) throw new RangeError('asset cache entry exceeds safe size');
     mkdirSync(this.dir, { recursive: true });
-    writeFileSync(this.path(id), buf);
+    writeFileAtomic(this.path(id), buf);
   }
   listFiles(): string[] {
     try { return existsSync(this.dir) ? readdirSync(this.dir) : []; } catch { return []; }
@@ -118,7 +132,7 @@ export function loadManifest(root: string = DEFAULT_ASSETS_DIR): AssetManifest {
 
 export function saveManifest(m: AssetManifest, root: string = DEFAULT_ASSETS_DIR): void {
   mkdirSync(root, { recursive: true });
-  writeFileSync(manifestFilePath(root), JSON.stringify(m, null, 2));
+  writeFileAtomic(manifestFilePath(root), JSON.stringify(m, null, 2));
 }
 
 /** 把新发现条目并入 manifest（按规范化 url 去重；磁盘实况由下次 loadManifest 校准）。 */
@@ -177,13 +191,13 @@ export async function downloadOne(
     return { url, id: assetId(url), ok: false, error: error instanceof SafeFetchError ? error.code : 'invalid-url' };
   }
   const id = assetId(safeUrl);
-  const cached = cache.get(id);
-  if (cached) {
-    return cached.length <= maxBytes
-      ? { url, id, ok: true, bytes: cached.length }
+  const cachedBytes = cache.size(id);
+  if (cachedBytes !== null) {
+    return cachedBytes <= maxBytes
+      ? { url, id, ok: true, bytes: cachedBytes }
       : { url, id, ok: false, error: 'response-too-large' };
   }
-  const inflightKey = `${safeUrl}\n${maxBytes}\n${options.allowPrivateNetworkForTests === true}\n${options.allowNonStandardPortForTests === true}`;
+  const inflightKey = `${resolve(cache.root)}\n${safeUrl}\n${maxBytes}\n${options.allowPrivateNetworkForTests === true}\n${options.allowNonStandardPortForTests === true}`;
   const shareInflight = options.signal === undefined;
   const prev = shareInflight ? inflight.get(inflightKey) : undefined;
   if (prev) return prev;
@@ -196,6 +210,7 @@ export async function downloadOne(
         allowPrivateNetworkForTests: options.allowPrivateNetworkForTests,
         allowNonStandardPortForTests: options.allowNonStandardPortForTests,
         signal: options.signal,
+        proxyUrl: options.proxyUrl,
       });
       if (res.status < 200 || res.status >= 300) return { url, id, ok: false, error: `HTTP ${res.status}` };
       const buf = res.body;

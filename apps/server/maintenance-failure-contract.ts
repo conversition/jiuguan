@@ -49,12 +49,46 @@ const SAFE_PROVIDER_ERROR_CODES = new Set([
     'provider-failed',
 ]);
 
+/**
+ * 提案校验的受控拒绝码（与 maintenance-types / maintenance-model-adapter 同源）。
+ * 它们是固定枚举、不含任何自由文本，作为 error.message 抛出时原先不在任何白名单里，
+ * 全部落到 maintenance-execution-failed 兜底 —— 实测 41 次失败里 16 次被这样吞掉，
+ * 「提案形状错两次」与「宿主内部错误」从此无法区分。透传为 maintenance-<code>。
+ */
+const SAFE_PROPOSAL_REJECTION_CODES = new Set([
+    'schema-rejected',
+    'proposal-schema-invalid',
+    'proposal-shape-invalid',
+    'proposal-binding-mismatch',
+    'proposal-field-invalid',
+    'proposal-duplicate-target',
+    'proposal-context-invalid',
+    'proposal-context-required',
+    'through-round-mismatch',
+    'source-ref-not-allowed',
+    'source-ref-duplicate',
+    'memory-delta-empty',
+    'memory-context-mismatch',
+    'memory-source-ref-not-allowed',
+    'memory-round-out-of-range',
+    'memory-status-confidence-invalid',
+    'memory-semantic-duplicate',
+    'evidence-classification-invalid',
+    'npc-noop-context-unavailable',
+    'agent-provider-registry-disabled',
+    'agent-loop-maintenance-skill-lifecycle-unbound',
+]);
+
 const SAFE_MODEL_PREFLIGHT_CODES = new Set([
     'maintenance-session-not-found',
+    'maintenance-session-not-loaded',
+    'maintenance-memory-skill-policy-unsupported',
+    'maintenance-model-host-profile-changed',
     'maintenance-production-lane-disabled',
     'maintenance-admission-ledger-unavailable',
     'maintenance-admission-audit-missing',
     'maintenance-job-not-claimed',
+    'maintenance-invalid-protocol-limit',
     'maintenance-source-revision-stale',
     'maintenance-model-unavailable',
     'maintenance-budget-lane-mismatch',
@@ -188,6 +222,9 @@ export function maintenanceExecutionFailureCode(error: unknown): string {
     if (typeof code === 'string'
         && (SAFE_TICKET_ERROR_CODES.has(code) || SAFE_GATEWAY_ERROR_CODES.has(code))) {
         return `maintenance-${code}`;
+    }
+    if (typeof message === 'string' && SAFE_PROPOSAL_REJECTION_CODES.has(message)) {
+        return `maintenance-${message}`;
     }
     if (typeof message === 'string' && SAFE_MODEL_PREFLIGHT_CODES.has(message)) return message;
     return 'maintenance-execution-failed';

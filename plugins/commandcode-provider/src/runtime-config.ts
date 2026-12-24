@@ -13,6 +13,11 @@ const MAX_CONFIG_BYTES = 16 * 1024;
 const ALLOWED_KEYS = new Set([
   'apiBase', 'upstreamProxy', 'zdr', 'streamIdleTimeoutMs', 'nonStreamIdleTimeoutMs',
 ]);
+/**
+ * 凭据归宿主所有，绝不允许落进插件 config.json。命中时不能只说「unsupported key」——
+ * 那样用户只会反复改文件，不知道该把 key 放到哪。
+ */
+const CREDENTIAL_KEYS = new Set(['apikey', 'api_key', 'key', 'token', 'authorization']);
 
 export class CommandCodeProviderConfigError extends Error {
   readonly code = 'COMMANDCODE_PROVIDER_CONFIG_INVALID' as const;
@@ -51,7 +56,13 @@ export function readCommandCodeProviderFileConfig(
   }
   const record = parsed as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (!ALLOWED_KEYS.has(key)) throw new CommandCodeProviderConfigError(`unsupported key: ${key}`);
+    if (ALLOWED_KEYS.has(key)) continue;
+    throw new CommandCodeProviderConfigError(
+      CREDENTIAL_KEYS.has(key.replace(/[^a-z0-9_]/gi, '').toLowerCase())
+        ? `${key} must not live in the plugin config.json (credentials are resolved by the host); `
+          + 'set it in the Provider panel or .env.local'
+        : `unsupported key: ${key}`,
+    );
   }
   if (record.apiBase !== undefined && typeof record.apiBase !== 'string') {
     throw new CommandCodeProviderConfigError('apiBase must be a string');

@@ -1,4 +1,5 @@
 import type { HarnessTool, ToolContext, ToolOutcome } from '../../packages/harness/src/types.ts';
+import { worldbookRepairRejection } from './worldbook-repair-diagnostics.ts';
 import {
   arcMaintenanceProposalRejectionCode,
   maintenanceProposalRejectionCode,
@@ -25,7 +26,7 @@ interface ToolDefinition<T> {
   readonly taskKinds: readonly MaintenanceTaskKind[];
   validate(value: unknown):
     | { ok: true; value: T }
-    | { ok: false; error: string; rejectionCode?: string };
+    | { ok: false; error: string; rejectionCode?: string; rejectionHint?: string };
   execute(value: T, context: ToolContext, taskKind: MaintenanceTaskKind): Promise<ToolOutcome>;
 }
 
@@ -47,6 +48,30 @@ export interface MaintenanceToolRegistryOptions {
 function objectArg(value: unknown): Record<string, unknown> | null {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown> : null;
+}
+
+// Bind CAS tokens from the snapshot, never from the model. File and entry IDs
+// still select the target and are independently validated against the snapshot.
+function bindSnapshotTokens(taskKind: MaintenanceTaskKind, value: unknown, context?: MaintenanceStrictProposalContext): unknown {
+  const input = objectArg(value);
+  if (!input || !context) return value;
+  if (taskKind === 'npc_state' && 'allowedCharacterIds' in context) {
+    return { ...input, sourceRevision: context.sourceRevision };
+  }
+  if (taskKind === 'worldbook_repair' && 'files' in context) {
+    const matches = context.files.filter((file) => file.file === input.file);
+    if (matches.length !== 1) return value;
+    const file = matches[0]!;
+    const changes = Array.isArray(input.changes) ? input.changes.map((change: unknown) => {
+      const item = objectArg(change);
+      if (!item) return change;
+      const entries = file.entries.filter((entry) => entry.entryUid === item.entryUid);
+      // Fill omitted tokens only. The validator must reject a conflicting explicit digest.
+      return entries.length === 1 && item.expectedEntryDigest === undefined ? { ...item, expectedEntryDigest: entries[0]!.digest } : item;
+    }) : input.changes;
+    return { expectedRevision: file.expectedRevision, evidenceSetDigest: file.evidenceSetDigest, ...input, changes };
+  }
+  return value;
 }
 
 function boundedQuery(value: unknown): { ok: true; value: { query: string } } | { ok: false; error: string } {
@@ -146,9 +171,13 @@ function definitions(
       taskKinds: [taskKind],
       validate(value) {
         try {
-          const proposal = validateMaintenanceProposal(taskKind, value, proposalContext);
+          const proposal = validateMaintenanceProposal(taskKind, bindSnapshotTokens(taskKind, value, proposalContext), proposalContext);
           return { ok: true, value: proposal };
         } catch (error) {
+          if (taskKind === 'worldbook_repair') {
+            const diagnostic = worldbookRepairRejection(error);
+            return { ok: false, error: 'proposal-schema-invalid', ...diagnostic };
+          }
           const rejectionCode = taskKind === 'npc_state'
             ? npcMaintenanceProposalRejectionCode(error)
             : taskKind === 'branch_index'
@@ -181,7 +210,11 @@ function definitions(
         try {
           return {
             ok: true,
-            value: normalizeNpcMaintenanceNoopTerminal(value, proposalContext),
+            value: normalizeNpcMaintenanceNoopTerminal(
+              objectArg(value) && proposalContext.evidenceSetDigest
+                ? { ...objectArg(value), evidenceSetDigest: proposalContext.evidenceSetDigest } : value,
+              proposalContext,
+            ),
           };
         } catch (error) {
           return {

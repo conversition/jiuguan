@@ -113,6 +113,8 @@ export interface PgLoreIndexState {
   readonly generationId: string;
   readonly status: 'dirty' | 'ready';
   readonly vectorDimensions: number | null;
+  readonly vectorModel?: string | null;
+  readonly portableOwner?: string | null;
 }
 
 export type PgLoreIndexStateWriteResult = 'written' | 'unavailable' | 'failed';
@@ -132,6 +134,26 @@ export type PgLoreIndexFinalizeResult =
 const NAMESPACE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,239}$/u;
 const GENERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
+// The ownership check and generation change must happen in the same write.
+// A delayed portable rebuild must not recreate a deleted reservation, and a
+// pre-migration caller must not clear a newly imported namespace.
+function dirtyGeneration(namespace: string, digest: string, generation: string, owner?: string) {
+  return owner === undefined
+    ? {
+      text: `INSERT INTO lore_index_state (namespace,source_digest,generation_id,status,vector_dimensions,updated_at)
+             VALUES ($1,$2,$3::uuid,'dirty',NULL,now())
+             ON CONFLICT (namespace) DO UPDATE SET source_digest=EXCLUDED.source_digest,
+               generation_id=EXCLUDED.generation_id,status='dirty',vector_dimensions=NULL,updated_at=now()
+             WHERE lore_index_state.portable_owner IS NULL`,
+      values: [namespace, digest, generation],
+    }
+    : {
+      text: `UPDATE lore_index_state SET source_digest=$2,generation_id=$3::uuid,status='dirty',
+               vector_dimensions=NULL,updated_at=now() WHERE namespace=$1 AND portable_owner=$4::uuid`,
+      values: [namespace, digest, generation, owner],
+    };
+}
+
 export class PgVectorStore {
   private pool: Pool | null = null;
   private ready = false;
@@ -147,27 +169,37 @@ export class PgVectorStore {
   }
 
   /** 建立连接 + 初始化 schema（幂等）。失败置 ready=false 不抛（调用方回退）。 */
-  async init(): Promise<void> {
+  async init(options: { portable?: 'read' | 'write' } = {}): Promise<void> {
     if (this.ready && this.pool) return;
+    if (/^(false|0|off)$/i.test(process.env.JG_PG_ENABLED ?? '')) return;
     try {
       const pg = await import('pg');
-      const pool = new pg.default.Pool({ connectionString: PG_DSN });
+      const pool = new pg.default.Pool({
+        connectionString: PG_DSN,
+        ...(options.portable && { max: 1, connectionTimeoutMillis: 3000, statement_timeout: 15000, lock_timeout: 3000 }),
+      });
       // Own the pool before the first network operation so every failure path
       // can close it and a later init attempt starts from a clean state.
       this.pool = pool;
       // 试连
       await pool.query('SELECT 1');
+      // An export must never install extensions, migrate tables or repair source state.
+      if (options.portable === 'read') {
+        await pool.query('SET default_transaction_read_only = on');
+        this.ready = true;
+        return;
+      }
       await pool.query('CREATE EXTENSION IF NOT EXISTS vector');
-      // 迁移：旧版表是单主键且无 namespace 列。检测到即 DROP，由下方重建为 namespace 复合主键（索引幂等可重跑，重建后需重跑 index-lore 恢复）。
+      // Never destroy unscoped legacy indexes while opening a different session.
       const nsCol = await pool.query<{ c: string }>(
         `SELECT column_name AS c FROM information_schema.columns WHERE table_name = 'lore_chunk' AND column_name = 'namespace'`
       );
       if ((nsCol.rowCount ?? 0) === 0) {
-        await pool.query('DROP TABLE IF EXISTS lore_text, lore_chunk, lore_alias').catch(() => {});
+        const legacy = await pool.query("SELECT 1 WHERE to_regclass('lore_chunk') IS NOT NULL OR to_regclass('lore_alias') IS NOT NULL OR to_regclass('lore_text') IS NOT NULL");
+        if (legacy.rowCount) throw new Error('旧版向量表没有会话命名空间，请先单独迁移');
       }
       // 命名空间隔离：namespace = 会话 DB 文件基名（如 session-<时间戳>）。
       // 「多世界书共存」是设计意图，故按卡/会话隔离而非按 book——同一会话多世界书共享命名空间混合检索，不同会话互不串扰。
-      // 迁移：旧表无 namespace 列 → 重建为复合主键（见下方 DROP+CREATE）。
       await pool.query(`CREATE TABLE IF NOT EXISTS lore_text (
         namespace TEXT NOT NULL DEFAULT '',
         id INT NOT NULL,
@@ -227,11 +259,12 @@ export class PgVectorStore {
       // generations were explicit. Existing state keeps its ready/dirty value,
       // while receiving a legacy generation token that the next begin rotates.
       await pool.query('ALTER TABLE lore_index_state ADD COLUMN IF NOT EXISTS generation_id UUID');
-      await pool.query(
+      await pool.query('ALTER TABLE lore_index_state ADD COLUMN IF NOT EXISTS vector_model TEXT, ADD COLUMN IF NOT EXISTS portable_owner UUID');
+      if (!options.portable) await pool.query(
         'UPDATE lore_index_state SET generation_id=$1::uuid WHERE generation_id IS NULL',
         [randomUUID()],
       );
-      await pool.query('ALTER TABLE lore_index_state ALTER COLUMN generation_id SET NOT NULL');
+      if (!options.portable) await pool.query('ALTER TABLE lore_index_state ALTER COLUMN generation_id SET NOT NULL');
       // 别名/职位简写索引：`会长→示例角色A` 确定性命中（解决 2 字词 FTS 失效）；按 namespace 隔离避免跨会话同名别名互覆盖
       await pool.query(`CREATE TABLE IF NOT EXISTS lore_alias (
         namespace TEXT NOT NULL DEFAULT '',
@@ -468,6 +501,67 @@ export class PgVectorStore {
     }
   }
 
+  /** A new import must not adopt an orphaned index, even if it has the same
+   * source digest. Persist the random local owner across later offline opens. */
+  async claimPortableNamespace(namespace: string, sourceDigest: string, owner: string): Promise<boolean> {
+    if (!this.ready || !this.pool || !NAMESPACE.test(namespace) || !GENERATION_ID.test(owner)
+      || !/^sha256:[a-f0-9]{64}$/u.test(sourceDigest)) return false;
+    const prior = await this.readLoreIndexState(namespace);
+    if (prior) return prior.portableOwner === owner;
+    const claim = await this.pool.query(
+      `INSERT INTO lore_index_state (namespace,source_digest,generation_id,status,portable_owner)
+       SELECT $1::text,$2::text,$3::uuid,'dirty',$4::uuid
+       WHERE NOT EXISTS (SELECT FROM lore_chunk WHERE namespace=$1)
+         AND NOT EXISTS (SELECT FROM lore_text WHERE namespace=$1)
+         AND NOT EXISTS (SELECT FROM lore_alias WHERE namespace=$1)
+       ON CONFLICT (namespace) DO NOTHING`,
+      [namespace, sourceDigest, randomUUID(), owner],
+    );
+    return claim.rowCount === 1 || (await this.readLoreIndexState(namespace))?.portableOwner === owner;
+  }
+
+  /** Only export embeddings that exactly match the ordered, freshly chunked
+   * SQLite source. Chunk text, metadata and aliases are never imported from PG. */
+  async readPortableChunks(input: {
+    namespace: string; sourceDigest: string; vectorModel: string; dimensions: number; owner: string | null;
+    windows: readonly { id: number; seq: number; text: string }[];
+  }): Promise<Buffer | null> {
+    if (!this.ready || !this.pool || !NAMESPACE.test(input.namespace)) return null;
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const state = await client.query(
+        `SELECT 1 FROM lore_index_state WHERE namespace=$1 AND source_digest=$2 AND status='ready'
+         AND vector_model=$3 AND vector_dimensions=$4 AND portable_owner IS NOT DISTINCT FROM $5::uuid`,
+        [input.namespace, input.sourceDigest, input.vectorModel, input.dimensions, input.owner],
+      );
+      if (!state.rowCount) return null;
+      const stride = 4 * input.dimensions;
+      const data = Buffer.alloc(input.windows.length * stride);
+      await client.query(
+        `DECLARE portable_lore NO SCROLL CURSOR FOR
+         SELECT lore_id,seq,text,vector_send(embedding) AS bytes FROM lore_chunk
+         WHERE namespace=$1 ORDER BY lore_id,seq`, [input.namespace],
+      );
+      let count = 0;
+      for (;;) {
+        const batch = await client.query('FETCH FORWARD 256 FROM portable_lore');
+        if (!batch.rowCount) break;
+        for (const row of batch.rows) {
+          const expected = input.windows[count];
+          if (!expected || row.lore_id !== expected.id || row.seq !== expected.seq || row.text !== expected.text
+            || !Buffer.isBuffer(row.bytes) || row.bytes.length !== stride + 4
+            || row.bytes.readUInt16BE() !== input.dimensions || row.bytes.readUInt16BE(2) !== 0) return null;
+          row.bytes.copy(data, count++ * stride, 4);
+        }
+      }
+      return count === input.windows.length ? data : null;
+    } finally {
+      await client.query('ROLLBACK').catch(() => {});
+      client.release();
+    }
+  }
+
   /** Read the persistent source/index fence for one session namespace. */
   async readLoreIndexState(namespace: string): Promise<PgLoreIndexState | null> {
     if (!NAMESPACE.test(namespace)) throw new TypeError('pgvector namespace invalid');
@@ -479,8 +573,10 @@ export class PgVectorStore {
         generation_id: string;
         status: 'dirty' | 'ready';
         vector_dimensions: number | string | null;
+        vector_model: string | null;
+        portable_owner: string | null;
       }>(
-        `SELECT namespace, source_digest, generation_id, status, vector_dimensions
+        `SELECT namespace, source_digest, generation_id, status, vector_dimensions, vector_model, portable_owner
          FROM lore_index_state WHERE namespace = $1`,
         [namespace],
       );
@@ -497,6 +593,8 @@ export class PgVectorStore {
         generationId: row.generation_id,
         status: row.status,
         vectorDimensions: dimensions,
+        vectorModel: row.vector_model ?? null,
+        portableOwner: row.portable_owner ?? null,
       });
     } catch (error) {
       console.warn(`[pgvector] readLoreIndexState 失败: ${(error as Error).message.slice(0, 100)}`);
@@ -505,23 +603,14 @@ export class PgVectorStore {
   }
 
   /** Fence an outdated namespace before background work starts. */
-  async markLoreIndexDirty(namespace: string, sourceDigest: string): Promise<PgLoreIndexStateWriteResult> {
+  async markLoreIndexDirty(namespace: string, sourceDigest: string, owner?: string): Promise<PgLoreIndexStateWriteResult> {
     if (!NAMESPACE.test(namespace)) throw new TypeError('pgvector namespace invalid');
     if (!/^sha256:[a-f0-9]{64}$/u.test(sourceDigest)) throw new TypeError('pgvector source digest invalid');
     if (!this.ready || !this.pool) return 'unavailable';
     const generationId = randomUUID();
     try {
-      await this.pool.query(
-        `INSERT INTO lore_index_state
-           (namespace, source_digest, generation_id, status, vector_dimensions, updated_at)
-         VALUES ($1,$2,$3::uuid,'dirty',NULL,now())
-         ON CONFLICT (namespace) DO UPDATE SET
-           source_digest=EXCLUDED.source_digest,
-           generation_id=EXCLUDED.generation_id,
-           status='dirty', vector_dimensions=NULL, updated_at=now()`,
-        [namespace, sourceDigest, generationId],
-      );
-      return 'written';
+      const change = dirtyGeneration(namespace, sourceDigest, generationId, owner);
+      return (await this.pool.query(change.text, change.values)).rowCount === 1 ? 'written' : 'failed';
     } catch (error) {
       console.warn(`[pgvector] markLoreIndexDirty 失败: ${(error as Error).message.slice(0, 100)}`);
       return 'failed';
@@ -536,7 +625,7 @@ export class PgVectorStore {
   async beginLoreIndexRebuild(
     namespace: string,
     sourceDigest: string,
-    options: Readonly<{ clearChunks?: boolean }> = {},
+    options: Readonly<{ clearChunks?: boolean; owner?: string }> = {},
   ): Promise<PgLoreIndexBeginResult> {
     if (!NAMESPACE.test(namespace)) throw new TypeError('pgvector namespace invalid');
     if (!/^sha256:[a-f0-9]{64}$/u.test(sourceDigest)) throw new TypeError('pgvector source digest invalid');
@@ -546,16 +635,11 @@ export class PgVectorStore {
     try {
       client = await this.pool.connect();
       await client.query('BEGIN');
-      await client.query(
-        `INSERT INTO lore_index_state
-           (namespace, source_digest, generation_id, status, vector_dimensions, updated_at)
-         VALUES ($1,$2,$3::uuid,'dirty',NULL,now())
-         ON CONFLICT (namespace) DO UPDATE SET
-           source_digest=EXCLUDED.source_digest,
-           generation_id=EXCLUDED.generation_id,
-           status='dirty', vector_dimensions=NULL, updated_at=now()`,
-        [namespace, sourceDigest, generationId],
-      );
+      const change = dirtyGeneration(namespace, sourceDigest, generationId, options.owner);
+      if ((await client.query(change.text, change.values)).rowCount !== 1) {
+        await client.query('ROLLBACK');
+        return Object.freeze({status: 'failed'});
+      }
       if (options.clearChunks !== false) {
         await client.query('DELETE FROM lore_chunk WHERE namespace = $1', [namespace]);
       }
@@ -587,6 +671,7 @@ export class PgVectorStore {
     retainedLoreIds: readonly number[];
     aliases: readonly { alias: string; entityName: string; explicit: boolean }[];
     publishReady: boolean;
+    vectorModel?: string;
   }): Promise<PgLoreIndexFinalizeResult> {
     const { namespace, sourceDigest } = input;
     if (!NAMESPACE.test(namespace)) throw new TypeError('pgvector namespace invalid');
@@ -649,10 +734,10 @@ export class PgVectorStore {
       const state = input.publishReady
         ? await client.query(
           `UPDATE lore_index_state
-           SET status='ready', vector_dimensions=$4, updated_at=now()
+           SET status='ready', vector_dimensions=$4, vector_model=$5, updated_at=now()
            WHERE namespace=$1 AND source_digest=$2
              AND generation_id=$3::uuid AND status='dirty'`,
-          [namespace, sourceDigest, input.generationId, this.detectedVectorDimensions],
+          [namespace, sourceDigest, input.generationId, this.detectedVectorDimensions, input.vectorModel ?? null],
         )
         : await client.query(
           `UPDATE lore_index_state
@@ -683,8 +768,9 @@ export class PgVectorStore {
    * or failed explicitly so a deletion coordinator cannot claim completion.
    * All three derived tables are removed in one transaction.
    */
-  async purgeNamespace(namespace: string): Promise<PgNamespacePurgeResult> {
+  async purgeNamespace(namespace: string, expectedOwner?: string | null): Promise<PgNamespacePurgeResult> {
     if (!NAMESPACE.test(namespace)) throw new TypeError('pgvector namespace invalid');
+    if (expectedOwner != null && !GENERATION_ID.test(expectedOwner)) throw new TypeError('pgvector owner invalid');
     if (!this.ready || !this.pool) {
       return Object.freeze({
         status: 'unavailable',
@@ -697,6 +783,17 @@ export class PgVectorStore {
     try {
       client = await this.pool.connect();
       await client.query('BEGIN');
+      if (expectedOwner !== undefined) {
+        const state = await client.query<{portable_owner: string | null}>(
+          'SELECT portable_owner FROM lore_index_state WHERE namespace=$1 FOR UPDATE', [namespace],
+        );
+        if ((state.rows[0]?.portable_owner ?? null) !== expectedOwner) {
+          // A foreign or already-removed owner has no data for this deletion.
+          // Never remove its rows, including pre-ownership orphaned chunks.
+          await client.query('ROLLBACK');
+          return Object.freeze({status: 'purged', deletedChunks: 0, deletedTexts: 0, deletedAliases: 0});
+        }
+      }
       const chunks = await client.query(
         'DELETE FROM lore_chunk WHERE namespace = $1',
         [namespace],

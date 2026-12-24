@@ -32,8 +32,10 @@ export interface AgentProviderRouting {
   readonly mode: AgentProviderMode;
   readonly providerId?: string;
   readonly model?: string;
+  readonly profileId?: string;
   readonly effectiveProviderId: string;
   readonly effectiveModel: string;
+  readonly effectiveProfileId?: string;
   readonly available: boolean;
   readonly provider?: AgentProviderDescriptor;
 }
@@ -46,7 +48,23 @@ export interface AgentProviderDirectory {
 
 export type AgentProviderRoutingUpdate =
   | { readonly mode: 'inherit-main' }
-  | { readonly mode: 'override'; readonly providerId: string; readonly model: string };
+  | { readonly mode: 'override'; readonly providerId: string; readonly model: string; readonly profileId?: string };
+
+export interface AgentProviderProfile {
+  readonly id: string;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly keyFingerprint?: string;
+}
+
+export function agentProviderConfigured(
+  provider: AgentProviderDescriptor | undefined,
+  profileId: string,
+  profiles: readonly AgentProviderProfile[],
+): boolean {
+  return Boolean(provider?.configured || (provider?.id === 'builtin.openai'
+    && profileId && profiles.some((profile) => profile.id === profileId)));
+}
 
 type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -54,6 +72,23 @@ export interface AgentProviderRequestOptions {
   readonly signal?: AbortSignal;
   /** 测试注入点；产品代码始终使用带认证与 CSRF 的 authFetch。 */
   readonly fetchImpl?: FetchLike;
+}
+
+export type AgentProviderScope = 'voice-director' | 'fast-ops' | 'structured-planner' | 'permissive-writer' | 'worldbook-refinement';
+
+export interface AgentProviderRoutingOptions extends AgentProviderRequestOptions {
+  /** 不指定时保持原有全局 Agent 路由接口。 */
+  readonly scope?: AgentProviderScope;
+}
+
+function routingPath(scope?: AgentProviderScope): string {
+  return scope ? `/api/agent-provider?scope=${encodeURIComponent(scope)}` : '/api/agent-provider';
+}
+
+function assertRoutingScope(data: Record<string, unknown>, scope?: AgentProviderScope): void {
+  if (scope && data.scope !== scope) {
+    throw new Error('该专用路由需要更新并重启服务；当前服务不支持此作用范围。');
+  }
 }
 
 function recordOf(value: unknown): Record<string, unknown> | null {
@@ -135,6 +170,9 @@ export function parseAgentProviderRouting(value: unknown): AgentProviderRouting 
   const providerId = typeof row.providerId === 'string' && row.providerId.trim()
     ? row.providerId.trim() : undefined;
   const model = typeof row.model === 'string' && row.model.trim() ? row.model.trim() : undefined;
+  const profileId = typeof row.profileId === 'string' && row.profileId.trim() ? row.profileId.trim() : undefined;
+  const effectiveProfileId = typeof row.effectiveProfileId === 'string' && row.effectiveProfileId.trim()
+    ? row.effectiveProfileId.trim() : undefined;
   if (row.mode === 'override' && (!providerId || !model)) {
     throw new Error('独立 Agent 路由缺少 providerId 或 model');
   }
@@ -143,8 +181,10 @@ export function parseAgentProviderRouting(value: unknown): AgentProviderRouting 
     mode: row.mode,
     ...(providerId ? { providerId } : {}),
     ...(model ? { model } : {}),
+    ...(profileId ? { profileId } : {}),
     effectiveProviderId: requiredString(row, 'effectiveProviderId', 'Agent Provider 路由'),
     effectiveModel: requiredString(row, 'effectiveModel', 'Agent Provider 路由'),
+    ...(effectiveProfileId ? { effectiveProfileId } : {}),
     available: row.available,
     ...(row.provider === undefined ? {} : { provider: parseAgentProviderDescriptor(row.provider) }),
   };
@@ -164,15 +204,16 @@ async function request(
 }
 
 export async function fetchAgentProviderRouting(
-  options: AgentProviderRequestOptions = {},
+  options: AgentProviderRoutingOptions = {},
 ): Promise<AgentProviderRouting> {
-  const data = await request('/api/agent-provider', { cache: 'no-store' }, options, 'Agent Provider 路由');
+  const data = await request(routingPath(options.scope), { cache: 'no-store' }, options, 'Agent Provider 路由');
+  assertRoutingScope(data, options.scope);
   return parseAgentProviderRouting(data);
 }
 
 export async function updateAgentProviderRouting(
   input: AgentProviderRoutingUpdate,
-  options: AgentProviderRequestOptions = {},
+  options: AgentProviderRoutingOptions = {},
 ): Promise<AgentProviderRouting> {
   const body = input.mode === 'inherit-main'
     ? { mode: 'inherit-main' as const }
@@ -180,13 +221,33 @@ export async function updateAgentProviderRouting(
         mode: 'override' as const,
         providerId: input.providerId.trim(),
         model: input.model.trim(),
+        ...(input.profileId?.trim() ? { profileId: input.profileId.trim() } : {}),
       };
-  const data = await request('/api/agent-provider', {
+  const data = await request(routingPath(options.scope), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
+    body: JSON.stringify(options.scope ? { ...body, scope: options.scope } : body),
   }, options, 'Agent Provider 路由更新');
+  assertRoutingScope(data, options.scope);
   return parseAgentProviderRouting(data);
+}
+
+export async function fetchAgentProviderProfiles(
+  options: AgentProviderRequestOptions = {},
+): Promise<readonly AgentProviderProfile[]> {
+  const data = await request('/api/provider/profiles', { cache: 'no-store' }, options, 'Provider 配置档');
+  if (!Array.isArray(data.profiles)) throw new Error('Provider 配置档缺少 profiles');
+  return data.profiles.map((value): AgentProviderProfile => {
+    const row = recordOf(value);
+    if (!row) throw new Error('Provider 配置档无效');
+    return {
+      id: requiredString(row, 'id', 'Provider 配置档'),
+      baseUrl: typeof row.baseUrl === 'string' ? row.baseUrl : '',
+      model: typeof row.model === 'string' ? row.model.trim() : '',
+      ...(typeof row.keyFingerprint === 'string' && row.keyFingerprint.trim()
+        ? { keyFingerprint: row.keyFingerprint.trim() } : {}),
+    };
+  });
 }
 
 export async function fetchAgentProviderDirectory(

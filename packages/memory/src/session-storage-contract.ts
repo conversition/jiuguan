@@ -5,6 +5,11 @@
  * must make an explicit compatibility decision for every historic layout.
  */
 export const SESSION_STORAGE_PREDECESSOR_VERSION = 16;
+/** v17 is also a supported predecessor of the v18 voice-intent migration. */
+export const SESSION_V17_PREDECESSOR_VERSION = 17;
+export const SESSION_VOICE_INTENT_COLUMNS = Object.freeze([
+  'position', 'session_id', 'run_id', 'content_mode', 'round', 'assistant_message_id', 'history_epoch', 'assistant_digest',
+] as const);
 
 function freezeColumnContract(
   value: Record<string, readonly string[]>,

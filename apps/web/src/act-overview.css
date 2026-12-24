@@ -1,0 +1,109 @@
+/* Inherit the screenplay's palette. Keep these rules out of the reading surface. */
+.ao,.ao-empty {
+  --ao-faint:color-mix(in srgb,var(--border) 52%,transparent);
+  --ao-wash:color-mix(in srgb,var(--accent) 9%,var(--bg-card));
+  min-width:0; min-height:0; flex:1; overflow:auto; scrollbar-width:thin;
+  font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+  padding:20px clamp(14px,3.2cqw,58px) 38px; color:var(--ink-2);
+}
+.ao-empty { padding-top:8cqw; text-align:center; }
+.ao header,.ao footer,.ao-actions,.ao-tabs,.ao-notices,.sc-score-notice {
+  display:flex; align-items:center; gap:7px; flex-wrap:wrap; min-width:0;
+}
+.ao header,.ao footer { justify-content:space-between; gap:12px; }
+.ao header { margin-bottom:18px; }
+.ao-title { min-width:0; flex:1 1 220px; }
+.ao-title h2 { margin:3px 0 0; font-size:clamp(18px,2.2cqw,26px); color:var(--ink-1); line-height:1.35; }
+.ao-title small { letter-spacing:.05em; }
+.ao :is(.ao-next,.ao-actions a) { color:var(--accent-ink); font-weight:600; }
+.ao .ao-next { border-color:transparent; background:transparent; }
+.ao-meters {
+  display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:1px;
+  border:1px solid var(--border); border-radius:9px; background:var(--border); overflow:hidden;
+}
+.ao .ao-meter {
+  border:0; border-radius:0; padding:12px clamp(9px,1.3cqw,22px); display:grid; gap:5px;
+  text-align:left; white-space:normal; color:var(--ink-2); font-size:12px;
+}
+.ao .ao-meter strong { font-size:15px; color:var(--ink-1); }
+.ao-meter i { display:block; align-self:end; background:var(--ao-faint); height:3px; margin-top:5px; }
+.ao-meter b { display:block; height:100%; background:var(--accent); }
+.ao-controls { margin:12px 0; }
+.ao-partial:not([hidden]) { display:contents; }
+.ao-controls>.va-production { padding:0; margin-left:auto; max-width:100%; }
+.ao-controls>.va-monitor-bar { width:100%; background:none; padding:5px 0; border:none; }
+:is(.ao-controls,.ao-partial)>details { min-width:0; max-width:100%; }
+:is(.ao-controls,.ao-partial)>details>summary,.ao-gaps summary { cursor:pointer; color:var(--accent-ink); padding:7px 10px; }
+:is(.ao-controls,.ao-partial)>details[open] { order:2; width:100%; padding-bottom:8px; }
+:is(.ao-controls,.ao-partial)>details small { display:block; margin:4px 0; }
+.ao[data-simple] { padding-inline:max(14px,calc((100cqw - 830px) / 2)); }
+.ao-guide { margin:0 0 16px; padding:0; list-style:none; border-block:1px solid var(--border); }
+.ao-guide li {
+  display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center;
+  gap:16px; padding:14px 12px; border-left:3px solid transparent;
+}
+.ao-guide li+li { border-top:1px solid var(--ao-faint); }
+.ao-guide strong { color:var(--ink-1); font-size:15px; }
+.ao-guide small { display:block; margin-top:3px; }
+.ao-number { color:var(--ink-3); letter-spacing:.05em; }
+.ao-guide [aria-current] { background:var(--ao-wash); border-left-color:var(--accent); }
+.ao-guide [aria-current] :is(.ao-number,button) { color:var(--accent-ink); font-weight:600; }
+.ao-notices:not(:empty),.ao-gaps { padding:8px; margin:9px 0; border-left:3px solid var(--accent); background:var(--ao-wash); }
+.ao-gaps>div { max-height:240px; overflow:auto; }
+.ao .ao-gaps button { background:transparent; border-color:transparent; text-align:left; display:block; width:100%; overflow:hidden; text-overflow:ellipsis; }
+.ao-tabs { margin:18px 0 9px; gap:3px; }
+.ao-tabs small { margin-left:auto; }
+.ao .ao-tabs button { background:transparent; border-color:transparent; }
+.ao .ao-tabs button[aria-pressed="true"],.ao .ao-grid button:not(:disabled):hover,.ao .ao-meter:hover {
+  color:var(--accent-ink); background:var(--ao-wash); border-color:var(--border);
+}
+.ao-list { border:1px solid var(--border); border-radius:8px; background:var(--bg-card); }
+.ao-list p { text-align:center; margin:22px; }
+.ao-grid {
+  display:grid; grid-template-columns:1.25fr minmax(0,3fr) 1.4fr 1.1fr 1.1fr;
+  padding:8px; gap:6px; align-items:center; border-bottom:1px solid var(--ao-faint);
+}
+.ao-grid:last-child { border-bottom:0; }
+.ao-labels { padding-block:9px; font-size:12px; color:var(--ink-3); }
+.ao-labels span { padding:0 8px; }
+.ao-labels span:nth-child(n+3) { text-align:center; }
+.ao .ao-grid button { background:none; border:1px solid transparent; padding:8px; white-space:normal; }
+.ao .ao-grid .ao-id,.ao .ao-grid .ao-script { text-align:left; display:grid; gap:4px; }
+.ao-script span { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; color:var(--ink-1); }
+.ao-grid .ao-frames { display:flex; justify-content:center; flex-wrap:wrap; gap:4px; }
+.ao-frames .va-crop img { width:100%; height:100%; object-fit:contain; }
+.ao-frames :is(img,span) { width:min(47%,56px); height:36px; object-fit:cover; border-radius:4px; background:var(--bg-elev); display:grid; place-items:center; font-size:12px; }
+.ao-frames small { flex-basis:100%; }
+.ao-state[data-level="bad"] { color:var(--danger); }
+.ao-state[data-level="ok"] { color:var(--accent-ink); font-weight:bold; }
+.ao-state small { display:none; }
+.ao footer { border-top:1px solid var(--border); margin-top:18px; padding:14px 0 18px; }
+.ao footer>div:first-child { display:grid; gap:3px; }
+.ao footer .ao-actions { max-width:100%; }
+.ao-frame-plan { width:min(90vw,470px); max-height:85dvh; margin:auto; padding:22px; color:var(--ink-1); background:var(--bg-card); border:1px solid var(--border); border-radius:10px; }
+.ao-frame-plan::backdrop { background:#14141875; }
+.ao-frame-plan h3 { margin:0 0 8px; }
+.ao-frame-plan select { width:100%; margin:6px 0 14px; }
+.ao-frame-plan .ao-actions { justify-content:flex-end; }
+.ao-frame-plan [role="alert"] { color:var(--danger); }
+@container rehearsal (max-width:830px) {
+  .ao-meters { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .ao-controls>.va-production { margin:0; }
+}
+@container rehearsal (max-width:680px) {
+  .ao,.ao-empty { flex:none; overflow:visible; padding:14px 10px 55px; }
+  .ao-guide li { padding:12px 6px; gap:8px; }
+  .ao .ao-guide button,.ao[data-simple] .ao-notices button { white-space:normal; min-height:38px; }
+  .ao-guide button { max-width:32cqw; }
+  .ao-grid { grid-template-columns:repeat(3,minmax(0,1fr)); gap:3px; }
+  .ao .ao-grid button { padding:5px; }
+  .ao-grid .ao-script { grid-column:span 2; }
+  .ao-state small { display:block; }
+  .ao-labels { display:none; }
+  .ao header { margin-bottom:10px; }
+  .ao .ao-meter strong { font-size:13px; }
+  .ao .ao-meter { padding:9px; }
+  .ao-tabs small { display:none; }
+  .ao .ao-tabs button { font-size:12px; padding:5px; }
+  .ao footer { display:block; }
+}

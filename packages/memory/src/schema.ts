@@ -66,6 +66,26 @@ CREATE INDEX IF NOT EXISTS idx_learning_outbox_run
   ON learning_outbox(run_id, event_kind) WHERE run_id IS NOT NULL;
 `;
 
+export const STORY_BACKSTAGE_THREAD_SQL = `
+CREATE TABLE IF NOT EXISTS story_backstage_thread (
+  thread_id TEXT PRIMARY KEY,
+  uid INTEGER,
+  label TEXT NOT NULL,
+  keys_json TEXT NOT NULL DEFAULT '[]',
+  secret_summary TEXT NOT NULL,
+  precondition TEXT NOT NULL DEFAULT '',
+  scene_tags_json TEXT NOT NULL DEFAULT '[]',
+  source_slice INTEGER,
+  source_chapter TEXT NOT NULL DEFAULT '',
+  source_evidence TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'hidden' CHECK (status IN ('hidden','teased','triggered','resolved')),
+  last_nudged_round INTEGER,
+  revealed_round INTEGER,
+  source TEXT NOT NULL DEFAULT 'card-backstage' CHECK (source IN ('card-backstage','card-conditional','manual','card-inferred','dynamic-hook')),
+  updated_at TEXT NOT NULL
+);
+`;
+
 /**
  * P15 Director continuity is Session-owned durable state.  Keeping its DDL in
  * the Session schema package lets schema-v17 install authority triggers before
@@ -172,7 +192,9 @@ CREATE TABLE IF NOT EXISTS lorebook_entry (
   constant INTEGER, use_regex INTEGER, triggers TEXT,
   probability INTEGER DEFAULT 100,     -- v1.1 审查 §5.1：概率门
   useProbability INTEGER DEFAULT 0,    -- v1.1：是否启用概率门
-  active INTEGER DEFAULT 1
+  active INTEGER DEFAULT 1,
+  book_role TEXT DEFAULT '',
+  entry_tier TEXT DEFAULT ''
 );
 
 -- 实体精确索引
@@ -633,7 +655,50 @@ CREATE TRIGGER rp_child_analysis_delete_guard BEFORE DELETE ON rp_child_analysis
 BEGIN SELECT RAISE(ABORT, 'rp-child-analysis-immutable'); END;
 `;
 
-export const SCHEMA_VERSION = 17;
+/** Existing databases acquire optional worldbook metadata on first use. */
+export function ensureLoreColumns(db: import('node:sqlite').DatabaseSync): void {
+  const columns = () => new Set(db.prepare('PRAGMA table_info(lorebook_entry)').all().map(row => row.name));
+  const existing = columns();
+  if (!existing.size) return;
+  for (const name of ['book_role', 'entry_tier']) {
+    if (existing.has(name)) continue;
+    try {
+      db.exec(`ALTER TABLE lorebook_entry ADD COLUMN ${name} TEXT DEFAULT ''`);
+    } catch (error) {
+      // 只读旧库仍可按书名扫描，其他连接并发补列时复查。
+      if ((error as { errcode?: number }).errcode === 8) return;
+      if (!columns().has(name)) throw error;
+    }
+  }
+}
+
+/** Derived worldbook cards and the per-turn record of what was actually injected. */
+export const WORLDBOOK_LORE_DIGEST_SQL = `
+CREATE TABLE IF NOT EXISTS worldbook_lore_digest (
+  entry_id INTEGER PRIMARY KEY,
+  raw_sha256 TEXT NOT NULL,
+  comment TEXT NOT NULL DEFAULT '',
+  digest_text TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL DEFAULT 'digest' CHECK (mode IN ('digest', 'raw_pinned')),
+  revision INTEGER NOT NULL DEFAULT 1,
+  dispute_notes TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'ready' CHECK (status IN ('pending', 'ready', 'failed')),
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS worldbook_turn_usage (
+  round INTEGER NOT NULL,
+  entry_id INTEGER NOT NULL,
+  comment TEXT NOT NULL DEFAULT '',
+  raw_sha256 TEXT NOT NULL,
+  injected_mode TEXT NOT NULL CHECK (injected_mode IN ('digest', 'raw')),
+  digest_revision INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  pool TEXT CHECK (pool IN ('story-sovereign', 'seasoning')),
+  PRIMARY KEY (round, entry_id)
+);
+`;
+
+export const SCHEMA_VERSION = 18;
 
 /** 记忆衰减（Ebbinghaus 遗忘曲线）+ 访问提升 默认参数（均可用 env / RecallQuery 覆盖） */
 export const DECAY_LAMBDA_DEFAULT = 0.1;  // 每天衰减系数：7 天≈50% 残留（exp(-0.7)≈0.497）

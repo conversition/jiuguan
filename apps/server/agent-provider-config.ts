@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 
 export type AgentProviderConfig =
   | { readonly mode: 'inherit-main' }
-  | { readonly mode: 'override'; readonly providerId: string; readonly model: string };
+  | { readonly mode: 'override'; readonly providerId: string; readonly model: string; readonly profileId?: string };
 
 export interface AgentProviderConfigOptions {
   readonly path?: string;
@@ -24,12 +24,13 @@ export interface AgentProviderConfigOptions {
 export interface AgentProviderSelection {
   readonly providerId: string;
   readonly model: string;
+  readonly profileId?: string;
 }
 
 export interface AgentProviderSelectionInput {
   readonly config: AgentProviderConfig;
   readonly main: AgentProviderSelection;
-  readonly describe: (providerId: string) => { readonly configured: boolean } | undefined;
+  readonly describe: (providerId: string, selection?: AgentProviderSelection) => { readonly configured: boolean } | undefined;
 }
 
 const PROVIDER_ID_RE = /^[a-z][a-z0-9.-]{0,63}$/;
@@ -41,6 +42,22 @@ export const AGENT_PROVIDER_JSON_PATH = process.env.JG_AGENT_PROVIDER_JSON
   : process.env.JG_USER_DATA_DIR
     ? resolve(process.env.JG_USER_DATA_DIR, 'agent-provider.json')
     : resolve(process.cwd(), 'data', 'agent-provider.json');
+
+/** Separate routing preference; contains no credentials or endpoint. */
+export const VOICE_DIRECTOR_PROVIDER_JSON_PATH = process.env.JG_USER_DATA_DIR
+  ? resolve(process.env.JG_USER_DATA_DIR, 'voice-director-provider.json')
+  : resolve(process.cwd(), 'data', 'voice-director-provider.json');
+
+export const SCOPED_AGENT_PROVIDERS = ['voice-director', 'fast-ops', 'structured-planner', 'permissive-writer', 'worldbook-refinement'] as const;
+export type ScopedAgentProvider = typeof SCOPED_AGENT_PROVIDERS[number];
+
+export function isScopedAgentProvider(value: unknown): value is ScopedAgentProvider {
+  return SCOPED_AGENT_PROVIDERS.some(scope => scope === value);
+}
+export function scopedAgentProviderPath(scope: ScopedAgentProvider): string {
+  if (scope === 'voice-director') return VOICE_DIRECTOR_PROVIDER_JSON_PATH;
+  return resolve(process.env.JG_USER_DATA_DIR ?? resolve(process.cwd(), 'data'), `${scope}-provider.json`);
+}
 
 export class AgentProviderConfigFileError extends Error {
   readonly code = 'AGENT_PROVIDER_CONFIG_FILE_INVALID';
@@ -87,7 +104,7 @@ export function normalizeAgentProviderConfig(value: unknown): AgentProviderConfi
     return Object.freeze({ mode: 'inherit-main' });
   }
   if (raw.mode !== 'override'
-    || Object.keys(raw).some((key) => !['mode', 'providerId', 'model'].includes(key))
+    || Object.keys(raw).some((key) => !['mode', 'providerId', 'model', 'profileId'].includes(key))
     || typeof raw.providerId !== 'string'
     || !PROVIDER_ID_RE.test(raw.providerId)
     || typeof raw.model !== 'string') {
@@ -96,6 +113,15 @@ export function normalizeAgentProviderConfig(value: unknown): AgentProviderConfi
   const model = raw.model.trim();
   if (model.length < 1 || model.length > MODEL_MAX_LENGTH) {
     throw new AgentProviderConfigFileError();
+  }
+  if (Object.hasOwn(raw, 'profileId')) {
+    if (raw.providerId !== 'builtin.openai' || typeof raw.profileId !== 'string'
+      || /[\u0000-\u001f\u007f-\u009f]/.test(raw.profileId)) {
+      throw new AgentProviderConfigFileError();
+    }
+    const profileId = raw.profileId.trim();
+    if (profileId.length > 128) throw new AgentProviderConfigFileError();
+    if (profileId) return Object.freeze({ mode: 'override', providerId: raw.providerId, model, profileId });
   }
   return Object.freeze({ mode: 'override', providerId: raw.providerId, model });
 }
@@ -142,11 +168,27 @@ export function resolveAgentProviderSelection(
 ): AgentProviderSelection {
   const selected = input.config.mode === 'inherit-main'
     ? input.main
-    : { providerId: input.config.providerId, model: input.config.model };
-  const descriptor = input.describe(selected.providerId);
+    : { providerId: input.config.providerId, model: input.config.model,
+      ...(input.config.profileId ? { profileId: input.config.profileId } : {}) };
+  const descriptor = input.describe(selected.providerId, selected);
   if (!descriptor) throw new AgentProviderSelectionError('agent-provider-not-found', selected.providerId);
   if (!descriptor.configured) {
     throw new AgentProviderSelectionError('agent-provider-not-configured', selected.providerId);
   }
-  return Object.freeze({ providerId: selected.providerId, model: selected.model });
+  return Object.freeze({ providerId: selected.providerId, model: selected.model,
+    ...(selected.profileId ? { profileId: selected.profileId } : {}) });
+}
+
+/** The inherited selection is lazy: an independent override must continue to
+ * work even if the unrelated global Agent preference is broken. */
+export function resolveVoiceDirectorProviderSelection(input: {
+  readonly config: AgentProviderConfig;
+  readonly inherited: () => AgentProviderSelection;
+  readonly describe: AgentProviderSelectionInput['describe'];
+}): AgentProviderSelection {
+  const main = input.config.mode === 'override'
+    ? { providerId: input.config.providerId, model: input.config.model,
+      ...(input.config.profileId ? { profileId: input.config.profileId } : {}) }
+    : input.inherited();
+  return resolveAgentProviderSelection({ config: input.config, main, describe: input.describe });
 }

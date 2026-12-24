@@ -215,6 +215,15 @@ export class AdmissionTicketBroker {
         this.#release(stored.ticket);
       }
     }
+    if (this.#tickets.size > 2048) {
+      for (const [ticketId, stored] of this.#tickets) {
+        if (stored.consumed && stored.ticket.expiresAtMs <= now) {
+          this.#tickets.delete(ticketId);
+          this.#idempotency.delete(stored.ticket.idempotencyKey);
+        }
+        if (this.#tickets.size <= 2048) break;
+      }
+    }
     if (request.deadlineMs <= now) throw new AdmissionTicketError('ticket-request-expired');
     const authorization = this.#authorizeIssue?.(request);
     if (authorization === false
@@ -229,31 +238,33 @@ export class AdmissionTicketBroker {
       quotaReservationDigest = authorization.quotaReservationDigest;
       quotaWindowSequence = authorization.quotaWindowSequence;
       reservationCreated = authorization.reservationCreated === true;
-      allowedClaimPurposes = allowedLeaseClaimPurposes(
-        authorization.allowedLeaseClaimPurposes,
-      );
-      if (quotaReservationDigest !== undefined
-        && !/^sha256:[a-f0-9]{64}$/u.test(quotaReservationDigest)) {
-        throw new AdmissionTicketError('ticket-budget-escalation');
-      }
-      if ((quotaReservationDigest === undefined) !== (quotaWindowSequence === undefined)
-        || (quotaWindowSequence !== undefined
-          && (!Number.isSafeInteger(quotaWindowSequence) || quotaWindowSequence < 1))) {
-        throw new AdmissionTicketError('ticket-budget-escalation');
-      }
-      if (authorization.maxModelCalls !== undefined) {
-        if (!Number.isSafeInteger(authorization.maxModelCalls)
-          || authorization.maxModelCalls < 1
-          || authorization.maxModelCalls > request.limits.maxModelCalls) {
-          throw new AdmissionTicketError('ticket-budget-escalation');
-        }
-        request = normalizeAdmissionRequest({
-          ...request,
-          limits: { ...request.limits, maxModelCalls: authorization.maxModelCalls },
-        });
-      }
     }
     try {
+      if (typeof authorization === 'object') {
+        allowedClaimPurposes = allowedLeaseClaimPurposes(
+          authorization.allowedLeaseClaimPurposes,
+        );
+        if (quotaReservationDigest !== undefined
+          && !/^sha256:[a-f0-9]{64}$/u.test(quotaReservationDigest)) {
+          throw new AdmissionTicketError('ticket-budget-escalation');
+        }
+        if ((quotaReservationDigest === undefined) !== (quotaWindowSequence === undefined)
+          || (quotaWindowSequence !== undefined
+            && (!Number.isSafeInteger(quotaWindowSequence) || quotaWindowSequence < 1))) {
+          throw new AdmissionTicketError('ticket-budget-escalation');
+        }
+        if (authorization.maxModelCalls !== undefined) {
+          if (!Number.isSafeInteger(authorization.maxModelCalls)
+            || authorization.maxModelCalls < 1
+            || authorization.maxModelCalls > request.limits.maxModelCalls) {
+            throw new AdmissionTicketError('ticket-budget-escalation');
+          }
+          request = normalizeAdmissionRequest({
+            ...request,
+            limits: { ...request.limits, maxModelCalls: authorization.maxModelCalls },
+          });
+        }
+      }
       const requestDigest = admissionRequestDigest(request);
       const prior = this.#idempotency.get(request.idempotencyKey);
       if (prior) {

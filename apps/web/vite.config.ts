@@ -1,6 +1,7 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import { readFileSync } from 'node:fs';
+import { selectDevWebPort } from './dev-web-port.ts';
 
 const webPackage = JSON.parse(
   readFileSync(new URL('./package.json', import.meta.url), 'utf8'),
@@ -9,15 +10,16 @@ const webPackage = JSON.parse(
 // 后端端口跟随 JG_WEB_PORT（审查 4.3 修复）
 const webPort = process.env.JG_WEB_PORT ?? '17800';
 
-export default defineConfig({
+export default defineConfig(async ({ command }) => ({
   plugins: [react()],
   define: {
     __JG_WEB_VERSION__: JSON.stringify(webPackage.version),
   },
   server: {
-    port: 5173,
-    // 初始化审查修复 #3：端口被占时报错退出而非静默换 5174（一键启动只会打开 5173，
-    // 静默换端口会导致浏览器打开旧进程/空端口，表现为「页面打不开/无法初始化」）
+    port: command === 'serve' ? (process.env.JG_DEV_WEB_PORT
+      ? Number(process.env.JG_DEV_WEB_PORT) : await selectDevWebPort()) : undefined,
+    headers: { 'X-JG-Dev-Web': `jiuguan-${process.pid}` },
+    // The launcher and backend must agree on the exact browser origin.
     strictPort: true,
     proxy: {
       '/api': {
@@ -35,4 +37,4 @@ export default defineConfig({
   build: {
     outDir: 'dist',
   },
-});
+}));

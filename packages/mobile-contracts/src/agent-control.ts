@@ -411,6 +411,10 @@ export interface PublicAgentControlReadModel {
   /** Opaque session identity; never the database path or user-visible content. */
   readonly sessionId: string;
   readonly generatedAt: string;
+  /** Per-style session evidence counts, without style identifiers or prose. */
+  readonly styleCollection?: readonly number[];
+  /** Earliest next-attempt recovery time for persisted, recoverable quality stops. */
+  readonly laneRecoveryAt?: Partial<Readonly<Record<PublicAgentRolloutLane, string>>>;
   readonly capabilities: readonly PublicAgentSubcapability[];
   readonly allowedActions: AgentControlAllowedActions;
   /** Present only on trusted-local control surfaces; includes bounded review material. */
@@ -552,6 +556,13 @@ export function isPublicAgentControlReadModel(value: unknown): value is PublicAg
     || !Array.isArray(row.capabilities) || row.capabilities.length !== AGENT_SUBCAPABILITY_IDS.length
     || !row.allowedActions || typeof row.allowedActions !== 'object' || Array.isArray(row.allowedActions)) return false;
   const actions = row.allowedActions as Record<string, unknown>;
+  if (row.styleCollection !== undefined && (!Array.isArray(row.styleCollection)
+    || row.styleCollection.length > 100 || row.styleCollection.some((count) => !nonNegative(count)))) return false;
+  if (row.laneRecoveryAt !== undefined) {
+    if (!row.laneRecoveryAt || typeof row.laneRecoveryAt !== 'object' || Array.isArray(row.laneRecoveryAt)) return false;
+    if (Object.entries(row.laneRecoveryAt).some(([lane, at]) => !LANES.has(lane)
+      || typeof at !== 'string' || !Number.isFinite(Date.parse(at)))) return false;
+  }
   if (['canChangeLane', 'canKill', 'canClearKill', 'canClearProfile', 'canApprove', 'canRollback']
     .some((key) => typeof actions[key] !== 'boolean')) return false;
   const seen = new Set<string>();

@@ -21,6 +21,11 @@ controlled autonomy and one source of truth shared by PC and phone.
 > learned Skills, installed plugins, API keys, device credentials, private hostnames or signing
 > material. Empty asset lists on first launch are expected.
 
+## Source update
+
+Session transfer, screenplay editing, storyboards and optional local media integrations are included. Windows launchers use %LOCALAPPDATA%\Jiuguan\public-data. Back up older sessions and use session export/import to migrate. Supply your own compatible H3 API graph via JG_H3_TEMPLATE and configure voice engines in tools/voice/config.local.json. See [third-party notices](THIRD_PARTY.md).
+
+
 ## Highlights
 
 - React web client and Node.js host

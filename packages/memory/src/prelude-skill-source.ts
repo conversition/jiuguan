@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 import { agentClosureDigest, agentClosureToken } from '../../agent-closure/index.ts';
-import { POLICY_ROUTER_VERSION, POLICY_ROUTER_LEGACY_VERSION, DIRECTOR_CRITIC_SHADOW_VERSION }
+import { INTERACTIVE_PRELUDE_POLICY_VERSIONS }
     from '../../agent-policy/public/interactive-policy.ts';
 import { parsePreludeSourceManifest } from '../../harness/public/prelude-source.ts';
 
@@ -20,7 +20,6 @@ export interface PreludeSkillSourceReceiptV1 {
 }
 const FIELDS = ['version', 'manifest', 'sessionId', 'runId', 'sourceRevision', 'policyVersion',
     'requestDigests', 'artifactDigest'] as const;
-const POLICIES: readonly string[] = [POLICY_ROUTER_VERSION, POLICY_ROUTER_LEGACY_VERSION, DIRECTOR_CRITIC_SHADOW_VERSION];
 function invalid(): never { throw new Error('prelude-skill-source-receipt-invalid'); }
 function ownData(input: unknown, fields: readonly string[]): Record<string, unknown> {
     if (!input || typeof input !== 'object' || types.isProxy(input) || Array.isArray(input)
@@ -57,7 +56,7 @@ export function createPreludeSkillSourceReceipt(
     try {
         const value = ownData(input, FIELDS);
         if (value.version !== PRELUDE_SKILL_SOURCE_RECEIPT_VERSION
-            || typeof value.policyVersion !== 'string' || !POLICIES.includes(value.policyVersion)) invalid();
+            || typeof value.policyVersion !== 'string' || !INTERACTIVE_PRELUDE_POLICY_VERSIONS.includes(value.policyVersion)) invalid();
         const manifest = parsePreludeSourceManifest(value.manifest);
         const core = {
             version: PRELUDE_SKILL_SOURCE_RECEIPT_VERSION, manifest,

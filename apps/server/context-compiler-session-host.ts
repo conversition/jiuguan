@@ -1,10 +1,9 @@
 import type { SessionArgs, ChatSession } from '../../packages/session/public/session.ts';
 import type { ChatCompletionClient } from '../../packages/proxy/public/client.ts';
-import type { ProviderRegistry, ProviderConfig } from '../../packages/proxy/public/provider-runtime.ts';
 import type { ModelRuntimeProfile } from '../../packages/prompt/public/model-runtime-profile.ts';
 import { sha256Digest } from '../../packages/memory/public/learning-outbox.ts';
 import { CONTEXT_COMPILER_POLICY_VERSION, ContextCapsuleCache, buildContextCompilerModelRequest,
-  buildContextCompilerRepairRequest, contextCompilerSourceDigest, parseContextCapsule, partitionContextCompilerSources }
+  buildContextCompilerRepairRequest, contextCompilerSourceDigest, parseContextCapsule, deduplicateOversizedContextCapsule, partitionContextCompilerSources }
   from '../../packages/harness/context-compiler.ts';
 import { planContextCompilerBatches } from '../../packages/harness/context-compiler-batch.ts';
 import { CONTEXT_COMPILER_INPUT_VERSION, parseContextCompilerInput, contextCompilerInputManifest }
@@ -17,27 +16,22 @@ import { createContextCompilerSkillLiveCall, createContextCompilerSkillLiveRecov
 import { createContextCompilerSkillLiveBatchCall } from './skill-hub/context-compiler-batch-live.ts';
 import { agentSkillLiveEnabled } from './skill-hub/live-request.ts';
 import { createForegroundSkillHostAuthority } from './skill-hub/foreground-host-authority.ts';
-import { parseContextCompilerRuntimeConfig, type ContextCompilerRuntimeConfig } from './context-compiler-runtime-config.ts';
-import { ContextCompilerCanarySamples } from './context-compiler-canary.ts';
-import { buildContextCompilerShadowRequest } from './context-compiler-shadow-runner.ts';
+import { parseContextCompilerRuntimeConfig, contextCompilerMaxRepairs, type ContextCompilerRuntimeConfig } from './context-compiler-runtime-config.ts';
 import { contextCompilerFailureDiagnostic } from './context-compiler-failure.ts';
 import { AdmittedModelGateway, estimateAdmittedRequestInputTokens, type AdmittedModelLeaseAudit } from './admitted-model-gateway.ts';
 import type { AdmissionTicketBroker, AgentAdmissionLease } from './agent-admission-broker.ts';
 import type { AgentClosureRecorder } from './agent-closure-recorder.ts';
 import type { configuredModelUsageCostEstimator } from './model-usage-client.ts';
 import type { createTurnOperationHost } from './turn-operation-host.ts';
-import type { TurnOperationPhase } from './turn-operation-runtime.ts';
 
 type Selection = { readonly providerId: string; readonly model: string };
 type Admission = NonNullable<SessionArgs['agentAdmission']>;
 type CompilerCallbacks = Required<Pick<Admission, 'contextCompilerRequired' | 'contextCompilerSkillRequired' | 'compileContext'
-  | 'assertContextCompilerCurrent' | 'prepareContextConsumption' | 'assertContextCompilerSkillCurrent' | 'observeContextConsumption'>>;
+  | 'prepareContextConsumption' | 'assertContextCompilerSkillCurrent' | 'observeContextConsumption'>>;
 
 /** The live server owns these authorities and supplies the exact same objects to the isolated runtime. */
 export interface ContextCompilerSessionDependencies {
   readonly env: NodeJS.ProcessEnv;
-  readonly CONTEXT_COMPILER_RUNTIME: ContextCompilerRuntimeConfig;
-  readonly CONTEXT_COMPILER_CANARY: ContextCompilerCanarySamples | null;
   readonly CONTEXT_CAPSULE_CACHE: ContextCapsuleCache;
   readonly AGENT_ADMISSION_BROKER: AdmissionTicketBroker;
   readonly AGENT_CLOSURE_STORE: object | null;
@@ -51,13 +45,10 @@ export interface ContextCompilerSessionDependencies {
   readonly contextCompilerRuntimeAllows: (config: ContextCompilerRuntimeConfig, sessionId: string) => boolean;
   readonly operationHost: () => ReturnType<typeof createTurnOperationHost> | undefined;
   readonly turnOperationClientForServer: (sessionId: string, runId: string | undefined,
-    phase: TurnOperationPhase, client: ChatCompletionClient) => ChatCompletionClient;
+    phase: 'compiler', client: ChatCompletionClient) => ChatCompletionClient;
   readonly foregroundSkillHostForSession: (sessionId: string, session: ChatSession,
     readEligibility: Parameters<typeof createForegroundSkillHostAuthority>[0]['readEligibility']) => ReturnType<typeof createForegroundSkillHostAuthority>;
   readonly arbitratedAgentClient: (client: ChatCompletionClient, selection: Selection, entry: 'context-compiler') => ChatCompletionClient;
-  readonly providerRegistry: Pick<ProviderRegistry, 'bindingToken' | 'describe'>;
-  readonly readProviderGeneration: () => number;
-  readonly loadProviderConfig: () => ProviderConfig;
   readonly recordAgentRuntimeLease: (entry: AdmittedModelLeaseAudit) => void;
   readonly parseContextCompilerRuntimeConfig: typeof parseContextCompilerRuntimeConfig;
   readonly partitionContextCompilerSources: typeof partitionContextCompilerSources;
@@ -66,16 +57,15 @@ export interface ContextCompilerSessionDependencies {
 
 /** Compiler request and its consumption proof share one exact-session state. */
 export function createContextCompilerSessionHost(deps: ContextCompilerSessionDependencies, rawSessionId: string): CompilerCallbacks {
-  const { CONTEXT_COMPILER_RUNTIME, CONTEXT_COMPILER_CANARY, CONTEXT_CAPSULE_CACHE, AGENT_ADMISSION_BROKER,
+  const { CONTEXT_CAPSULE_CACHE, AGENT_ADMISSION_BROKER,
     AGENT_CLOSURE_STORE, AGENT_CLOSURE_RECORDER, MODEL_USAGE_COST, SKILL_CONSUMPTION_SCHEDULER, sessions,
     sessionDeletionAdmissionOpen, agentModelBinding, modelRuntimeProfileFor, contextCompilerRuntimeAllows,
-    turnOperationClientForServer, foregroundSkillHostForSession, arbitratedAgentClient, providerRegistry,
-    loadProviderConfig, recordAgentRuntimeLease, parseContextCompilerRuntimeConfig,
+    turnOperationClientForServer, foregroundSkillHostForSession, arbitratedAgentClient,
+    recordAgentRuntimeLease, parseContextCompilerRuntimeConfig,
     partitionContextCompilerSources, createContextCompilerSkillLiveCall } = deps;
   let pendingContextSkill: ReturnType<typeof createContextCompilerSkillLiveCall> | ReturnType<typeof createContextCompilerSkillLiveRecoveryCall>
     | ReturnType<typeof createContextCompilerSkillLiveBatchCall> | null = null;
   let pendingContextSkillCurrent: (() => void) | null = null;
-  let pendingContextCanaryCurrent: (() => void) | null = null;
   return {
       contextCompilerRequired: () => {
         try { return contextCompilerRuntimeAllows(parseContextCompilerRuntimeConfig(deps.env), rawSessionId); }
@@ -89,7 +79,6 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
       compileContext: async (input) => {
         pendingContextSkill = null;
         pendingContextSkillCurrent = null;
-        pendingContextCanaryCurrent = null;
         const skillLive = agentSkillLiveEnabled(deps.env);
         try {
           if (!contextCompilerRuntimeAllows(parseContextCompilerRuntimeConfig(deps.env), rawSessionId)) return null;
@@ -126,17 +115,26 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
         }
         const operationHost = deps.operationHost();
         const operationActive = Boolean(operationHost?.hasRun(input.runId));
-        if (operationActive && live.mode === 'canary') throw new Error('context-compiler-canary-operation-unsupported');
         const recovery = operationActive;
         if (recovery && !skillLive) throw new Error('context-compiler-skill-live-required');
         const policyVersion = recovery ? 'p14-q9r-context-compiler-v2' : CONTEXT_COMPILER_POLICY_VERSION;
         const compilerBudget = recovery ? operationHost!.compilerBudget(input.runId) : null;
-        if (compilerBudget && compilerBudget.hold.calls < 2) throw new Error('context-compiler-repair-budget-unavailable');
+        // 有界循环的物理前提：1 次生成 + N 次修复都必须在父 operation 里预先预留过。
+        // 原来写死 `< 2`，等于把循环长度钉死成 1 次修复，改 JG_CONTEXT_COMPILER_MAX_REPAIRS 也没用。
+        const requiredCompilerCalls = 1 + contextCompilerMaxRepairs(deps.env);
+        if (compilerBudget && compilerBudget.hold.calls < requiredCompilerCalls)
+          throw new Error('context-compiler-repair-budget-unavailable');
+        // 网关调用上限必须覆盖双批最坏情况（2 次生成 + N 次修复 + 1 次合并），
+        // 原来写死 4，双批在 N=2 时需要 5 次，会被这一层悄悄挡回。
+        // 必须判空后再取值：非 null 断言写在条件分支外会直接抛 TypeError。
+        const recoveryCallCeiling = compilerBudget
+          ? Math.min(requiredCompilerCalls + 2, compilerBudget.hold.calls)
+          : 0;
         const recoveryProfile = compilerBudget ? normalizeAgentGatewayBudgetProfileV3({
-          version: AGENT_GATEWAY_BUDGET_PROFILE_V3, lane: 'interactive', maxModelCalls: Math.min(4, compilerBudget.hold.calls), maxToolCalls: 0,
-          agentInputBudgetTokens: Math.min(compilerBudget.hold.inputTokens, live.budgetProfile.agentInputBudgetTokens * Math.min(4, compilerBudget.hold.calls)),
-          agentOutputBudgetTokens: Math.min(compilerBudget.hold.outputTokens, live.budgetProfile.agentOutputBudgetTokens * Math.min(4, compilerBudget.hold.calls)),
-          maxCostMicrousd: Math.min(compilerBudget.hold.costMicrousd, live.budgetProfile.maxCostMicrousd * Math.min(4, compilerBudget.hold.calls)),
+          version: AGENT_GATEWAY_BUDGET_PROFILE_V3, lane: 'interactive', maxModelCalls: recoveryCallCeiling, maxToolCalls: 0,
+          agentInputBudgetTokens: Math.min(compilerBudget.hold.inputTokens, live.budgetProfile.agentInputBudgetTokens * recoveryCallCeiling),
+          agentOutputBudgetTokens: Math.min(compilerBudget.hold.outputTokens, live.budgetProfile.agentOutputBudgetTokens * recoveryCallCeiling),
+          maxCostMicrousd: Math.min(compilerBudget.hold.costMicrousd, live.budgetProfile.maxCostMicrousd * recoveryCallCeiling),
           maxWallMs: live.budgetProfile.maxWallMs,
           providerContextWindowTokens: compilerBudget.binding.contextWindowTokens,
           maxRequestInputTokens: Math.min(live.budgetProfile.agentInputBudgetTokens, compilerBudget.binding.maxRequestInputTokens,
@@ -160,10 +158,13 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
             ? response.finishReason! : 'unknown';
         };
         const execution = { mode: recovery ? 'operation-v3' : 'legacy-single-call', recoveryEnabled: recovery,
-          policyVersion, maxModelCalls: recoveryProfile?.maxModelCalls ?? live.budgetProfile.maxModelCalls };
+          policyVersion, maxModelCalls: recoveryProfile?.maxModelCalls ?? live.budgetProfile.maxModelCalls,
+          maxWallMs: recoveryProfile?.maxWallMs ?? live.budgetProfile.maxWallMs,
+          recoveryUnavailableReason: recovery ? null : !operationHost ? 'operation-host-unavailable' : 'operation-run-not-active',
+          capacityRecovery: recovery ? 'bounded-one-attempt' : 'unavailable',
+          localCapacityRecovery: recovery ? 'unavailable' : 'exact-duplicate-removal' };
         console.info('[context-compiler-mode]', JSON.stringify(execution));
         let preflightCapacityFailure: ReturnType<typeof contextCompilerFailureDiagnostic> | undefined;
-        let settleCanary: ((outcome: 'success' | 'failure') => void) | undefined;
         let auditRecorded = false;
         const recordPendingAudit = () => {
           if (!pendingAudit || auditRecorded) return false;
@@ -191,14 +192,13 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
             sourceRevision: input.sourceRevision,
             sourceDigest,
             ...(recovery ? { policyVersion: 'p14-q9r-context-compiler-v2' as const } : {}),
-            // An exact Canary binding is not proof of production provenance.
             // Keep its closure in the non-production class until independently witnessed.
-            executionClass: live.mode === 'canary' ? 'fixture' : 'operational-replay',
+            executionClass: 'operational-replay',
           };
           AGENT_CLOSURE_RECORDER?.beginContextCompiler(closureIdentity);
           // Live attribution is per physical call. Until an attribution-aware cache is added,
           // it neither consumes nor populates the legacy (source-only) cache.
-          const cached = skillLive || recovery || live.mode === 'canary' ? null : CONTEXT_CAPSULE_CACHE.get(sourceDigest, capturedInput.targetTokens);
+          const cached = skillLive || recovery ? null : CONTEXT_CAPSULE_CACHE.get(sourceDigest, capturedInput.targetTokens);
           if (cached) {
             AGENT_CLOSURE_RECORDER?.completeContextCompiler({
               ...closureIdentity,
@@ -218,9 +218,10 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
             AGENT_CLOSURE_RECORDER?.failContextCompiler(closureIdentity, 'context-compiler-multi-batch');
             throw new Error('context-compiler-skill-input-budget-exhausted');
           }
-          if (recovery && batches.length === 2 && compilerBudget!.hold.calls < 4)
+          // 双批要多一次 compile 和一次 merge：2 次生成 + N 次修复 + 1 次合并。
+          if (recovery && batches.length === 2 && compilerBudget!.hold.calls < requiredCompilerCalls + 2)
             throw new Error('context-compiler-repair-budget-unavailable');
-          const compiled = (live.mode === 'canary' ? buildContextCompilerShadowRequest : buildContextCompilerModelRequest)({
+          const compiled = buildContextCompilerModelRequest({
             sources: batches[0]!,
             targetTokens: capturedInput.targetTokens,
             maxInputTokens: compilerInputLimit,
@@ -242,40 +243,6 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
               throw new Error('context-compiler-skill-source-stale');
           };
           assertRecoveryCurrent();
-          const canaryTurn = live.mode === 'canary' ? session?.readAgentSkillTurnContext(input.runId) : null;
-          const canaryRegistration = live.mode === 'canary' ? providerRegistry.bindingToken(provider.providerId) : null;
-          const canaryGeneration = live.mode === 'canary' ? deps.readProviderGeneration() : null;
-          // Only held in memory: never publish a provider configuration or credential digest.
-          const canaryProviderBinding = () => sha256Digest(JSON.stringify({ configuration: loadProviderConfig(),
-            descriptor: providerRegistry.describe(provider.providerId) }));
-          const expectedCanaryProviderBinding = live.mode === 'canary' ? canaryProviderBinding() : null;
-          const assertCanaryCurrent = () => {
-            if (live.mode !== 'canary') return;
-            const currentTurn = session?.readAgentSkillTurnContext(input.runId);
-            if (!canaryRegistration || providerRegistry.bindingToken(provider.providerId) !== canaryRegistration
-              || deps.readProviderGeneration() !== canaryGeneration || canaryProviderBinding() !== expectedCanaryProviderBinding
-              || !session || sessions.get(rawSessionId) !== session || !sessionDeletionAdmissionOpen(rawSessionId)
-              || input.signal?.aborted || !canaryTurn || !currentTurn
-              || canaryTurn.sessionId !== input.ticketSessionId || canaryTurn.sourceRevision !== input.sourceRevision
-              || canaryTurn.contentMode !== input.contentMode || currentTurn.sessionId !== canaryTurn.sessionId
-              || currentTurn.sourceRevision !== canaryTurn.sourceRevision || currentTurn.contentMode !== canaryTurn.contentMode
-              || currentTurn.assetRevision !== canaryTurn.assetRevision
-              || currentTurn.worldbookSourceRevision !== canaryTurn.worldbookSourceRevision
-              || !contextCompilerRuntimeAllows(parseContextCompilerRuntimeConfig(deps.env), rawSessionId))
-              throw new Error('context-canary-authority-stale');
-          };
-          const countedClient: ChatCompletionClient = live.mode !== 'canary' ? client : {
-            ...client,
-            complete: (request, signal, call) => {
-              assertCanaryCurrent();
-              return client.complete(request, signal, { ...call, beforeAdapterDispatch: () => {
-                assertCanaryCurrent();
-                if (!CONTEXT_COMPILER_CANARY || settleCanary) throw new Error('context-canary-dispatch-invalid');
-                settleCanary = CONTEXT_COMPILER_CANARY.begin({ sessionId: rawSessionId, providerId: provider.providerId,
-                  model: provider.model, profileDigest: agentBudgetProfileDigest(live.budgetProfile!) });
-              } });
-            },
-          };
           if (skillLive && !session) throw new Error('context-compiler-skill-session-unavailable');
           const skillHost = skillLive && session ? foregroundSkillHostForSession(rawSessionId, session, (lease) => {
             const current = parseContextCompilerRuntimeConfig(deps.env, modelRuntimeProfileFor(provider, client));
@@ -290,6 +257,9 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
             identity: closureIdentity, executionClass: closureIdentity.executionClass,
             authority: skillHost!.authority, sourceInput: { ...capturedInput, maxSourceTokens },
             maxInputTokens: compilerInputLimit, maxOutputTokens: compilerOutputLimit, model: provider.model,
+            // 有界循环：默认 2 次修复（最多 3 次生成）。可用 JG_CONTEXT_COMPILER_MAX_REPAIRS 收窄或放宽到 0..4；
+            // 每轮都从同一份回合预算里扣，不存在「多试几次就换到新额度」。
+            maxRepairs: contextCompilerMaxRepairs(deps.env),
           }) : createContextCompilerSkillLiveCall({
             broker: AGENT_ADMISSION_BROKER, policyVersion,
             identity: closureIdentity, executionClass: closureIdentity.executionClass, authority: skillHost!.authority,
@@ -307,7 +277,7 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
           };
           const gateway = new AdmittedModelGateway(AGENT_ADMISSION_BROKER,
             turnOperationClientForServer(rawSessionId, input.runId, 'compiler',
-              arbitratedAgentClient(countedClient, provider, 'context-compiler')), {
+              arbitratedAgentClient(client, provider, 'context-compiler')), {
             estimateCostMicrousd: (usage, call) => MODEL_USAGE_COST(usage, call)?.costMicrousd,
             onLeaseClosed: (entry) => {
               if (!skillLive) { recordAgentRuntimeLease(entry); return; }
@@ -342,7 +312,9 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
                   // only. The actual merge is independently checked before its own dispatch.
                   const mergeMinimum = second ? extra + 64 : 0;
                   const mergeReserve = second ? reserve(mergeMinimum, prepared.request.messages.length) : 0;
-                  const callCount = second ? 4 : 2;
+                  // 输出预留必须按真实最坏调用数算：单批 1+N，双批 2+N+1（两次生成 + N 次修复 + 一次合并）。
+                  // 原来写死 4，N=2 时双批要 5 次，预留不够会在 dispatch 时被预算打回。
+                  const callCount = second ? requiredCompilerCalls + 2 : requiredCompilerCalls;
                   const perOutput = candidate.request.max_tokens!;
                   const output = perOutput * callCount;
                   const cost = (inputTokens: number) => Number((BigInt(inputTokens) * BigInt(compilerBudget!.binding.inputMicrousdPerMillionTokens)
@@ -437,13 +409,18 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
             const response = await gateway.complete({ binding, request: { ...compiled.request, model: provider.model }, signal: input.signal });
             recordResponseDiagnostic(response);
             failureStage = 'validation';
-            if (live.mode === 'canary' && (response.finishReason !== 'stop' || response.toolCalls.length !== 0))
-              throw new Error('context-canary-output-invalid');
-            capsule = parseContextCapsule(response.content ?? '', compiled.expectation);
+            try {
+              capsule = parseContextCapsule(response.content ?? '', compiled.expectation);
+            } catch (error) {
+              if (!(error instanceof Error) || error.message !== 'context-capsule-output-budget-exceeded') throw error;
+              capsule = deduplicateOversizedContextCapsule(response.content ?? '', compiled.expectation);
+              console.info('[context-compiler-capacity]', JSON.stringify({ mode: 'legacy-single-call',
+                recovery: 'exact-duplicate-removal', targetTokens: compiled.expectation.targetTokens }));
+            }
           }
           if (!capsule) throw new Error('context-compiler-capsule-missing');
           failureStage = 'receipt';
-          if (!skillLive && !recovery && live.mode !== 'canary') CONTEXT_CAPSULE_CACHE.set(capsule);
+          if (!skillLive && !recovery) CONTEXT_CAPSULE_CACHE.set(capsule);
           if (skillCall) {
             assertCurrent();
             if (!recovery) (skillCall as ReturnType<typeof createContextCompilerSkillLiveCall>)
@@ -458,17 +435,10 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
             capsuleDigest: sha256Digest(JSON.stringify(capsule)),
             cached: false,
           });
-          assertCanaryCurrent();
-          if (live.mode === 'canary') {
-            if (!settleCanary) throw new Error('context-canary-dispatch-missing');
-            pendingContextCanaryCurrent = assertCanaryCurrent;
-            settleCanary('success'); settleCanary = undefined;
-          }
           return compactResult ?? capsule;
         } catch (error) {
           pendingContextSkill = null;
           pendingContextSkillCurrent = null;
-          pendingContextCanaryCurrent = null;
           const diagnostic = preflightCapacityFailure ?? contextCompilerFailureDiagnostic(error);
           if (closureIdentity) {
             AGENT_CLOSURE_RECORDER?.failContextCompiler(closureIdentity, diagnostic.code);
@@ -485,17 +455,13 @@ export function createContextCompilerSessionHost(deps: ContextCompilerSessionDep
             throw new Error(diagnostic.code);
           throw Object.assign(new Error('context-compiler-skill-required-failed'), {
             code: diagnostic.code === 'provider-request-invalid'
-              ? 'context-compiler-provider-request-invalid' : 'context-compiler-failed',
+              ? 'context-compiler-provider-request-invalid'
+              : diagnostic.code === 'gateway-wall-budget-exhausted'
+                ? 'context-compiler-wall-budget-exhausted' : 'context-compiler-failed',
           });
         } finally {
-          if (settleCanary) settleCanary('failure');
           if (skillLive && !auditRecorded && pendingAudit) recordPendingAudit();
         }
-      },
-      assertContextCompilerCurrent: () => {
-        if (CONTEXT_COMPILER_RUNTIME.mode !== 'canary') return;
-        if (!pendingContextCanaryCurrent) throw new Error('context-canary-authority-missing');
-        pendingContextCanaryCurrent();
       },
       prepareContextConsumption: (input) => {
         const pending = pendingContextSkill;

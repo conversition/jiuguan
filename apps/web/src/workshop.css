@@ -1,0 +1,113 @@
+/* Shared by the optional side tools; all colors follow the tavern theme. */
+.workshop-panel {
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--bg-elev); color: var(--ink-2);
+  border: 1px solid var(--border); border-radius: 12px;
+  box-shadow: 0 14px 44px rgb(0 0 0 / 22%);
+  overflow: hidden; font-size: 13px; line-height: 1.65;
+}
+.workshop-panel h2 { margin: 0; color: var(--ink-1); font-size: 17px; line-height: 1.5; }
+.workshop-panel h3 { margin: 0; color: var(--ink-1); font-size: 14px; }
+.workshop-panel h4 { margin: 10px 0 6px; color: var(--ink-1); font-size: 13px; }
+.workshop-panel p { margin: 8px 0; overflow-wrap: anywhere; }
+.workshop-panel button, .workshop-dock-trigger {
+  padding: 7px 12px; min-height: 34px; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--bg-card); color: var(--ink-2); font: inherit; font-size: 13px;
+  line-height: 1.5; cursor: pointer; transition: background .12s, border-color .12s;
+}
+.workshop-panel button:hover:not(:disabled), .workshop-dock-trigger:hover {
+  background: var(--bg-hover); color: var(--ink-1);
+}
+.workshop-panel button:disabled { opacity: .45; cursor: not-allowed; }
+.workshop-panel button:focus-visible, .workshop-panel input:focus-visible,
+.workshop-panel select:focus-visible, .workshop-panel textarea:focus-visible,
+.workshop-panel summary:focus-visible, .workshop-dock-trigger:focus-visible {
+  outline: 2px solid var(--accent-ink); outline-offset: 2px;
+}
+.workshop-panel button.workshop-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.workshop-panel button.workshop-primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.1); }
+.workshop-header {
+  flex: 0 0 auto; display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 16px; padding: 16px 18px; border-bottom: 1px solid var(--border);
+}
+.workshop-header > div { min-width: 0; }
+.workshop-header > button { flex-shrink: 0; }
+.workshop-header p { margin: 3px 0 0; color: var(--ink-3); font-size: 12px; }
+.workshop-body { min-height: 0; padding: 16px 18px; overflow-y: auto; overscroll-behavior: contain; }
+.workshop-body > :first-child { margin-top: 0; }
+.workshop-body > :last-child { margin-bottom: 0; }
+.workshop-section {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: 9px;
+  padding: 14px; margin-top: 14px;
+}
+.workshop-section-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.workshop-section > h3 { margin-bottom: 12px; }
+.workshop-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.workshop-field { display: flex; flex-direction: column; gap: 5px; margin: 12px 0; color: var(--ink-2); min-width: 0; }
+.workshop-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.workshop-panel input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.workshop-panel select, .workshop-panel textarea {
+  min-width: 0; max-width: 100%; width: 100%; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 7px; background: var(--bg-deep);
+  color: var(--ink-1); font: inherit; font-size: 13px; line-height: 1.6;
+}
+.workshop-panel textarea { display: block; resize: vertical; min-height: 96px; }
+.workshop-panel textarea::placeholder, .workshop-panel input::placeholder { color: var(--ink-3); }
+.workshop-check { display: flex; align-items: flex-start; gap: 8px; margin: 8px 0; cursor: pointer; overflow-wrap: anywhere; }
+.workshop-check input { flex: 0 0 auto; width: 15px; height: 15px; margin-top: 3px; accent-color: var(--accent); }
+.workshop-source-list { margin: 12px 0; border: 1px solid var(--border); border-radius: 7px; padding: 6px 12px; max-height: 180px; overflow-y: auto; }
+.workshop-source-list legend { color: var(--ink-3); padding: 0 5px; font-size: 12px; }
+.workshop-panel .workshop-muted { color: var(--ink-3); font-size: 12px; }
+.workshop-panel .workshop-note {
+  background: var(--bg-deep); border-left: 3px solid var(--accent);
+  border-radius: 4px; padding: 10px 12px; color: var(--ink-2); font-size: 12px;
+}
+.workshop-note > p:first-child { margin-top: 0; }
+.workshop-panel .workshop-error {
+  color: var(--danger); padding: 10px 12px; background: var(--bg-deep);
+  border: 1px solid var(--border); border-left: 3px solid var(--danger); border-radius: 5px;
+}
+.workshop-panel .workshop-empty { padding: 22px 8px; color: var(--ink-3); text-align: center; font-size: 12px; line-height: 1.8; }
+.workshop-badge {
+  display: inline-block; flex-shrink: 0; border: 1px solid var(--border); border-radius: 5px;
+  padding: 1px 6px; background: var(--bg-deep); color: var(--ink-3); font-size: 11px; line-height: 1.5;
+}
+.workshop-badge[data-status="running"], .workshop-badge[data-status="publishing"] { color: var(--accent-ink); }
+.workshop-badge[data-status="failed"], .workshop-badge[data-status="interrupted"] { color: var(--danger); }
+.workshop-badge[data-status="succeeded"] { color: var(--ok); }
+.workshop-badge[data-status="needs-review"], .workshop-badge[data-status="reconciliation"] { color: var(--warn); }
+.workshop-job-list { display: grid; gap: 7px; }
+.creative-task-panel .workshop-job-list { grid-template-columns:minmax(0,1fr); margin-top:10px; gap:11px; }
+.creative-task-panel .creation-task { min-width:0; overflow-wrap:anywhere; }
+.creation-task .workshop-job-row small { display:block; color:var(--ink-3); font-size:11px; margin-top:3px; }
+.creation-task .workshop-section { max-height:320px; overflow:auto; margin-top:5px; }
+.creation-location { display:flex; flex-wrap:wrap; align-items:center; gap:2px 9px; padding:3px 5px 0; font-size:12px; color:var(--ink-3); }
+.workshop-panel .creation-location button { padding:4px 7px; color:var(--accent-ink); background:none; border-color:transparent; }
+.creation-location [role=alert] { width:100%; color:var(--danger); }
+.workshop-panel button.workshop-job-row { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; padding: 10px 12px; }
+.workshop-job-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.workshop-job-row > .workshop-badge { flex-shrink: 1; max-width: 64%; text-align: right; }
+.workshop-panel button.workshop-job-row[aria-pressed="true"] { border-color: var(--accent-ink); background: var(--bg-hover); }
+.workshop-task-detail { border-top: 1px solid var(--border); margin-top: 14px; padding-top: 10px; }
+.workshop-panel .workshop-result { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.7; background: var(--bg-deep); border: 1px solid var(--border); border-radius: 7px; padding: 12px; margin: 12px 0; max-height: 320px; overflow: auto; }
+.workshop-stage { padding-left: 10px; border-left: 2px solid var(--border); font-size: 12px; }
+.workshop-quick-links { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 14px; }
+.workshop-quick-links button { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 3px; padding: 12px; }
+.workshop-quick-links strong { font-size: 13px; font-weight: 600; color: var(--ink-1); }
+.workshop-quick-links span { color: var(--ink-3); font-size: 11px; }
+.character-workshop { position: fixed; right: 16px; top: 64px; bottom: 144px; z-index: 80; width: min(620px, calc(100vw - 32px)); }
+.workshop-dock-trigger { display: flex; align-items: center; justify-content: space-between; gap: 10px; box-shadow: 0 3px 14px rgb(0 0 0 / 14%); }
+.workshop-dock-trigger[aria-expanded="true"] { border-color: var(--accent-ink); color: var(--accent-ink); }
+@media (max-width: 600px) {
+  .character-workshop { right: 8px; top: 56px; bottom: 140px; width: calc(100vw - 16px); }
+  .workshop-header { padding: 12px 14px; gap: 10px; }
+  .workshop-body { padding: 12px 14px; }
+  .workshop-section { padding: 12px; }
+  .workshop-fields { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .workshop-panel button { min-height: 40px; }
+  .workshop-panel input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  .workshop-panel select, .workshop-panel textarea { font-size: 16px; }
+}
+@media (max-height: 500px) {
+  .character-workshop { top: 8px; bottom: 80px; }
+}

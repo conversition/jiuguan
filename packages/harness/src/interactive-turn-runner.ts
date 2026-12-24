@@ -71,6 +71,10 @@ export const INTERACTIVE_PRELUDE_MODEL_CONTRACT_VERSION =
 export interface InteractiveTurnRunnerOptions {
   readonly lane: InteractiveRuntimeLane;
   readonly budgetProfile: AgentBudgetProfileInput;
+  /** Optional portion of the existing shared wall budget reserved for final generation. */
+  readonly finalWallReserveMs?: number;
+  /** Trusted host turn deadline; Prelude still obeys its original short wall budget. */
+  readonly turnWallMs?: number;
   readonly inputMicrousdPerMillionTokens: number;
   readonly outputMicrousdPerMillionTokens: number;
   readonly audit: (entry: InteractiveCallAudit) => void;
@@ -117,7 +121,10 @@ export interface InteractivePreludeInput {
       readonly contextBlock: string;
     };
   };
+  /** User/host cancellation owns the whole turn, including the final writer. */
   readonly signal?: AbortSignal;
+  /** A host latency limit on optional planning and reads. Never handed to the writer. */
+  readonly preludeOnlySignal?: AbortSignal;
 }
 
 export interface InteractivePreludeResult {
@@ -131,6 +138,8 @@ export interface InteractivePreludeResult {
   readonly budgetProfile: AgentBudgetProfileV2;
   readonly signal: AbortSignal;
   readonly reason?: string;
+  /** A dispatched Provider call has not returned trustworthy, accounted usage. */
+  readonly providerUsageUnsettled?: boolean;
   /** Diagnostics may accompany ready; status, not their presence, decides whether usable output exists. */
   readonly failure?: InteractiveFailureMetadata;
 }
@@ -230,14 +239,32 @@ async function mapReadBatches<T>(
   }
 }
 
-function combinedSignal(external: AbortSignal | undefined, policy: HarnessBudgetPolicy): {
+/** Stop waiting at the deadline even when a provider or read ignores cancellation. */
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener('abort', abort); resolve(value); },
+      error => { signal.removeEventListener('abort', abort); reject(error); },
+    );
+  });
+}
+
+function combinedSignal(external: AbortSignal | undefined, policy: HarnessBudgetPolicy, reserveMs: number, turnWallMs: number): {
   readonly signal: AbortSignal;
   readonly deadline: AbortSignal;
+  readonly turnSignal: AbortSignal;
 } {
-  const deadline = AbortSignal.timeout(policy.maxWallMs);
+  const totalDeadline = AbortSignal.timeout(turnWallMs);
+  const turnSignal = external ? AbortSignal.any([external, totalDeadline]) : totalDeadline;
+  const separatePrelude = reserveMs > 0 || turnWallMs > policy.maxWallMs;
+  const deadline = separatePrelude ? AbortSignal.timeout(policy.maxWallMs - reserveMs) : totalDeadline;
   return {
-    signal: external ? AbortSignal.any([external, deadline]) : deadline,
+    signal: separatePrelude ? AbortSignal.any([turnSignal, deadline]) : turnSignal,
     deadline,
+    turnSignal,
   };
 }
 
@@ -306,9 +333,14 @@ function systemPrompt(
   if (director) {
     lines.push(
       `本轮通过条件 Director 准入（${director.reasonCodes.join(',')}；facts=${director.factsDigest}）。`,
-      '只有取得新的工具证据，或存在绑定到已提交回合的跨回合投影时，最终 content 才可输出严格 JSON：'
-        + '{"focus":"短目标","evidenceGaps":["缺口"],"constraints":["约束"]}。',
-      '该 JSON 只是短计划，不得包含剧情正文、思维链或未查证事实；没有新证据就返回空 content。',
+      hasDirectorContinuity
+        ? '可直接依据已提交回合的跨回合投影规划，无需重复查证。只有关键缺口影响本轮选择时才查工具。'
+        : '本轮没有可用的跨回合投影。取得工具证据后再规划，未取得工具证据时返回空 content。',
+      '规划时，最终 content 只输出严格 JSON {"focus":"本轮目标","evidenceGaps":["待核实信息"],"constraints":["若满足条件才推进的后续"]}。每项用短句，无缺口时 evidenceGaps 填 []。',
+      'focus 顺着玩家当前选择，只推进一拍。可借在场人物的反应呈现动机反差，或自然呼应一条伏笔。日常交流可只写情绪变化。',
+      'evidenceGaps 列出影响判断的未知信息。未证实的动机、线索和未来目标都不能当作事实。',
+      'constraints 写清本轮留白和后续条件。仅在玩家选择或证据成立时才推进下一步，不替玩家决定，不预设结果。',
+      '计划不得包含剧情正文、思维链、剧透或改写文风的要求。',
     );
     if (hasDirectorContinuity) {
       lines.push(
@@ -341,9 +373,19 @@ export async function runInteractivePrelude(
   const budgetProfile = freezeAgentBudgetProfile(options.budgetProfile);
   if (budgetProfile.lane !== 'interactive') throw new TypeError('interactive budget lane mismatch');
   const policy = harnessPolicyFromAgentBudgetProfile(budgetProfile);
-  const budget = createBudgetLedger(policy, clock);
-  const boundedSignal = combinedSignal(input.signal, policy);
-  const { signal } = boundedSignal;
+  const turnWallMs = options.turnWallMs ?? policy.maxWallMs;
+  // 20 分钟是 host 能给的上界：长上下文请求要留余量，但不能让卡住的
+  // 回合在页面上挂一小时（墙钟只在步骤边界检查，流式阶段不主动打断）。
+  if (!Number.isSafeInteger(turnWallMs) || turnWallMs < policy.maxWallMs || turnWallMs > 1_200_000)
+    throw new TypeError('interactive-turn-wall-invalid');
+  const budget = createBudgetLedger(turnWallMs === policy.maxWallMs ? policy : { ...policy, maxWallMs: turnWallMs }, clock);
+  const finalWallReserveMs = options.finalWallReserveMs ?? 0;
+  if (!Number.isSafeInteger(finalWallReserveMs) || finalWallReserveMs < 0 || finalWallReserveMs >= policy.maxWallMs)
+    throw new TypeError('interactive-final-wall-reserve-invalid');
+  const boundedSignal = combinedSignal(input.signal, policy, finalWallReserveMs, turnWallMs);
+  const signal = input.preludeOnlySignal
+    ? AbortSignal.any([boundedSignal.signal, input.preludeOnlySignal])
+    : boundedSignal.signal;
   const toolResults: InteractiveToolResultMetadata[] = [];
   let failureStage: InteractiveFailureStage = 'admission';
   const toolFailureStages = new WeakMap<object, InteractiveFailureStage>();
@@ -352,6 +394,7 @@ export async function runInteractivePrelude(
   let uncertainToolEffect = false;
   let patchStagingPossible = false;
   let patchStaged = false;
+  let providerUsageUnsettled = false;
   const failureEffect = (): InteractiveFailureEffect => {
     if (patchStagingPossible) return patchStaged ? 'staged' : 'staging-possible';
     if (toolsStarted === 0) return 'not-started';
@@ -359,9 +402,11 @@ export async function runInteractivePrelude(
   };
   const fallback = (reason: string, cause?: unknown): InteractivePreludeResult => {
     const externalCancelled = input.signal?.aborted === true;
+    const preludeTimedOut = input.preludeOnlySignal?.aborted || boundedSignal.deadline.aborted;
     const effectiveReason = externalCancelled ? 'interactive-cancelled'
-      : boundedSignal.deadline.aborted ? 'interactive-budget-wall-time-exhausted'
-        : reason;
+      : boundedSignal.turnSignal.aborted ? 'interactive-budget-wall-time-exhausted'
+      : preludeTimedOut ? 'interactive-prelude-wall-reserve-reached'
+      : reason;
     return {
       status: externalCancelled ? 'cancelled' : 'fallback',
       lane: options.lane,
@@ -369,11 +414,12 @@ export async function runInteractivePrelude(
       completeness: assembleInteractivePreludeOutput([], undefined, undefined, toolResults).completeness,
       budget,
       budgetProfile,
-      signal,
+      signal: boundedSignal.turnSignal,
       reason: effectiveReason,
+      ...(providerUsageUnsettled ? { providerUsageUnsettled: true } : {}),
       failure: classifyInteractiveFailure({
         reason: effectiveReason,
-        cause: externalCancelled || boundedSignal.deadline.aborted ? undefined : cause,
+        cause: externalCancelled || preludeTimedOut ? undefined : cause,
         stage: failureStage,
         effect: failureEffect(),
       }),
@@ -386,7 +432,9 @@ export async function runInteractivePrelude(
     });
     if (!feasibility.ok) return fallback(`interactive-${feasibility.reason}`);
   }
-  const preludeModelCallLimit = budgetProfile.maxModelCalls
+  // Each model dispatch consumes both a step and a call. Reserve the writer's
+  // slots in both dimensions before optional work can consume either.
+  const preludeModelCallLimit = Math.min(budgetProfile.maxModelCalls, budgetProfile.maxSteps)
     - INTERACTIVE_FINAL_MODEL_CALL_RESERVE;
   // A profile unable to reserve both final attempts must skip the optional
   // Prelude entirely.  Returning fallback keeps the original single-turn path
@@ -457,12 +505,13 @@ export async function runInteractivePrelude(
         max_tokens: Math.min(PRELUDE_OUTPUT_CAP, available),
       };
       failureStage = 'provider';
-      const response = await input.client.complete(request, signal, {
+      providerUsageUnsettled = true;
+      const response = await raceWithAbort(input.client.complete(request, signal, {
         runId: input.runId,
         sessionId: input.sessionId,
         lane: 'interactive_prelude',
         callIndex: modelIndex,
-      });
+      }), signal);
       let usage: { inputTokens: number; outputTokens: number };
       try {
         usage = usageOf(response);
@@ -472,12 +521,15 @@ export async function runInteractivePrelude(
           ...estimated,
           costMicrousd: interactiveUsageCost(estimated, options),
         }, clock);
+        // Estimated usage cannot establish the physical call's actual spend.
         return fallback('interactive-provider-usage-unavailable');
       }
-      if (!budget.addUsage({
+      const usageAccepted = budget.addUsage({
         ...usage,
         costMicrousd: interactiveUsageCost(usage, options),
-      }, clock)) {
+      }, clock);
+      providerUsageUnsettled = false;
+      if (!usageAccepted) {
         const limit = budget.hardLimitReason(clock);
         return fallback(limit ? `interactive-budget-${limit}-exhausted` : 'interactive-provider-usage-invalid');
       }
@@ -508,7 +560,7 @@ export async function runInteractivePrelude(
         if (item.call.name === 'propose_variable_patch') patchStagingPossible = true;
         let outcome;
         try {
-          outcome = await item.tool.execute(item.value as never, {
+          outcome = await raceWithAbort(item.tool.execute(item.value as never, {
             state: sharedState,
             signal,
             call: {
@@ -517,7 +569,7 @@ export async function runInteractivePrelude(
               toolCallId: item.call.id,
               inputRevision: input.inputRevision,
             },
-          });
+          }), signal);
         } catch (error) {
           uncertainToolEffect = true;
           if (error instanceof Error) toolFailureStages.set(error, 'tool-execution');
@@ -540,7 +592,7 @@ export async function runInteractivePrelude(
           && (item.call.name === 'query_memory' || item.call.name === 'get_worldbook')) {
           try {
             if (signal.aborted) throw new Error('interactive-cancelled');
-            const reference = parseExternalToolResultReference(await input.externalizeToolResult({
+            const reference = parseExternalToolResultReference(await raceWithAbort(Promise.resolve(input.externalizeToolResult({
               runId: input.runId,
               ...(input.sessionId === undefined ? {} : { sessionId: input.sessionId }),
               inputRevision: input.inputRevision,
@@ -550,12 +602,13 @@ export async function runInteractivePrelude(
               body: outcome.result,
               maxLength: policy.maxToolResultChars,
               signal,
-            }));
+            })), signal));
             if (signal.aborted || reference.expiresAtMs <= clock.nowMs()) {
               throw new Error('interactive-tool-result-reference-expired');
             }
             bounded = boundExternalToolResult(outcome.result, policy.maxToolResultChars, reference);
           } catch (cause) {
+            if (signal.aborted) throw cause;
             throw isInteractiveToolResultExternalizationError(cause)
               ? cause : new InteractiveToolResultExternalizationError(cause);
           }
@@ -625,7 +678,7 @@ export async function runInteractivePrelude(
       : {}),
     budget,
     budgetProfile,
-    signal,
+    signal: boundedSignal.turnSignal,
   };
 }
 

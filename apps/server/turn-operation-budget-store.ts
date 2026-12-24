@@ -225,7 +225,7 @@ export class TurnOperationBudgetStore {
   releaseHold(operationId: string, holdId: string): void {
     sqliteTransaction(this.db, () => {
       this.profile(operationId);
-      const reserved = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND hold_id=? AND status='reserved' LIMIT 1").get(operationId, identity(holdId));
+      const reserved = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND (hold_id=? OR (hold_id IN ('repair:continuation','repair:rate-limit-retry') AND ?='repair')) AND status='reserved' LIMIT 1").get(operationId, identity(holdId), holdId);
       if (reserved) throw new Error('turn-operation-hold-in-use');
       const result = this.db.prepare("UPDATE turn_operation_hold_v3 SET status='released' WHERE operation_id=? AND hold_id=? AND status='active'")
         .run(operationId, identity(holdId));
@@ -241,7 +241,55 @@ export class TurnOperationBudgetStore {
     this.reserveInternal(operationId, input, identity(holdId));
   }
 
-  private reserveInternal(operationId: string, input: TurnBudgetReservation, holdId?: string): void {
+  /** Only the host's bounded body-continuation may consume repair while a writer is unknown. */
+  reserveContinuation(operationId: string, input: TurnBudgetReservation): void {
+    this.reserveInternal(operationId, input, 'repair', 'continuation');
+  }
+
+  /** A separately budgeted, identical-request retry after a proven HTTP 429. */
+  reserveRateLimitRetry(operationId: string, input: TurnBudgetReservation): void {
+    this.reserveInternal(operationId, input, 'repair', 'rate-limit-retry');
+  }
+
+  /** Verifier may proceed only after the bounded continuation has settled. */
+  reserveRecoveryVerifier(operationId: string, input: TurnBudgetReservation): void {
+    this.reserveInternal(operationId, input, 'verifier', 'verifier');
+  }
+
+  private assertContinuationPending(operationId: string, currentAttempt: string, modelId: string, providerId?: string): void {
+    const pending = this.db.prepare("SELECT attempt_id,status,hold_id,model_id,provider_id FROM turn_operation_attempt_v3 WHERE operation_id=? AND status IN ('reserved','dispatched','unknown') AND attempt_id<>?").all(operationId, currentAttempt) as Row[];
+    if (!pending.length) return;
+    if (pending.length !== 1 || pending[0]!.status !== 'unknown' || pending[0]!.hold_id !== 'writer'
+      || pending[0]!.model_id !== modelId || pending[0]!.provider_id !== (providerId ?? null)) {
+      throw new Error('turn-operation-outcome-unresolved');
+    }
+    // An existing repair attempt, including a released one, is a durable
+    // single-use marker. A restart or concurrent call cannot create a replay.
+    const other = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND hold_id IN ('repair','repair:continuation','repair:rate-limit-retry') AND attempt_id<>? LIMIT 1")
+      .get(operationId, currentAttempt);
+    if (other) throw new Error('turn-operation-continuation-already-attempted');
+  }
+
+  private assertRateLimitRetryPending(operationId: string, currentAttempt: string, requestDigest: string, modelId: string, providerId?: string): void {
+    const pending = this.db.prepare("SELECT status,hold_id,model_id,provider_id,request_digest FROM turn_operation_attempt_v3 WHERE operation_id=? AND status IN ('reserved','dispatched','unknown') AND attempt_id<>?").all(operationId, currentAttempt) as Row[];
+    if (pending.length !== 1 || pending[0]!.status !== 'unknown' || pending[0]!.hold_id !== 'writer'
+      || pending[0]!.request_digest !== requestDigest || pending[0]!.model_id !== modelId
+      || pending[0]!.provider_id !== (providerId ?? null)) throw new Error('turn-operation-rate-limit-retry-invalid');
+    const other = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND hold_id IN ('repair','repair:continuation','repair:rate-limit-retry') AND attempt_id<>? LIMIT 1").get(operationId, currentAttempt);
+    if (other) throw new Error('turn-operation-repair-exhausted');
+  }
+
+  private assertRecoveryVerifierPending(operationId: string, attemptId: string): void {
+    const pending = this.db.prepare("SELECT status,hold_id,model_id,provider_id FROM turn_operation_attempt_v3 WHERE operation_id=? AND status IN ('reserved','dispatched','unknown') AND attempt_id<>?").all(operationId, attemptId) as Row[];
+    if (!pending.length) return;
+    if (pending.length !== 1 || pending[0]!.status !== 'unknown' || pending[0]!.hold_id !== 'writer') throw new Error('turn-operation-outcome-unresolved');
+    const continuations = this.db.prepare("SELECT status,model_id,provider_id FROM turn_operation_attempt_v3 WHERE operation_id=? AND hold_id IN ('repair:continuation','repair:rate-limit-retry')").all(operationId) as Row[];
+    if (continuations.length !== 1 || continuations[0]!.status !== 'settled'
+      || continuations[0]!.model_id !== pending[0]!.model_id || continuations[0]!.provider_id !== pending[0]!.provider_id)
+      throw new Error('turn-operation-outcome-unresolved');
+  }
+
+  private reserveInternal(operationId: string, input: TurnBudgetReservation, holdId?: string, phase?: 'continuation' | 'verifier' | 'rate-limit-retry'): void {
     ownData(input, ['attemptId', 'requestDigest', 'modelId', 'inputTokens', 'outputTokens', 'costMicrousd'], ['providerId']);
     const attemptId = identity(input.attemptId), requestDigest = digest(input.requestDigest), modelId = identity(input.modelId);
     const providerId = Object.hasOwn(input, 'providerId') ? identity(input.providerId) : undefined;
@@ -254,13 +302,18 @@ export class TurnOperationBudgetStore {
       if (existing) {
         if (existing.status === 'reserved' && existing.request_digest === requestDigest && existing.model_id === modelId
           && existing.reserved_input === estimatedInput && existing.reserved_output === output && existing.reserved_cost === cost
-          && existing.hold_id === (holdId ?? null) && existing.provider_id === (providerId ?? null)) return;
+          && existing.hold_id === (phase === 'continuation' ? 'repair:continuation' : phase === 'rate-limit-retry' ? 'repair:rate-limit-retry' : holdId ?? null) && existing.provider_id === (providerId ?? null)) return;
         throw new Error('turn-operation-attempt-conflict');
       }
       if (this.nowMs() >= profile.deadlineMs) throw new Error('turn-operation-deadline-exhausted');
       const binding = modelBinding(profile, modelId, providerId);
-      const pending = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND status IN ('dispatched','unknown') LIMIT 1").get(operationId);
-      if (pending) throw new Error('turn-operation-outcome-unresolved');
+      if (phase === 'continuation') this.assertContinuationPending(operationId, attemptId, modelId, providerId);
+      else if (phase === 'rate-limit-retry') this.assertRateLimitRetryPending(operationId, attemptId, requestDigest, modelId, providerId);
+      else if (phase === 'verifier') this.assertRecoveryVerifierPending(operationId, attemptId);
+      else {
+        const pending = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND status IN ('dispatched','unknown') LIMIT 1").get(operationId);
+        if (pending) throw new Error('turn-operation-outcome-unresolved');
+      }
       if (estimatedInput > binding.maxRequestInputTokens || output > binding.maxRequestOutputTokens
         || estimatedInput + output + binding.requestSafetyMarginTokens > binding.contextWindowTokens) {
         throw new Error('turn-operation-request-window-exceeded');
@@ -282,17 +335,33 @@ export class TurnOperationBudgetStore {
       this.db.prepare(`INSERT INTO turn_operation_attempt_v3(operation_id,attempt_id,request_digest,model_id,
         reserved_input,reserved_output,reserved_cost,status,actual_input,actual_output,actual_cost,hold_id,provider_id)
         VALUES(?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?)`)
-        .run(operationId, attemptId, requestDigest, modelId, estimatedInput, output, cost, 'reserved', holdId ?? null, providerId ?? null);
+        .run(operationId, attemptId, requestDigest, modelId, estimatedInput, output, cost, 'reserved', phase === 'continuation' ? 'repair:continuation' : phase === 'rate-limit-retry' ? 'repair:rate-limit-retry' : holdId ?? null, providerId ?? null);
     }, true, 'turn-operation');
   }
 
-  markDispatched(operationId: string, attemptId: string): void {
+  markDispatched(operationId: string, attemptId: string, phase?: 'continuation' | 'verifier' | 'rate-limit-retry'): void {
     sqliteTransaction(this.db, () => {
       const profile = this.profile(operationId);
       this.assertActive(operationId);
       if (this.nowMs() >= profile.deadlineMs) throw new Error('turn-operation-deadline-exhausted');
-      const pending = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND status IN ('dispatched','unknown') LIMIT 1").get(operationId);
-      if (pending) throw new Error('turn-operation-outcome-unresolved');
+      if (phase === 'continuation') {
+        const candidate = this.db.prepare("SELECT model_id,provider_id FROM turn_operation_attempt_v3 WHERE operation_id=? AND attempt_id=? AND hold_id='repair:continuation' AND status='reserved'")
+          .get(operationId, identity(attemptId)) as Row | undefined;
+        if (!candidate) throw new Error('turn-operation-dispatch-conflict');
+        this.assertContinuationPending(operationId, attemptId, String(candidate.model_id), candidate.provider_id === null ? undefined : String(candidate.provider_id));
+      } else if (phase === 'rate-limit-retry') {
+        const candidate = this.db.prepare("SELECT model_id,provider_id,request_digest FROM turn_operation_attempt_v3 WHERE operation_id=? AND attempt_id=? AND hold_id='repair:rate-limit-retry' AND status='reserved'")
+          .get(operationId, identity(attemptId)) as Row | undefined;
+        if (!candidate) throw new Error('turn-operation-dispatch-conflict');
+        this.assertRateLimitRetryPending(operationId, attemptId, String(candidate.request_digest), String(candidate.model_id), candidate.provider_id === null ? undefined : String(candidate.provider_id));
+      } else if (phase === 'verifier') {
+        const candidate = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND attempt_id=? AND hold_id='verifier' AND status='reserved'").get(operationId, identity(attemptId));
+        if (!candidate) throw new Error('turn-operation-dispatch-conflict');
+        this.assertRecoveryVerifierPending(operationId, attemptId);
+      } else {
+        const pending = this.db.prepare("SELECT 1 FROM turn_operation_attempt_v3 WHERE operation_id=? AND status IN ('dispatched','unknown') LIMIT 1").get(operationId);
+        if (pending) throw new Error('turn-operation-outcome-unresolved');
+      }
       const result = this.db.prepare("UPDATE turn_operation_attempt_v3 SET status='dispatched' WHERE operation_id=? AND attempt_id=? AND status='reserved'")
         .run(operationId, identity(attemptId));
       if (Number(result.changes) !== 1) throw new Error('turn-operation-dispatch-conflict');
@@ -323,7 +392,9 @@ export class TurnOperationBudgetStore {
       return exceeded;
     }, true, 'turn-operation');
     // The overrun must remain durably accounted even though callers must reject the result.
-    if (over) throw new Error('turn-operation-usage-exceeded');
+    if (over) throw Object.assign(new Error('turn-operation-usage-exceeded'), {
+      code: 'turn-operation-usage-exceeded' as const,
+    });
   }
 
   markUnknown(operationId: string, attemptId: string): void {
@@ -355,7 +426,8 @@ export class TurnOperationBudgetStore {
       if (row.hold_id !== null) {
         const restore = this.db.prepare(`UPDATE turn_operation_hold_v3 SET calls=calls+1,input_tokens=input_tokens+?,
           output_tokens=output_tokens+?,cost_microusd=cost_microusd+? WHERE operation_id=? AND hold_id=? AND status='active'`)
-          .run(Number(row.reserved_input), Number(row.reserved_output), Number(row.reserved_cost), operationId, String(row.hold_id));
+          .run(Number(row.reserved_input), Number(row.reserved_output), Number(row.reserved_cost), operationId,
+            row.hold_id === 'repair:continuation' || row.hold_id === 'repair:rate-limit-retry' ? 'repair' : String(row.hold_id));
         if (Number(restore.changes) !== 1) throw new Error('turn-operation-hold-conflict');
       }
       const result = this.db.prepare("UPDATE turn_operation_attempt_v3 SET status='released' WHERE operation_id=? AND attempt_id=? AND status='reserved'")

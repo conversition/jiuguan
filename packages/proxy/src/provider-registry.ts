@@ -1,6 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { transferOfficialDeepSeekModelEvidence } from './client.ts';
 import { registerProviderWorkSettlement } from './provider-work-lifecycle.ts';
+import { normalizeRequestFailureReason, providerRequestFailureReason,
+  type ProviderRequestFailureReason } from './request-failure-reason.ts';
 import {
   PROVIDER_PROTOCOL_VERSION,
   type ProviderAdapter,
@@ -72,22 +74,24 @@ export class ProviderRegistryError extends Error {
   readonly retryAfterSeconds?: number;
   /** Bounded HTTP failure status only; response headers/body/message never cross the registry. */
   readonly upstreamStatus?: number;
+  /** Optional closed hint; independent of diagnosticCode and retry decisions. */
+  readonly requestFailureReason?: ProviderRequestFailureReason;
 
   constructor(code: ProviderRegistryErrorCode, providerId: string, message: string,
     diagnosticCode?: ProviderFailureDiagnosticCode, retryAfterSeconds?: number,
-    upstreamStatus?: number) {
+    upstreamStatus?: number, requestFailureReason?: ProviderRequestFailureReason) {
     super(message);
     this.name = 'ProviderRegistryError';
     this.code = code;
     this.providerId = providerId;
     this.diagnosticCode = diagnosticCode;
+    this.requestFailureReason = normalizeRequestFailureReason(requestFailureReason);
     if (typeof retryAfterSeconds === 'number' && Number.isSafeInteger(retryAfterSeconds)
       && retryAfterSeconds >= 1 && retryAfterSeconds <= 300) {
       this.retryAfterSeconds = retryAfterSeconds;
     }
-    if (diagnosticCode === 'provider-request-invalid'
-      && typeof upstreamStatus === 'number' && Number.isSafeInteger(upstreamStatus)
-      && upstreamStatus >= 400 && upstreamStatus <= 499) {
+    if (typeof upstreamStatus === 'number' && Number.isSafeInteger(upstreamStatus)
+      && upstreamStatus >= 400 && upstreamStatus <= 599) {
       this.upstreamStatus = upstreamStatus;
     }
   }
@@ -113,7 +117,7 @@ export function providerFailureUpstreamStatus(error: unknown): number | undefine
   try { value = (error as { status?: unknown }).status; }
   catch { return undefined; }
   return typeof value === 'number' && Number.isSafeInteger(value)
-    && value >= 400 && value <= 499
+    && value >= 400 && value <= 599
     ? value : undefined;
 }
 
@@ -362,32 +366,68 @@ function validateCompletion(value: unknown, providerId: string): ProviderComplet
       || !integer(record.total_tokens)) {
       throw new Error(`Provider completion usage 非法: ${providerId}`);
     }
-    for (const key of ['cached_input_tokens', 'cache_write_tokens', 'reasoning_tokens'] as const) {
+    for (const key of ['cached_input_tokens', 'uncached_input_tokens', 'cache_write_tokens', 'reasoning_tokens'] as const) {
       if (record[key] !== undefined && !integer(record[key])) {
         throw new Error(`Provider completion usage 非法: ${providerId}`);
       }
+    }
+    if ((typeof record.cached_input_tokens === 'number' && record.cached_input_tokens > record.prompt_tokens)
+      || (typeof record.uncached_input_tokens === 'number' && record.uncached_input_tokens > record.prompt_tokens)
+      || (typeof record.cached_input_tokens === 'number' && typeof record.uncached_input_tokens === 'number'
+        && record.cached_input_tokens + record.uncached_input_tokens !== record.prompt_tokens)) {
+      throw new Error(`Provider completion usage 非法: ${providerId}`);
     }
     normalizedUsage = {
       prompt_tokens: record.prompt_tokens,
       completion_tokens: record.completion_tokens,
       total_tokens: record.total_tokens,
       ...(record.cached_input_tokens === undefined ? {} : { cached_input_tokens: record.cached_input_tokens as number }),
+      ...(record.uncached_input_tokens === undefined ? {} : { uncached_input_tokens: record.uncached_input_tokens as number }),
       ...(record.cache_write_tokens === undefined ? {} : { cache_write_tokens: record.cache_write_tokens as number }),
       ...(record.reasoning_tokens === undefined ? {} : { reasoning_tokens: record.reasoning_tokens as number }),
     };
   } else if (usage === null) {
     normalizedUsage = null;
   }
+  let streamDiagnostics: ProviderCompletionResult['streamDiagnostics'];
+  if (candidate.streamDiagnostics !== undefined) {
+    const diagnostics = candidate.streamDiagnostics;
+    if (!diagnostics || typeof diagnostics !== 'object'
+      || (Object.getPrototypeOf(diagnostics) !== Object.prototype && Object.getPrototypeOf(diagnostics) !== null)) {
+      throw new Error(`Provider completion streamDiagnostics 非法: ${providerId}`);
+    }
+    const record = diagnostics as Record<string, unknown>;
+    const { sseEvents, reasoningChars, unknownDeltaKeys } = record;
+    if (typeof sseEvents !== 'number' || !Number.isSafeInteger(sseEvents) || sseEvents < 0
+      || typeof reasoningChars !== 'number' || !Number.isSafeInteger(reasoningChars) || reasoningChars < 0) {
+      throw new Error(`Provider completion streamDiagnostics 非法: ${providerId}`);
+    }
+    let keys: string[] | undefined;
+    if (unknownDeltaKeys !== undefined) {
+      if (!Array.isArray(unknownDeltaKeys) || unknownDeltaKeys.length > 8) {
+        throw new Error(`Provider completion streamDiagnostics 非法: ${providerId}`);
+      }
+      keys = [];
+      for (const key of unknownDeltaKeys) {
+        if (typeof key !== 'string' || !/^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/u.test(key)) {
+          throw new Error(`Provider completion streamDiagnostics 非法: ${providerId}`);
+        }
+        keys.push(key);
+      }
+    }
+    streamDiagnostics = { sseEvents, reasoningChars, ...(keys !== undefined ? { unknownDeltaKeys: keys } : {}) };
+  }
   const normalized: ProviderCompletionResult = {
     content: candidate.content as string | null,
     toolCalls,
     finishReason: candidate.finishReason,
     ...(usage !== undefined ? { usage: normalizedUsage } : {}),
+    ...(streamDiagnostics !== undefined ? { streamDiagnostics } : {}),
     // raw 是旧直连客户端的调试字段，不属于 Provider SPI 的公开结果契约。
     // 不透传插件任意对象，避免把 Key/Cookie/内部 URL 夹带回宿主调用链。
     raw: { providerId },
   };
-  if (providerId === 'builtin.openai') transferOfficialDeepSeekModelEvidence(value, normalized);
+  if (providerId === 'builtin.openai' || providerId === 'builtin.deepseek') transferOfficialDeepSeekModelEvidence(value, normalized);
   return normalized;
 }
 
@@ -744,6 +784,7 @@ export class ProviderRegistry {
     const operation = this.acquireOperation(entry);
     const linked = sanitizedSignal(ctx.signal, entry.controller.signal);
     let consumerOpen = true;
+    let hostFenceFailed = false;
     let resolveCallerAbort!: () => void;
     const callerAborted = new Promise<{ kind: 'caller-aborted' }>((resolve) => {
       resolveCallerAbort = () => resolve({ kind: 'caller-aborted' });
@@ -768,10 +809,15 @@ export class ProviderRegistry {
       Promise.resolve().then(() => {
         if (linked.signal.aborted || operation.isForced()) throw this.callError('invocation-aborted', id, `Provider 调用已中止: ${id}`);
         if (beforeAdapterDispatch) {
-          const returned: unknown = beforeAdapterDispatch();
-          if (returned !== undefined) {
-            try { void Promise.prototype.then.call(returned, () => {}, () => {}); } catch { /* reject thenables */ }
-            throw new Error('provider-adapter-dispatch-fence-invalid');
+          try {
+            const returned: unknown = beforeAdapterDispatch();
+            if (returned !== undefined) {
+              try { void Promise.prototype.then.call(returned, () => {}, () => {}); } catch { /* reject thenables */ }
+              throw new Error('provider-adapter-dispatch-fence-invalid');
+            }
+          } catch (error) {
+            hostFenceFailed = true;
+            throw error;
           }
         }
         return call(entry.adapter, callContext,
@@ -830,14 +876,16 @@ export class ProviderRegistry {
         if (abortedAtWorkSettlement) {
           throw this.callError('invocation-aborted', id, `Provider 调用已中止: ${id}`);
         }
+        if (hostFenceFailed) {
+          throw outcome.error;
+        }
         const diagnosticCode = providerFailureDiagnosticCode(outcome.error);
         throw this.callError(
           'provider-failed', id, `Provider 调用失败: ${id}`,
           diagnosticCode,
           providerFailureRetryAfterSeconds(outcome.error),
-          diagnosticCode === 'provider-request-invalid'
-            ? providerFailureUpstreamStatus(outcome.error)
-            : undefined,
+          providerFailureUpstreamStatus(outcome.error),
+          providerRequestFailureReason(outcome.error),
         );
       }
       // 协作式 adapter 可能在 abort handler 中 resolve。即使 value 先赢得
@@ -861,9 +909,10 @@ export class ProviderRegistry {
     diagnosticCode?: ProviderFailureDiagnosticCode,
     retryAfterSeconds?: number,
     upstreamStatus?: number,
+    requestFailureReason?: ProviderRequestFailureReason,
   ): ProviderRegistryError {
     return new ProviderRegistryError(
-      code, providerId, message, diagnosticCode, retryAfterSeconds, upstreamStatus,
+      code, providerId, message, diagnosticCode, retryAfterSeconds, upstreamStatus, requestFailureReason,
     );
   }
 

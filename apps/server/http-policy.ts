@@ -24,6 +24,7 @@ export interface HttpRouteInput {
 
 export interface HttpPolicyInput extends HttpRouteInput {
   headers: IncomingHttpHeaders;
+  rawHeaders?: readonly string[];
 }
 
 export type HttpPolicyDenyCode =
@@ -34,6 +35,7 @@ export type HttpPolicyDenyCode =
   | 'asset-navigation-denied'
   | 'asset-destination-denied'
   | 'multipart-required'
+  | 'binary-required'
   | 'json-required';
 
 interface HttpPolicyDecisionBase {
@@ -287,7 +289,12 @@ interface SingleHeader {
   value?: string;
 }
 
-function singleHeader(headers: IncomingHttpHeaders, name: string): SingleHeader {
+function singleHeader(headers: IncomingHttpHeaders, name: string, rawHeaders?: readonly string[]): SingleHeader {
+  if (rawHeaders !== undefined) {
+    const count = rawHeaderOccurrences(rawHeaders, name.toLowerCase());
+    if (count === 0) return { present: false, ambiguous: false };
+    if (count > 1) return { present: true, ambiguous: true };
+  }
   const raw = headers[name];
   if (raw === undefined) return { present: false, ambiguous: false };
   if (Array.isArray(raw)) {
@@ -297,17 +304,22 @@ function singleHeader(headers: IncomingHttpHeaders, name: string): SingleHeader 
   return { present: true, ambiguous: false, value: raw };
 }
 
-function isJsonContentType(headers: IncomingHttpHeaders): boolean {
-  const header = singleHeader(headers, 'content-type');
+function isJsonContentType(headers: IncomingHttpHeaders, rawHeaders?: readonly string[]): boolean {
+  const header = singleHeader(headers, 'content-type', rawHeaders);
   if (!header.present || header.ambiguous || header.value === undefined) return false;
   const mediaType = header.value.split(';', 1)[0]?.trim().toLowerCase();
   return mediaType === 'application/json';
 }
 
-function isMultipartContentType(headers: IncomingHttpHeaders): boolean {
-  const header = singleHeader(headers, 'content-type');
+function isMultipartContentType(headers: IncomingHttpHeaders, rawHeaders?: readonly string[]): boolean {
+  const header = singleHeader(headers, 'content-type', rawHeaders);
   if (!header.present || header.ambiguous || header.value === undefined) return false;
   return /^multipart\/form-data\s*;\s*boundary=(?:"[^"]+"|[^\s;]+)$/i.test(header.value);
+}
+
+function isBinaryContentType(headers: IncomingHttpHeaders, rawHeaders?: readonly string[]): boolean {
+  const header = singleHeader(headers, 'content-type', rawHeaders);
+  return header.present && !header.ambiguous && header.value?.trim().toLowerCase() === 'application/octet-stream';
 }
 
 function isCoreApiPath(pathname: string): boolean {
@@ -322,10 +334,10 @@ function isCoreApiPath(pathname: string): boolean {
  */
 export function shouldAllowOpaqueAssetCors(input: HttpPolicyInput): boolean {
   if (classifyHttpRoute(input).kind !== 'public-asset') return false;
-  const origin = singleHeader(input.headers, 'origin');
-  const site = singleHeader(input.headers, 'sec-fetch-site');
-  const mode = singleHeader(input.headers, 'sec-fetch-mode');
-  const destination = singleHeader(input.headers, 'sec-fetch-dest');
+  const origin = singleHeader(input.headers, 'origin', input.rawHeaders);
+  const site = singleHeader(input.headers, 'sec-fetch-site', input.rawHeaders);
+  const mode = singleHeader(input.headers, 'sec-fetch-mode', input.rawHeaders);
+  const destination = singleHeader(input.headers, 'sec-fetch-dest', input.rawHeaders);
   if (origin.ambiguous || site.ambiguous || mode.ambiguous || destination.ambiguous) return false;
   const dest = destination.value?.trim().toLowerCase();
   return origin.value === 'null'
@@ -346,17 +358,17 @@ export function evaluateHttpPolicy(
 ): HttpPolicyDecision {
   const method = normalizeMethod(input.method);
   const route = classifyHttpRoute(input);
-  const originHeader = singleHeader(input.headers, 'origin');
+  const originHeader = singleHeader(input.headers, 'origin', input.rawHeaders);
   const client: 'browser' | 'native' = originHeader.present ? 'browser' : 'native';
   const base = { route, client, preflight: method === 'OPTIONS' } as const;
 
-  const fetchSite = singleHeader(input.headers, 'sec-fetch-site');
+  const fetchSite = singleHeader(input.headers, 'sec-fetch-site', input.rawHeaders);
   if (fetchSite.present && fetchSite.ambiguous) {
     return { ...base, ok: false, status: 403, code: 'fetch-metadata-invalid' };
   }
   const publicAsset = route.kind === 'public-asset';
-  const fetchMode = singleHeader(input.headers, 'sec-fetch-mode');
-  const fetchDest = singleHeader(input.headers, 'sec-fetch-dest');
+  const fetchMode = singleHeader(input.headers, 'sec-fetch-mode', input.rawHeaders);
+  const fetchDest = singleHeader(input.headers, 'sec-fetch-dest', input.rawHeaders);
   if (publicAsset && (
     (fetchMode.present && fetchMode.ambiguous)
     || (fetchDest.present && fetchDest.ambiguous)
@@ -408,10 +420,15 @@ export function evaluateHttpPolicy(
   if (!SAFE_METHODS.has(method) && isCoreApiPath(input.pathname)) {
     const bodyMode = matchRouteAccess(method, input.pathname)?.body;
     if (bodyMode === 'multipart') {
-      if (!isMultipartContentType(input.headers)) {
+      if (!isMultipartContentType(input.headers, input.rawHeaders)) {
         return { ...base, ...(origin ? { origin } : {}), ok: false, status: 415, code: 'multipart-required' };
       }
-    } else if (!isJsonContentType(input.headers)) {
+    } else if (bodyMode === 'none') {
+      // Exact manifest routes may have unsafe methods with no request body;
+      // route handlers still reject an unexpected payload and enforce CSRF.
+    } else if (bodyMode === 'binary') {
+      if (!isBinaryContentType(input.headers, input.rawHeaders)) return { ...base, ...(origin ? { origin } : {}), ok: false, status: 415, code: 'binary-required' };
+    } else if (!isJsonContentType(input.headers, input.rawHeaders)) {
       return { ...base, ...(origin ? { origin } : {}), ok: false, status: 415, code: 'json-required' };
     }
   }

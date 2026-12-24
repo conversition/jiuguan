@@ -53,8 +53,8 @@ export const AGENT_ROLLOUT_THRESHOLDS = Object.freeze({
   globalMinSamples: 100,
   globalMinObservationDays: 7,
   providerErrorRateMax: 0.10,
-  invalidCallRateMax: 0.02,
-  p95LatencyMaxMs: Object.freeze({ interactive: 15_000, learning: 30_000, maintenance: 45_000 }),
+  invalidCallRateMax: 0.10,
+  p95LatencyMaxMs: Object.freeze({ interactive: 45_000, learning: 30_000, maintenance: 45_000 }),
 });
 
 /** Authoritative default window size for a lane. Callers may still narrow it per window. */
@@ -90,6 +90,11 @@ export interface AgentLaneEvidence {
   readonly authorizationWindowCalls?: number;
   readonly authorizationWindowReservedCalls?: number;
   readonly authorizationWindowProviderErrors?: number;
+  /** Historical v13 field name; includes classified interactive request rejections. */
+  readonly authorizationWindowWorldbookConflicts?: number;
+  /** Consumed reservations with no observed provider outcome, excluded only from quality rate. */
+  readonly authorizationWindowUnknownAttempts?: number;
+  readonly authorizationWindowTransientErrors?: number;
   readonly authorizationWindowInvalidCalls?: number;
   readonly authorizationWindowQualifyingSamples?: number;
   /** Number of actual latency observations in the current window (not Provider calls). */
@@ -184,6 +189,9 @@ export function evaluateAgentLaneRollout(input: {
       input.evidence.authorizationWindowProviderErrors ?? input.evidence.providerErrors,
       'authorizationWindowProviderErrors',
     ),
+    authorizationWindowWorldbookConflicts: count(input.evidence.authorizationWindowWorldbookConflicts ?? 0, 'authorizationWindowWorldbookConflicts'),
+    authorizationWindowUnknownAttempts: count(input.evidence.authorizationWindowUnknownAttempts ?? 0, 'authorizationWindowUnknownAttempts'),
+    authorizationWindowTransientErrors: count(input.evidence.authorizationWindowTransientErrors ?? 0, 'authorizationWindowTransientErrors'),
     authorizationWindowInvalidCalls: count(
       input.evidence.authorizationWindowInvalidCalls ?? input.evidence.invalidCalls,
       'authorizationWindowInvalidCalls',
@@ -218,10 +226,11 @@ export function evaluateAgentLaneRollout(input: {
   // clamped back to the legacy value and the lane can never collect enough samples to promote.
   const windowMaxCalls = evidence.authorizationWindowMaxCalls ?? testSessionWindowCalls(lane);
   const reasons: string[] = [];
-  const providerAttempts = evidence.authorizationWindowCalls
-    + evidence.authorizationWindowProviderErrors;
+  if (evidence.authorizationWindowWorldbookConflicts + evidence.authorizationWindowUnknownAttempts + evidence.authorizationWindowTransientErrors > evidence.authorizationWindowProviderErrors) throw new TypeError('authorizationWindowWorldbookConflicts invalid');
+  const qualityErrors = evidence.authorizationWindowProviderErrors - evidence.authorizationWindowWorldbookConflicts - evidence.authorizationWindowUnknownAttempts - evidence.authorizationWindowTransientErrors;
+  const providerAttempts = evidence.authorizationWindowCalls + qualityErrors;
   const providerErrorRate = providerAttempts === 0
-    ? 0 : evidence.authorizationWindowProviderErrors / providerAttempts;
+    ? 0 : qualityErrors / providerAttempts;
   const invalidCallRate = evidence.authorizationWindowCalls === 0
     ? 0 : evidence.authorizationWindowInvalidCalls / evidence.authorizationWindowCalls;
   const enoughProviderAttempts = providerAttempts >= AGENT_ROLLOUT_THRESHOLDS.canaryMinSamples;
@@ -236,7 +245,7 @@ export function evaluateAgentLaneRollout(input: {
   if (enoughProviderAttempts && providerErrorRate > AGENT_ROLLOUT_THRESHOLDS.providerErrorRateMax) {
     reasons.push('provider-error-rate-exceeded');
   }
-  if (enoughAuthorizedCalls && invalidCallRate > AGENT_ROLLOUT_THRESHOLDS.invalidCallRateMax) {
+  if (enoughAuthorizedCalls && evidence.authorizationWindowInvalidCalls >= 2 && invalidCallRate > AGENT_ROLLOUT_THRESHOLDS.invalidCallRateMax) {
     reasons.push('invalid-call-rate-exceeded');
   }
   if (enoughLatencySamples

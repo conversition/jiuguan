@@ -18,7 +18,7 @@ export function resolveOperationalDataDirectory(input: {
     return Object.freeze({ path: resolve(env.JG_USER_DATA_DIR), source: 'environment' as const });
   }
   if (env.LOCALAPPDATA?.trim()) {
-    const managedPrivate = resolve(env.LOCALAPPDATA, 'Jiuguan', 'a9-private-data');
+    const managedPrivate = resolve(env.LOCALAPPDATA, 'Jiuguan', 'public-data');
     if (plainDirectory(managedPrivate)) {
       return Object.freeze({ path: managedPrivate, source: 'managed-private' as const });
     }

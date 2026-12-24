@@ -20,3 +20,4 @@ export {
 } from '../src/character.ts';
 export { StateStore } from '../src/state-store.ts';
 export { getPgVectorStore } from '../src/pg-vector.ts';
+export { CardTrustStore, type StoredCardTrustPolicy, type CardTrustPatch } from '../src/card-trust-store.ts';

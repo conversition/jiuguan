@@ -14,6 +14,7 @@ import {
 import { basename, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SCHEMA_VERSION } from '../../packages/memory/src/schema.ts';
+import { isSafeOpaqueId } from '@jiuguan/mobile-contracts/http';
 import type { MaintenanceTaskKind } from './maintenance-types.ts';
 import {
   MAINTENANCE_JOB_APPLICATION_ID,
@@ -709,7 +710,10 @@ export function deleteNpcMaintenanceActivationSession(
   dataDirectory: string,
   sessionId: string,
 ): NpcMaintenanceActivationDeletionResult {
-  if (!SESSION_ID_RE.test(sessionId)) throw new Error('npc-activation-delete-session-id-invalid');
+  // Session deletion accepts the same safe opaque IDs as the coordinator.
+  // Activation records themselves still require the stricter numeric form;
+  // nonnumeric IDs must nevertheless be checked against orphan manifests.
+  if (!isSafeOpaqueId(sessionId)) throw new Error('npc-activation-delete-session-id-invalid');
   const dataDir = resolve(dataDirectory);
   requirePlainDirectory(dataDir, 'npc-activation-delete-data-directory');
   const registryPath = join(dataDir, NPC_MAINTENANCE_ACTIVATION_FILE);

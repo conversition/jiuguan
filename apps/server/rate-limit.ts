@@ -11,9 +11,18 @@ export type ProtectedRateGroup = Exclude<RouteRateGroup, 'public'>;
 export const DEFAULT_RATE_POLICIES: Readonly<Record<ProtectedRateGroup, RateGroupPolicy>> = Object.freeze({
   read: { capacity: 120, refillPerSecond: 2, maxConcurrentPerDevice: 24 },
   chat: { capacity: 12, refillPerSecond: 0.2, maxConcurrentPerDevice: 2 },
+  // Editing and long-running model proposals must leave the chat slots free.
+  'video-draft': { capacity: 24, refillPerSecond: 2, maxConcurrentPerDevice: 2 },
+  creation: { capacity: 12, refillPerSecond: 0.2, maxConcurrentPerDevice: 2 },
   assets: { capacity: 24, refillPerSecond: 0.4, maxConcurrentPerDevice: 4 },
   settings: { capacity: 12, refillPerSecond: 0.2, maxConcurrentPerDevice: 2 },
   admin: { capacity: 8, refillPerSecond: 0.1, maxConcurrentPerDevice: 2 },
+  // Import is a multi-request conversation: upload, inspect, confirm, release.
+  // Isolate it from chat, administrator settings and voice file transfers.
+  'session-pack': { capacity: 16, refillPerSecond: 1, maxConcurrentPerDevice: 2 },
+  // 8 MiB chunks need sustained throughput without exhausting administrative
+  // actions. Keep a per-device concurrency cap and a bounded token bucket.
+  'voice-upload': { capacity: 16, refillPerSecond: 2, maxConcurrentPerDevice: 2 },
   extension: { capacity: 20, refillPerSecond: 1 / 3, maxConcurrentPerDevice: 4 },
 });
 

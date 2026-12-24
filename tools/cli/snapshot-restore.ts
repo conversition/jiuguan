@@ -7,9 +7,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { acquireServerProcessLock, type ServerProcessLock } from '../../apps/server/process-lock.ts';
 import { SnapshotAuthRotationCoordinator } from '../../apps/server/snapshot-auth-rotation.ts';
+import {resolveVoiceDataRoot,validateVoiceDataRoots} from '../../apps/server/voice/data-root.ts';
 import {
   SnapshotRestoreCoordinator,
   readSnapshotRestorePendingMarker,
@@ -64,8 +66,15 @@ export function runSnapshotRestoreCli(options: SnapshotRestoreCliOptions): Snaps
   }
 
   let lock: ServerProcessLock | undefined;
+  let voiceLock: ServerProcessLock | undefined;
   try {
-    recoverSnapshotRestoreBeforeServerLock({ dataDir: parsed.dataDir });
+    const roots=validateVoiceDataRoots(parsed.dataDir,resolveVoiceDataRoot(parsed.dataDir,resolve(import.meta.dirname,'../..')));
+    parsed.dataDir=roots.data;const voiceDataDir=roots.voice;
+    if(!roots.same){
+      if(!existsSync(voiceDataDir))throw new Error('voice-data-root-missing');
+      voiceLock=acquireServerProcessLock({dataDir:voiceDataDir,instanceId:'snapshot-voice-cli-'+randomUUID()});
+    }
+    recoverSnapshotRestoreBeforeServerLock({ dataDir: parsed.dataDir,voiceDataDir,voiceLock });
     let marker = readSnapshotRestorePendingMarker(parsed.dataDir);
     if (marker && marker.snapshotId !== parsed.snapshotId) {
       err('snapshot restore rejected: pending-snapshot-mismatch');
@@ -79,6 +88,8 @@ export function runSnapshotRestoreCli(options: SnapshotRestoreCliOptions): Snaps
       new SnapshotRestoreCoordinator({
         dataDir: parsed.dataDir,
         serverLock: lock,
+        voiceDataDir,
+        voiceLock:voiceLock??lock,
       }).restore({ snapshotId: parsed.snapshotId });
       // P8-09 成功会从 pre-restore 精确释放随目录移动的旧锁。
       lock = undefined;
@@ -97,6 +108,7 @@ export function runSnapshotRestoreCli(options: SnapshotRestoreCliOptions): Snaps
     }).complete();
     lock.release();
     lock = undefined;
+    voiceLock?.release();voiceLock=undefined;
     out(JSON.stringify({
       status: 'restored',
       snapshotId: rotated.snapshotId,
@@ -114,11 +126,14 @@ export function runSnapshotRestoreCli(options: SnapshotRestoreCliOptions): Snaps
     };
   } catch (error) {
     try { lock?.release(); } catch { /* marker/maintenance 仍会保持 fail closed。 */ }
+    try { voiceLock?.release(); } catch { /* leave recovery markers intact */ }
     const code = error instanceof Error && 'code' in error
       ? String((error as { code?: unknown }).code ?? 'internal')
       : 'internal';
     err('snapshot restore failed: ' + code);
     return { exitCode: 1, snapshotId: parsed.snapshotId };
+  } finally {
+    try { voiceLock?.release(); } catch { /* recovery markers remain authoritative */ }
   }
 }
 

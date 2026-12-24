@@ -2,7 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { types } from 'node:util';
 import { TurnOperationBudgetStore } from './turn-operation-budget-store.ts';
+import { assertDeepseekRmbBudgetSchema, DeepseekRmbBudgetStore } from './deepseek-rmb-budget.ts';
+import { DurableTurnCheckpointStore, assertDurableCheckpointSchema, type DurableCheckpointBinding } from './turn-durable-checkpoint.ts';
 import {
   isSafeOpaqueId,
   isTurnJobAction,
@@ -13,7 +16,7 @@ import {
 } from '../../packages/mobile-contracts/src/index.ts';
 
 export const TURN_JOB_DB_FILE = 'turn-jobs.sqlite';
-export const TURN_JOB_SCHEMA_VERSION = 5;
+export const TURN_JOB_SCHEMA_VERSION = 8;
 /** ASCII `JGTJ`. */
 export const TURN_JOB_APPLICATION_ID = 0x4a47544a;
 export const DEFAULT_TURN_JOB_LEASE_MS = 30_000;
@@ -21,6 +24,26 @@ export const DEFAULT_TURN_JOB_HEARTBEAT_MS = 10_000;
 const DEFAULT_BUSY_TIMEOUT_MS = 5_000;
 const MAX_REQUEST_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_REPAIR_EVIDENCE_BYTES = 256 * 1024;
+const MAX_CHECKPOINT_BYTES = 256 * 1024;
+const MAX_CHECKPOINT_TTL_MS = 60 * 60 * 1000;
+const sessionIdlePermits = new WeakMap<object, string>();
+/** A permit is live only inside its manager-owned synchronous idle callback. */
+export function isSessionIdleMutationPermit(permit: unknown, sessionId: string): boolean {
+  return !!permit && typeof permit === 'object' && sessionIdlePermits.get(permit) === sessionId;
+}
+
+/** Internal, unverified material: never exposed as a public job or committed reply. */
+export interface TurnJobCheckpointBinding {
+  readonly sessionId: string;
+  readonly runId: string;
+  readonly round: number;
+  readonly ownerInstanceId: string;
+  readonly sourceRevision: string;
+  readonly promptDigest: string;
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly branchId?: string;
+}
 
 const LEGAL_TRANSITIONS: Readonly<Record<TurnJobStatus, readonly TurnJobStatus[]>> = {
   queued: ['running', 'cancelled', 'failed'],
@@ -118,6 +141,8 @@ export interface TurnJobManagerOptions {
   now?: () => string;
   randomId?: () => string;
   busyTimeoutMs?: number;
+  /** Opt-in; key lifecycle and access control remain the host's responsibility. */
+  durableCheckpointKey?: Uint8Array;
 }
 
 function canonicalTimestamp(value: string): string {
@@ -137,6 +162,19 @@ function requirePositiveInteger(value: unknown, field: string): number {
     throw new Error(`${field} 非法`);
   }
   return value as number;
+}
+
+function validateCheckpointBinding(binding: TurnJobCheckpointBinding): void {
+  requireOpaque(binding.sessionId, 'sessionId'); requireOpaque(binding.runId, 'runId');
+  requirePositiveInteger(binding.round, 'round'); requireOpaque(binding.ownerInstanceId, 'ownerInstanceId');
+  requireOpaque(binding.sourceRevision, 'sourceRevision');
+  if (binding.branchId !== undefined) requireOpaque(binding.branchId, 'branchId');
+  for (const id of [binding.providerId, binding.modelId]) {
+    if (typeof id !== 'string' || !id.trim() || id.length > 256 || /[\u0000-\u001f\u007f]/u.test(id)) {
+      throw new Error('turn-checkpoint-binding-invalid');
+    }
+  }
+  if (!/^sha256:[a-f0-9]{64}$/u.test(binding.promptDigest)) throw new Error('turn-checkpoint-binding-invalid');
 }
 
 function requireLeaseDuration(value: number): number {
@@ -190,6 +228,7 @@ function readPragma(db: DatabaseSync, name: 'application_id' | 'user_version'): 
   if (!Number.isInteger(value)) throw new Error(`无法读取 SQLite ${name}`);
   return value as number;
 }
+
 
 function initializeSchema(db: DatabaseSync): void {
   const version = readPragma(db, 'user_version');
@@ -258,6 +297,15 @@ function initializeSchema(db: DatabaseSync): void {
       CREATE TRIGGER turn_job_repair_evidence_cleanup AFTER UPDATE OF status ON turn_job
       WHEN NEW.status IN ('succeeded', 'cancelled')
       BEGIN DELETE FROM turn_job_repair_evidence WHERE run_id = NEW.run_id; END;
+      CREATE TABLE session_lifecycle_claim (claim_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE character_publication_mode (id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL
+        CHECK(mode IN ('preview-only','publication-required')));
+      CREATE TRIGGER character_publication_mode_no_downgrade BEFORE UPDATE ON character_publication_mode
+        WHEN OLD.mode='publication-required' AND NEW.mode<>'publication-required'
+        BEGIN SELECT RAISE(ABORT,'character-publication-mode-downgrade'); END;
+      CREATE TRIGGER character_publication_mode_no_delete BEFORE DELETE ON character_publication_mode
+        BEGIN SELECT RAISE(ABORT,'character-publication-mode-delete'); END;
       PRAGMA user_version = ${TURN_JOB_SCHEMA_VERSION};
       `);
       db.exec('COMMIT;');
@@ -330,6 +378,28 @@ function initializeSchema(db: DatabaseSync): void {
       throw error;
     }
   }
+  if (version >= 1 && version <= 5) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS session_lifecycle_claim (claim_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+        owner_id TEXT NOT NULL, created_at TEXT NOT NULL); PRAGMA user_version = 6;`);
+      db.exec('COMMIT;');
+    } catch (error) { try { db.exec('ROLLBACK;'); } catch { /* preserve error */ } throw error; }
+  }
+  if (version >= 1 && version <= 7) {
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS character_publication_mode (id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL
+        CHECK(mode IN ('preview-only','publication-required')));
+        CREATE TRIGGER IF NOT EXISTS character_publication_mode_no_downgrade BEFORE UPDATE ON character_publication_mode
+          WHEN OLD.mode='publication-required' AND NEW.mode<>'publication-required'
+          BEGIN SELECT RAISE(ABORT,'character-publication-mode-downgrade'); END;
+        CREATE TRIGGER IF NOT EXISTS character_publication_mode_no_delete BEFORE DELETE ON character_publication_mode
+          BEGIN SELECT RAISE(ABORT,'character-publication-mode-delete'); END;
+        PRAGMA user_version = 8;`);
+      db.exec('COMMIT;');
+    } catch (error) { try { db.exec('ROLLBACK;'); } catch { /* preserve error */ } throw error; }
+  }
 }
 
 function parseJob(row: SqlRow): PublicTurnJob {
@@ -373,10 +443,52 @@ function isConstraintError(error: unknown): boolean {
 
 export class TurnJobManager {
   readonly #db: DatabaseSync;
+  readonly #dbPath: string;
+  readonly #checkpoints = new Map<string, { binding: TurnJobCheckpointBinding; sequence: number; fragment: string;
+    digest: string; expiresAt: string; timer: ReturnType<typeof setTimeout> }>();
   #operationBudgetStore: TurnOperationBudgetStore | undefined;
+  #deepseekRmbBudgetStore: DeepseekRmbBudgetStore | undefined;
+  #durableCheckpointStore: DurableTurnCheckpointStore | undefined;
+  #checkpointCleanupTimer: ReturnType<typeof setInterval> | undefined;
+  #hasDurableCheckpointTable = false;
   readonly #now: () => string;
   readonly #randomId: () => string;
   #closed = false;
+
+  /** First-use classification must inspect legacy state while this cross-process write lock is held.
+   * Publication is not enabled by this API. Any future publisher must durably upgrade the mode
+   * under this same lock before preparing or writing an asset, and never downgrade it. */
+  characterPublicationMode(inspectLegacy: () => 'preview-only' | 'publication-required'): 'preview-only' | 'publication-required' {
+    const existing = this.#db.prepare('SELECT mode FROM character_publication_mode WHERE id=1').get();
+    if (existing?.mode === 'preview-only' || existing?.mode === 'publication-required') return existing.mode;
+    if (existing) throw new Error('character-publication-mode-invalid');
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      let row = this.#db.prepare('SELECT mode FROM character_publication_mode WHERE id=1').get();
+      if (!row) {
+        const mode = inspectLegacy();
+        if (mode !== 'preview-only' && mode !== 'publication-required') throw new Error('character-publication-mode-invalid');
+        this.#db.prepare('INSERT INTO character_publication_mode(id,mode) VALUES(1,?)').run(mode);
+        row = { mode };
+      }
+      if (row.mode !== 'preview-only' && row.mode !== 'publication-required') throw new Error('character-publication-mode-invalid');
+      this.#db.exec('COMMIT');
+      return row.mode;
+    } catch (error) { try { this.#db.exec('ROLLBACK'); } catch { /* preserve error */ } throw error; }
+  }
+
+  /** Irreversible durable promotion. Call before acquiring the publication fence;
+   * callers must separately establish all-process compatibility and reader readiness. */
+  requireCharacterPublicationMode(): void {
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.#db.prepare('SELECT mode FROM character_publication_mode WHERE id=1').get();
+      if (row?.mode !== 'preview-only' && row?.mode !== 'publication-required')
+        throw new Error('character-publication-mode-uninitialized');
+      if (row.mode === 'preview-only') this.#db.prepare("UPDATE character_publication_mode SET mode='publication-required' WHERE id=1").run();
+      this.#db.exec('COMMIT');
+    } catch (error) { try { this.#db.exec('ROLLBACK'); } catch { /* preserve error */ } throw error; }
+  }
 
   constructor(options: TurnJobManagerOptions) {
     const dataDir = resolve(options.dataDir);
@@ -384,6 +496,7 @@ export class TurnJobManager {
     const stats = lstatSync(dataDir);
     if (!stats.isDirectory() || stats.isSymbolicLink()) throw new Error('TurnJobManager 数据路径必须是普通目录');
     const path = join(dataDir, TURN_JOB_DB_FILE);
+    this.#dbPath = path;
     if (existsSync(path)) {
       const dbStats = lstatSync(path);
       if (!dbStats.isFile() || dbStats.isSymbolicLink()) throw new Error('turn job 数据库路径必须是普通文件');
@@ -400,12 +513,200 @@ export class TurnJobManager {
     }
     this.#now = options.now ?? (() => new Date().toISOString());
     this.#randomId = options.randomId ?? randomUUID;
+    if (options.durableCheckpointKey !== undefined) {
+      try {
+        this.#durableCheckpointStore = new DurableTurnCheckpointStore(this.#db, options.durableCheckpointKey,
+          () => Date.parse(canonicalTimestamp(this.#now())));
+        this.#durableCheckpointStore.cleanup();
+      } catch (error) { this.#db.close(); throw error; }
+    }
+    this.#hasDurableCheckpointTable = !!this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_private_checkpoint_v1'").get();
+    if (this.#hasDurableCheckpointTable) {
+      try { assertDurableCheckpointSchema(this.#db); this.#purgeDurableCheckpoints(); } catch (error) { this.#durableCheckpointStore?.close(); this.#db.close(); throw error; }
+      this.#checkpointCleanupTimer = setInterval(() => { try { this.#purgeDurableCheckpoints(); } catch { /* retry at next tick */ } }, 60_000);
+      this.#checkpointCleanupTimer.unref();
+    }
+  }
+
+  /**
+   * Hold the same SQLite writer boundary used by create/claim/recovery while
+   * doing a bounded, synchronous publication. Busy publication yields to the
+   * foreground; it never cancels a turn or waits on a model/network call.
+   * The callback is an internal host capability, not an API authorization.
+   */
+  tryWithSessionIdleMutation<T>(sessionIdValue: string, work: (permit: object) => T):
+    { acquired: true; value: T } | { acquired: false; reason: 'turn-active' | 'lock-busy' } {
+    const sessionId = requireOpaque(sessionIdValue, 'sessionId');
+    if (typeof work !== 'function' || types.isAsyncFunction(work) || types.isProxy(work))
+      throw new Error('session-idle-mutation-callback-invalid');
+    return this.tryWithSessionsIdleMutation([sessionId], permits => work(permits.get(sessionId)!));
+  }
+
+  /** All supplied Sessions must be idle under the same writer fence. */
+  tryWithSessionsIdleMutation<T>(sessionIdValues: readonly string[], work: (permits: ReadonlyMap<string, object>) => T):
+    { acquired: true; value: T } | { acquired: false; reason: 'turn-active' | 'lock-busy' } {
+    this.#assertOpen();
+    if (!Array.isArray(sessionIdValues) || sessionIdValues.length < 1 || sessionIdValues.length > 16
+      || typeof work !== 'function' || types.isAsyncFunction(work) || types.isProxy(work))
+      throw new Error('session-idle-mutation-callback-invalid');
+    const sessions = sessionIdValues.map(value => requireOpaque(value, 'sessionId'));
+    if (new Set(sessions).size !== sessions.length) throw new Error('session-idle-mutation-sessions-invalid');
+    const db = new DatabaseSync(this.#dbPath);
+    let transaction = false;
+    try {
+      db.exec('PRAGMA busy_timeout=0');
+      try { db.exec('BEGIN IMMEDIATE'); transaction = true; }
+      catch (error) {
+        const e = error as { code?: string; errcode?: number };
+        if (e.errcode === 5 || e.errcode === 6 || e.code === 'SQLITE_BUSY' || e.code === 'SQLITE_LOCKED')
+          return { acquired: false, reason: 'lock-busy' };
+        throw error;
+      }
+      if (db.prepare('SELECT 1 FROM session_lifecycle_claim LIMIT 1').get()) {
+        db.exec('ROLLBACK'); transaction = false; return { acquired: false, reason: 'lock-busy' };
+      }
+      const check = db.prepare("SELECT 1 FROM turn_job WHERE session_id=? AND status IN ('queued','running','recovering') LIMIT 1");
+      if (sessions.some(sessionId => !!check.get(sessionId))) { db.exec('ROLLBACK'); transaction = false; return { acquired: false, reason: 'turn-active' }; }
+      const permits = new Map<string, object>();
+      for (const sessionId of sessions) {
+        const permit = Object.freeze(Object.create(null)) as object;
+        sessionIdlePermits.set(permit, sessionId); permits.set(sessionId, permit);
+      }
+      let result: T;
+      try { result = work(permits); } finally { for (const permit of permits.values()) sessionIdlePermits.delete(permit); }
+      if (result !== null && (typeof result === 'object' || typeof result === 'function') && 'then' in result) {
+        if (types.isPromise(result)) void result.catch(() => {});
+        throw new Error('session-idle-mutation-result-async');
+      }
+      db.exec('COMMIT'); transaction = false;
+      return { acquired: true, value: result };
+    } finally {
+      if (transaction) { try { db.exec('ROLLBACK'); } catch { /* preserve error */ } }
+      db.close();
+    }
+  }
+
+  /**
+   * Host-owned durable creation/deletion claim. A crash leaves a conservative
+   * marker: it may only be released after the host has proved the owner dead.
+   */
+  beginSessionLifecycle(sessionIdValue: string, ownerIdValue: string): string | null {
+    this.#assertOpen();
+    const sessionId = requireOpaque(sessionIdValue, 'sessionId');
+    const ownerId = requireOpaque(ownerIdValue, 'ownerId');
+    const claimId = `slc_${randomUUID().replaceAll('-', '')}`;
+    const db = new DatabaseSync(this.#dbPath);
+    try {
+      db.exec('PRAGMA busy_timeout=0');
+      try { db.prepare('INSERT INTO session_lifecycle_claim(claim_id,session_id,owner_id,created_at) VALUES(?,?,?,?)')
+        .run(claimId, sessionId, ownerId, canonicalTimestamp(this.#now())); }
+      catch (error) {
+        const e = error as { code?: string; errcode?: number };
+        if (e.errcode === 5 || e.errcode === 6 || e.code === 'SQLITE_BUSY' || e.code === 'SQLITE_LOCKED') return null;
+        throw error;
+      }
+      return claimId;
+    } finally { db.close(); }
+  }
+
+  endSessionLifecycle(claimIdValue: string, ownerIdValue: string): boolean {
+    this.#assertOpen();
+    const claimId = requireOpaque(claimIdValue, 'claimId');
+    const ownerId = requireOpaque(ownerIdValue, 'ownerId');
+    return this.#db.prepare('DELETE FROM session_lifecycle_claim WHERE claim_id=? AND owner_id=?').run(claimId, ownerId).changes === 1;
+  }
+
+  /** Read-only recovery inventory; it does not establish that an owner has died. */
+  sessionLifecycleClaims(): readonly { claimId: string; sessionId: string; ownerId: string; createdAt: string }[] {
+    this.#assertOpen();
+    return (this.#db.prepare('SELECT claim_id,session_id,owner_id,created_at FROM session_lifecycle_claim ORDER BY created_at,claim_id').all() as SqlRow[])
+      .map(row => ({ claimId: requireOpaque(row.claim_id, 'claimId'), sessionId: requireOpaque(row.session_id, 'sessionId'),
+        ownerId: requireOpaque(row.owner_id, 'ownerId'), createdAt: canonicalTimestamp(String(row.created_at)) }));
   }
 
   /** Share this manager's validated database and lifetime with the operation ledger. */
   operationBudgetStore(): TurnOperationBudgetStore {
     this.#assertOpen();
     return this.#operationBudgetStore ??= new TurnOperationBudgetStore(this.#db);
+  }
+
+  /** Explicit opt-in; use the same SQLite lifetime and snapshot boundary as turn jobs. */
+  deepseekRmbBudgetStore(): DeepseekRmbBudgetStore {
+    this.#assertOpen();
+    return this.#deepseekRmbBudgetStore ??= new DeepseekRmbBudgetStore(this.#db);
+  }
+
+  /** Process-local only. A checkpoint never grants continuation or commit. */
+  saveCheckpoint(binding: TurnJobCheckpointBinding, value: Readonly<{ sequence: number; fragment: string; ttlMs: number }>): void {
+    this.#assertOpen(); validateCheckpointBinding(binding);
+    if (this.#durableCheckpointStore) {
+      this.#durableCheckpointStore.save(this.#durableBinding(binding), binding.ownerInstanceId, value, () => {});
+      return;
+    }
+    requirePositiveInteger(value.sequence, 'sequence');
+    if (typeof value.fragment !== 'string' || !value.fragment || Buffer.byteLength(value.fragment, 'utf8') > MAX_CHECKPOINT_BYTES
+      || !Number.isSafeInteger(value.ttlMs) || value.ttlMs < 1 || value.ttlMs > MAX_CHECKPOINT_TTL_MS) {
+      throw new Error('turn-checkpoint-invalid');
+    }
+    const now = canonicalTimestamp(this.#now());
+    const expiresAt = new Date(Date.parse(now) + value.ttlMs).toISOString();
+    const job = this.#db.prepare(`SELECT 1 FROM turn_job WHERE run_id = ? AND session_id = ? AND (round IS NULL OR round = ?)
+        AND status = 'running' AND lease_owner_instance_id = ? AND lease_expires_at > ?
+        AND cancel_requested_at IS NULL AND commit_fence_at IS NULL`)
+        .get(binding.runId, binding.sessionId, binding.round, binding.ownerInstanceId, now);
+    if (!job) throw new Error('turn-checkpoint-job-unavailable');
+    const previous = this.#checkpoints.get(binding.runId);
+    if (previous && previous.expiresAt <= now) this.#clearCheckpoint(binding.runId);
+    const current = this.#checkpoints.get(binding.runId);
+    if (current && (Object.keys(binding).some((key) => binding[key as keyof TurnJobCheckpointBinding] !== current.binding[key as keyof TurnJobCheckpointBinding])
+      || value.sequence !== current.sequence + 1)) throw new Error('turn-checkpoint-binding-conflict');
+    if (current && !value.fragment.startsWith(current.fragment)) throw new Error('turn-checkpoint-fragment-regression');
+    if (!current && value.sequence !== 1) throw new Error('turn-checkpoint-sequence-invalid');
+    if (!current && this.#checkpoints.size >= 16) throw new Error('turn-checkpoint-capacity-exhausted');
+    this.#clearCheckpoint(binding.runId);
+    const timer = setTimeout(() => this.#clearCheckpoint(binding.runId), value.ttlMs);
+    timer.unref();
+    this.#checkpoints.set(binding.runId, { binding: { ...binding }, sequence: value.sequence,
+      fragment: value.fragment, digest: `sha256:${sha256(value.fragment)}`, expiresAt, timer });
+  }
+
+  /** Read a private fragment only under the original bindings and a live, uncancelled lease. */
+  readCheckpoint(binding: TurnJobCheckpointBinding): { sequence: number; fragment: string; digest: string; expiresAt: string } | null {
+    this.#assertOpen(); validateCheckpointBinding(binding);
+    if (this.#durableCheckpointStore) {
+      const item = this.#durableCheckpointStore.read(this.#durableBinding(binding), binding.ownerInstanceId, () => {});
+      return item ? { sequence: item.sequence, fragment: item.fragment, digest: item.digest,
+        expiresAt: new Date(item.expiresMs).toISOString() } : null;
+    }
+    const now = canonicalTimestamp(this.#now());
+    const current = this.#checkpoints.get(binding.runId);
+    if (!current) return null;
+    if (current.expiresAt <= now) { this.#clearCheckpoint(binding.runId); return null; }
+    if (Object.keys(binding).some((key) => binding[key as keyof TurnJobCheckpointBinding] !== current.binding[key as keyof TurnJobCheckpointBinding])) return null;
+    const job = this.#db.prepare(`SELECT 1 FROM turn_job WHERE run_id = ? AND session_id = ? AND (round IS NULL OR round = ?)
+      AND status = 'running' AND lease_owner_instance_id = ? AND lease_expires_at > ?
+      AND cancel_requested_at IS NULL AND commit_fence_at IS NULL`)
+      .get(binding.runId, binding.sessionId, binding.round, binding.ownerInstanceId, now);
+    if (!job) { this.#clearCheckpoint(binding.runId); return null; }
+    if (`sha256:${sha256(current.fragment)}` !== current.digest) throw new Error('turn-checkpoint-integrity-invalid');
+    return { sequence: current.sequence, fragment: current.fragment, digest: current.digest, expiresAt: current.expiresAt };
+  }
+
+  #clearCheckpoint(runId: string): void {
+    const current = this.#checkpoints.get(runId);
+    if (current) { clearTimeout(current.timer); this.#checkpoints.delete(runId); }
+    if (this.#hasDurableCheckpointTable) this.#db.prepare('DELETE FROM turn_private_checkpoint_v1 WHERE run_id=?').run(runId);
+  }
+
+  #durableBinding(value: TurnJobCheckpointBinding): DurableCheckpointBinding {
+    return { runId: value.runId, sessionId: value.sessionId, branchId: value.branchId ?? 'main', round: value.round,
+      sourceRevision: value.sourceRevision, promptDigest: value.promptDigest, providerId: value.providerId, modelId: value.modelId };
+  }
+
+  #purgeDurableCheckpoints(): void {
+    this.#db.prepare(`DELETE FROM turn_private_checkpoint_v1 WHERE expires_ms<=? OR NOT EXISTS
+      (SELECT 1 FROM turn_job j WHERE j.run_id=turn_private_checkpoint_v1.run_id AND j.status IN ('running','recovering')
+        AND j.cancel_requested_at IS NULL AND j.commit_fence_at IS NULL)`).run(Date.parse(canonicalTimestamp(this.#now())));
   }
 
   /** Private candidate, never part of the public job or session history. */
@@ -434,7 +735,8 @@ export class TurnJobManager {
     const result = this.#db.prepare(`INSERT INTO turn_job_repair_evidence (run_id, candidate_digest, original_candidate, evidence)
       SELECT j.run_id, ?, c.candidate, ? FROM turn_job j JOIN turn_job_candidate c ON c.run_id = j.run_id
       WHERE j.run_id = ? AND j.session_id = ? AND j.status = 'running' AND c.digest = ?
-      ON CONFLICT(run_id) DO UPDATE SET candidate_digest = excluded.candidate_digest, evidence = excluded.evidence`)
+      ON CONFLICT(run_id) DO UPDATE SET candidate_digest = excluded.candidate_digest,
+        original_candidate = excluded.original_candidate, evidence = excluded.evidence`)
       .run(candidateDigest, evidence, runId, sessionId, candidateDigest.slice(7));
     if (Number(result.changes) !== 1) throw new Error('turn-repair-evidence-binding-invalid');
   }
@@ -449,6 +751,28 @@ export class TurnJobManager {
   }
 
   /** Expose only failed jobs, and only recoverable prose; never model metadata. */
+  // Only the most recent failed send on this device can supply a recovery job.
+  // Ignore just the recovery job itself when rechecking after it has been claimed.
+  latestBodyCandidate(sessionId: string, device: string, round: number, except = '') {
+    const row = this.#db.prepare(`SELECT run_id, public_error_code, commit_fence_at FROM turn_job
+      WHERE session_id=? AND run_id<>? ORDER BY rowid DESC LIMIT 1`).get(sessionId, except) as SqlRow | undefined;
+    if (!row) return;
+    // Older servers reported local transaction rollbacks as generation_failed.
+    // Only a job that actually reached the commit fence has a final candidate.
+    const rolledBack = row.commit_fence_at != null &&
+      (row.public_error_code === 'generation_failed' || row.public_error_code === 'learning_event_identity_conflict');
+    if (!rolledBack && !['provider_content_policy_rejected','game_turn_segmented_recovery_failed',
+      'game_turn_output_limit_no_payload','provider_stream_incomplete'].includes(String(row.public_error_code))) return;
+    const runId = String(row.run_id);
+    const saved = this.getExecution(runId);
+    if (!saved || saved.originDeviceId !== device || saved.job.action !== 'turn' || saved.job.round !== round) return;
+    const body = saved.requestBody;
+    if (!Array.isArray(body.attachments) || body.attachments.length || body.nsfwState !== undefined ||
+      typeof body.input !== 'string' || !body.input.trim()) return;
+    const candidate = this.failedCandidate(runId);
+    if (candidate) return { ...candidate, runId, body, input: body.input, round };
+  }
+
   failedCandidate(runId: string): { prose: string; digest: string } | null {
     this.#assertOpen();
     requireOpaque(runId, 'runId');
@@ -457,6 +781,7 @@ export class TurnJobManager {
     if (!row) return null;
     try {
       const parsed: unknown = JSON.parse(String(row.candidate));
+      if (sha256(String(row.candidate)) !== row.digest) return null;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
         || typeof (parsed as { prose?: unknown }).prose !== 'string') return null;
       return { prose: (parsed as { prose: string }).prose, digest: String(row.digest) };
@@ -487,6 +812,7 @@ export class TurnJobManager {
 
     this.#db.exec('BEGIN IMMEDIATE;');
     try {
+      this.#db.prepare('DELETE FROM turn_job_idempotency WHERE expires_at <= ?').run(now);
       const existingBinding = this.#db.prepare(`
         SELECT request_hash, run_id FROM turn_job_idempotency
         WHERE origin_device_id = ? AND action = ? AND session_id = ? AND key_digest = ?
@@ -600,6 +926,18 @@ export class TurnJobManager {
     });
   }
 
+  #withTransaction<T>(work: () => T): T {
+    this.#db.exec('BEGIN IMMEDIATE;');
+    try {
+      const out = work();
+      this.#db.exec('COMMIT;');
+      return out;
+    } catch (error) {
+      try { this.#db.exec('ROLLBACK;'); } catch { /* 保留原始错误。 */ }
+      throw error;
+    }
+  }
+
   /** queued job 必须连同 owner/expiry 一次 CAS 领取后，才允许产生 Provider 副作用。 */
   claimExecution(
     runIdValue: string,
@@ -610,30 +948,32 @@ export class TurnJobManager {
     const runId = requireOpaque(runIdValue, 'runId');
     const ownerInstanceId = requireOpaque(ownerInstanceIdValue, 'ownerInstanceId');
     const duration = requireLeaseDuration(leaseDurationMs);
-    const row = this.#getJobRow(runId);
-    if (!row) throw new Error('turn job 不存在');
-    const current = parseJob(row);
-    if (current.status !== 'queued') {
-      throw new TurnJobConflictError('transition-conflict', `只有 queued job 可以领取，当前为 ${current.status}`, runId);
-    }
-    if (current.cancelRequestedAt) {
-      throw new TurnJobConflictError('transition-conflict', '已取消的 turn job 不得领取执行 lease', runId);
-    }
-    const now = canonicalTimestamp(this.#now());
-    const expiresAt = new Date(Date.parse(now) + duration).toISOString();
-    const result = this.#db.prepare(`
-      UPDATE turn_job
-      SET status = 'running', updated_at = ?, started_at = COALESCE(started_at, ?),
-          lease_owner_instance_id = ?, lease_expires_at = ?, lease_heartbeat_at = ?,
-          version = version + 1
-      WHERE run_id = ? AND version = ? AND status = 'queued' AND cancel_requested_at IS NULL
-    `).run(now, now, ownerInstanceId, expiresAt, now, runId, current.version);
-    if (result.changes !== 1) {
-      throw new TurnJobConflictError('transition-conflict', 'turn job lease 领取竞争失败', runId);
-    }
-    const claimed = this.getExecution(runId);
-    if (!claimed?.lease) throw new Error('turn job lease 写入后无法读回');
-    return claimed;
+    return this.#withTransaction(() => {
+      const row = this.#getJobRow(runId);
+      if (!row) throw new Error('turn job 不存在');
+      const current = parseJob(row);
+      if (current.status !== 'queued') {
+        throw new TurnJobConflictError('transition-conflict', `只有 queued job 可以领取，当前为 ${current.status}`, runId);
+      }
+      if (current.cancelRequestedAt) {
+        throw new TurnJobConflictError('transition-conflict', '已取消的 turn job 不得领取执行 lease', runId);
+      }
+      const now = canonicalTimestamp(this.#now());
+      const expiresAt = new Date(Date.parse(now) + duration).toISOString();
+      const result = this.#db.prepare(`
+        UPDATE turn_job
+        SET status = 'running', updated_at = ?, started_at = COALESCE(started_at, ?),
+            lease_owner_instance_id = ?, lease_expires_at = ?, lease_heartbeat_at = ?,
+            version = version + 1
+        WHERE run_id = ? AND version = ? AND status = 'queued' AND cancel_requested_at IS NULL
+      `).run(now, now, ownerInstanceId, expiresAt, now, runId, current.version);
+      if (result.changes !== 1) {
+        throw new TurnJobConflictError('transition-conflict', 'turn job lease 领取竞争失败', runId);
+      }
+      const claimed = this.getExecution(runId);
+      if (!claimed?.lease) throw new Error('turn job lease 写入后无法读回');
+      return claimed;
+    });
   }
 
   renewLease(
@@ -645,19 +985,21 @@ export class TurnJobManager {
     const runId = requireOpaque(runIdValue, 'runId');
     const ownerInstanceId = requireOpaque(ownerInstanceIdValue, 'ownerInstanceId');
     const duration = requireLeaseDuration(leaseDurationMs);
-    const now = canonicalTimestamp(this.#now());
-    const expiresAt = new Date(Date.parse(now) + duration).toISOString();
-    const result = this.#db.prepare(`
-      UPDATE turn_job
-      SET updated_at = ?, lease_expires_at = ?, lease_heartbeat_at = ?, version = version + 1
-      WHERE run_id = ? AND status = 'running' AND lease_owner_instance_id = ?
-    `).run(now, expiresAt, now, runId, ownerInstanceId);
-    if (result.changes !== 1) {
-      throw new TurnJobConflictError('transition-conflict', 'turn job lease 续租失败或 owner 已变化', runId);
-    }
-    const renewed = this.getExecution(runId);
-    if (!renewed?.lease) throw new Error('续租后的 turn job 无法读回');
-    return renewed;
+    return this.#withTransaction(() => {
+      const now = canonicalTimestamp(this.#now());
+      const expiresAt = new Date(Date.parse(now) + duration).toISOString();
+      const result = this.#db.prepare(`
+        UPDATE turn_job
+        SET updated_at = ?, lease_expires_at = ?, lease_heartbeat_at = ?, version = version + 1
+        WHERE run_id = ? AND status = 'running' AND lease_owner_instance_id = ?
+      `).run(now, expiresAt, now, runId, ownerInstanceId);
+      if (result.changes !== 1) {
+        throw new TurnJobConflictError('transition-conflict', 'turn job lease 续租失败或 owner 已变化', runId);
+      }
+      const renewed = this.getExecution(runId);
+      if (!renewed?.lease) throw new Error('续租后的 turn job 无法读回');
+      return renewed;
+    });
   }
 
   /**
@@ -699,6 +1041,7 @@ export class TurnJobManager {
       }
       const updated = this.getExecution(runId);
       if (!updated?.commitFenceAt) throw new Error('提交栅栏写入后无法读回');
+      this.#clearCheckpoint(runId);
       this.#db.exec('COMMIT;');
       return updated;
     } catch (error) {
@@ -763,18 +1106,9 @@ export class TurnJobManager {
     if (!isTurnJobStatus(input.to)) throw new Error('目标状态非法');
     if (input.to === 'running') throw new Error('running 必须通过 claimExecution 获取 lease');
     if (input.to === 'recovering') throw new Error('recovering 只能由 recoverExpired 进入');
-    const currentRow = this.#getJobRow(runId);
-    if (!currentRow) throw new Error('turn job 不存在');
-    const current = parseJob(currentRow);
-    if (current.version !== expectedVersion || !LEGAL_TRANSITIONS[current.status].includes(input.to)) {
-      throw new TurnJobConflictError('transition-conflict', 'turn job 状态迁移冲突', runId);
-    }
     const leaseOwnerInstanceId = input.leaseOwnerInstanceId === undefined
       ? undefined
       : requireOpaque(input.leaseOwnerInstanceId, 'leaseOwnerInstanceId');
-    if (leaseOwnerInstanceId !== undefined && currentRow.lease_owner_instance_id !== leaseOwnerInstanceId) {
-      throw new TurnJobConflictError('transition-conflict', 'turn job lease owner 已变化', runId);
-    }
     const errorCode = input.publicErrorCode === undefined
       ? null
       : requireOpaque(input.publicErrorCode, 'publicErrorCode', 80);
@@ -787,41 +1121,54 @@ export class TurnJobManager {
     if (input.to === 'failed' ? errorCode === null : errorCode !== null) {
       throw new Error('publicErrorCode 只允许且必须用于 failed');
     }
-    if (input.to === 'succeeded') {
-      if (assistantMessageId === null && resultRevision === null) throw new Error('succeeded 必须包含结果引用');
-      if (currentRow.commit_fence_at == null) {
-        throw new TurnJobConflictError('commit-fence-conflict', '缺少持久提交栅栏', runId);
-      }
-    } else if (assistantMessageId !== null || resultRevision !== null) {
+    if (input.to !== 'succeeded' && (assistantMessageId !== null || resultRevision !== null)) {
       throw new Error('结果引用只允许用于 succeeded');
     }
-    if (input.to === 'cancelled' && currentRow.commit_fence_at != null) {
-      throw new TurnJobConflictError('commit-fence-conflict', '提交栅栏后不得改写为 cancelled', runId);
+    if (input.to === 'succeeded' && assistantMessageId === null && resultRevision === null) {
+      throw new Error('succeeded 必须包含结果引用');
     }
     const now = canonicalTimestamp(this.#now());
     const terminal = input.to === 'succeeded' || input.to === 'failed' || input.to === 'cancelled';
-    const result = this.#db.prepare(`
-      UPDATE turn_job
-      SET status = ?, updated_at = ?,
-          finished_at = CASE WHEN ? THEN ? ELSE NULL END,
-          public_error_code = ?, assistant_message_id = ?, result_revision = ?,
-          lease_owner_instance_id = CASE WHEN ? THEN NULL ELSE lease_owner_instance_id END,
-          lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END,
-          lease_heartbeat_at = CASE WHEN ? THEN NULL ELSE lease_heartbeat_at END,
-          version = version + 1
-      WHERE run_id = ? AND version = ? AND status = ?
-    `).run(
-      input.to, now, terminal ? 1 : 0, now,
-      errorCode, assistantMessageId, resultRevision,
-      terminal ? 1 : 0, terminal ? 1 : 0, terminal ? 1 : 0,
-      runId, expectedVersion, current.status,
-    );
-    if (result.changes !== 1) {
-      throw new TurnJobConflictError('transition-conflict', 'turn job 状态迁移竞争失败', runId);
-    }
-    const updated = this.#getJobRow(runId);
-    if (!updated) throw new Error('更新后的 turn job 无法读回');
-    return parseJob(updated);
+    return this.#withTransaction(() => {
+      const currentRow = this.#getJobRow(runId);
+      if (!currentRow) throw new Error('turn job 不存在');
+      const current = parseJob(currentRow);
+      if (current.version !== expectedVersion || !LEGAL_TRANSITIONS[current.status].includes(input.to)) {
+        throw new TurnJobConflictError('transition-conflict', 'turn job 状态迁移冲突', runId);
+      }
+      if (leaseOwnerInstanceId !== undefined && currentRow.lease_owner_instance_id !== leaseOwnerInstanceId) {
+        throw new TurnJobConflictError('transition-conflict', 'turn job lease owner 已变化', runId);
+      }
+      if (input.to === 'succeeded' && currentRow.commit_fence_at == null) {
+        throw new TurnJobConflictError('commit-fence-conflict', '缺少持久提交栅栏', runId);
+      }
+      if (input.to === 'cancelled' && currentRow.commit_fence_at != null) {
+        throw new TurnJobConflictError('commit-fence-conflict', '提交栅栏后不得改写为 cancelled', runId);
+      }
+      const result = this.#db.prepare(`
+        UPDATE turn_job
+        SET status = ?, updated_at = ?,
+            finished_at = CASE WHEN ? THEN ? ELSE NULL END,
+            public_error_code = ?, assistant_message_id = ?, result_revision = ?,
+            lease_owner_instance_id = CASE WHEN ? THEN NULL ELSE lease_owner_instance_id END,
+            lease_expires_at = CASE WHEN ? THEN NULL ELSE lease_expires_at END,
+            lease_heartbeat_at = CASE WHEN ? THEN NULL ELSE lease_heartbeat_at END,
+            version = version + 1
+        WHERE run_id = ? AND version = ? AND status = ?
+      `).run(
+        input.to, now, terminal ? 1 : 0, now,
+        errorCode, assistantMessageId, resultRevision,
+        terminal ? 1 : 0, terminal ? 1 : 0, terminal ? 1 : 0,
+        runId, expectedVersion, current.status,
+      );
+      if (result.changes !== 1) {
+        throw new TurnJobConflictError('transition-conflict', 'turn job 状态迁移竞争失败', runId);
+      }
+      const updated = this.#getJobRow(runId);
+      if (!updated) throw new Error('更新后的 turn job 无法读回');
+      if (terminal) this.#clearCheckpoint(runId);
+      return parseJob(updated);
+    });
   }
 
   /**
@@ -892,6 +1239,7 @@ export class TurnJobManager {
       }
       const updated = this.#getJobRow(runId);
       if (!updated) throw new Error('恢复终结后的 turn job 无法读回');
+      this.#clearCheckpoint(runId);
       this.#db.exec('COMMIT;');
       return { job: parseJob(updated), recovered: true };
     } catch (error) {
@@ -942,6 +1290,7 @@ export class TurnJobManager {
       }
       const updated = this.#getJobRow(runId);
       if (!updated) throw new Error('取消后的 turn job 无法读回');
+      this.#clearCheckpoint(runId);
       this.#db.exec('COMMIT;');
       return { job: parseJob(updated), shouldAbortExecutor: !queued };
     } catch (error) {
@@ -970,6 +1319,16 @@ export class TurnJobManager {
             (SELECT run_id FROM turn_job WHERE session_id = ?)`).run(sessionId);
         }
       }
+      const rmbTables = this.#db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+        AND name IN ('deepseek_rmb_run_v1','deepseek_rmb_attempt_v1')`).all();
+      if (rmbTables.length !== 0 && rmbTables.length !== 2) throw new Error('deepseek-rmb-privacy-schema-incomplete');
+      if (rmbTables.length === 2) {
+        assertDeepseekRmbBudgetSchema(this.#db);
+        this.#db.prepare(`DELETE FROM deepseek_rmb_attempt_v1 WHERE run_id IN
+          (SELECT run_id FROM turn_job WHERE session_id = ?)`).run(sessionId);
+        this.#db.prepare(`DELETE FROM deepseek_rmb_run_v1 WHERE run_id IN
+          (SELECT run_id FROM turn_job WHERE session_id = ?)`).run(sessionId);
+      }
       const bindingRow = this.#db.prepare(`
         SELECT COUNT(*) AS count FROM turn_job_idempotency WHERE session_id = ?
       `).get(sessionId) as { count: number };
@@ -982,6 +1341,9 @@ export class TurnJobManager {
       `).get(sessionId) as { count: number };
       if (Number(remaining.count) !== 0) throw new Error('turn job 会话清理未级联删除幂等绑定');
       this.#db.exec('COMMIT;');
+      for (const [runId, checkpoint] of this.#checkpoints) {
+        if (checkpoint.binding.sessionId === sessionId) this.#clearCheckpoint(runId);
+      }
       return Object.freeze({ deletedJobs, deletedIdempotencyBindings });
     } catch (error) {
       try { this.#db.exec('ROLLBACK;'); } catch { /* 保留原始错误。 */ }
@@ -992,6 +1354,9 @@ export class TurnJobManager {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    if (this.#checkpointCleanupTimer) clearInterval(this.#checkpointCleanupTimer);
+    for (const runId of this.#checkpoints.keys()) this.#clearCheckpoint(runId);
+    this.#durableCheckpointStore?.close();
     this.#db.close();
   }
 

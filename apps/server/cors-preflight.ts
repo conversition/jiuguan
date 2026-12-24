@@ -72,6 +72,7 @@ function allowedHeaders(policy: RouteAccessPolicy, method: string): ReadonlySet<
   const allowed = new Set<string>(['x-request-id']);
   if (policy.access === 'protected') allowed.add('authorization');
   if (policy.body !== 'none') allowed.add('content-type');
+  if (policy.body === 'binary' && policy.template === '/api/voice/imports/:jobId/files/:fileId/chunks/:index' && method === 'PUT') allowed.add('x-voice-chunk-sha256');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     allowed.add('if-match');
     allowed.add('idempotency-key');

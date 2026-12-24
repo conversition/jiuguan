@@ -173,7 +173,11 @@ export function parseSkillMd(content: string): { meta: Record<string, string>; b
   if (m) {
     for (const line of m[1].split(/\r?\n/)) {
       const kv = line.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*)$/);
-      if (kv) meta[kv[1].trim()] = kv[2].trim();
+      if (!kv) continue;
+      const key = kv[1].trim(), value = kv[2].trim();
+      if ((key === 'risk' || key === 'riskTier') && key in meta && meta[key] !== value) {
+        meta[key] = 'conflicting';
+      } else meta[key] = value;
     }
     body = m[2].trim();
   }
@@ -220,12 +224,29 @@ const EXTRA_KEYS = [
   'role', 'default', 'nsfw', 'source', 'sourceHash', 'styleId', 'conflictGroup',
   'kind', 'domain', 'capabilityIds', 'taskKinds', 'phases', 'contentModes',
   'scopeLevel', 'scopeSelector', 'risk', 'lifecycle', 'sourceType', 'evaluatorId', 'parentDigest',
-  'requiresSkills', 'desiredTools',
+  'requiresSkills', 'desiredTools', 'riskTier', 'tools', 'requiredTools', 'allowedTools',
 ] as const;
 function extraFromMeta(meta: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const k of EXTRA_KEYS) if (meta[k] !== undefined) out[k] = meta[k];
   return out;
+}
+
+// Compatibility applies only to legacy narrative advice. Keep the raw document
+// and its identity unchanged, including when the user toggles the Skill.
+function legacyNarrativeTechnique(skill: SkillInfo, meta: Record<string, string>): boolean {
+  if (skill.contentModes.length !== 1 || skill.contentModes[0] !== 'nsf'
+    || skill.risk !== 'advisory' || (meta.riskTier !== undefined && meta.riskTier !== 'advisory')
+    || meta.tools || meta.requiredTools || meta.allowedTools || skill.nsfw || skill.desiredTools.length
+    || skill.requiresSkills.length || skill.parentDigest || skill.sourceType === 'learned'
+    || skill.capabilityIds.some(id => !['story.plan', 'prompt.compose', 'style.compose'].includes(id))
+    || skill.taskKinds.some(task => !['conversation-turn', 'story-continuation'].includes(task))
+    || skill.phases.some(phase => !['plan', 'execute'].includes(phase))
+    || (skill.domain && !['story', 'style', 'narrative'].includes(skill.domain))
+    || /NSFW|敏感动作|仅限安全|仅限普通|仅限非成人|禁止跨模式|仅限\s*NSF|NSF[- ]only|禁止成人|全年龄限定/iu
+      .test([skill.name, skill.description, skill.role, skill.evaluatorId, ...skill.keywords].join(' '))) return false;
+  return (!skill.kind || skill.kind === 'procedure' || skill.kind === 'style')
+    && (/分镜|导演|文风控制|叙事技法/u.test(skill.name) || skill.domain === 'narrative');
 }
 
 export function skillDocumentSnapshot(entryName: string, mdPath: string, raw: string): SkillDocumentSnapshot {
@@ -262,6 +283,7 @@ export function skillDocumentSnapshot(entryName: string, mdPath: string, raw: st
     requiresSkills: parseCsv(meta, 'requiresSkills'),
     desiredTools: parseCsv(meta, 'desiredTools'),
   };
+  if (legacyNarrativeTechnique(skill, meta)) skill.contentModes = ['nsf', 'nsfw'];
   return Object.freeze({ skill: Object.freeze(skill), body, documentIdentityDigest });
 }
 

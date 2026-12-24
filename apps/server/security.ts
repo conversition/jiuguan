@@ -1,5 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import { isAbsolute, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 
 /**
  * P5.1 起，请求来源/JSON framing 由 `http-policy.ts` 的中央策略统一判定
@@ -28,6 +29,9 @@ export function bodyLimitForPath(pathname: string): number {
     return BODY_LIMITS.turn;
   }
   if (pathname === '/api/card/import' || pathname.endsWith('/png')) return BODY_LIMITS.cardUpload;
+  // 声音参考录音以 base64 JSON 导入，仍由服务端执行格式和解码后大小校验。
+  if (pathname === '/api/voice/packs') return BODY_LIMITS.assetJson;
+  if (pathname === '/api/voice/imports/plans') return BODY_LIMITS.assetJson;
   if (pathname === '/api/preset/import' || pathname === '/api/worldbook/import' || pathname === '/api/preset/save' || pathname === '/api/worldbook/save') {
     return BODY_LIMITS.assetJson;
   }
@@ -40,6 +44,13 @@ export class PayloadTooLargeError extends Error {
   constructor(readonly limit: number) {
     super(`request body too large; limit=${limit}`);
     this.name = 'PayloadTooLargeError';
+  }
+}
+
+export class InvalidJsonBodyError extends Error {
+  constructor(message = 'request body must be a JSON object') {
+    super(message);
+    this.name = 'InvalidJsonBodyError';
   }
 }
 
@@ -75,17 +86,61 @@ export function readLimitedBody(
     try {
       assertContentLength(req, limit);
     } catch (e) {
+      req.resume();
       reject(e);
       return;
     }
     let data = '';
+    const decoder = new StringDecoder('utf8');
     let size = 0;
     let aborted = false;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const onData = (c: Buffer) => {
+      if (aborted) return;
+      size += c.length;
+      if (size > limit) {
+        req.resume();
+        settle(new PayloadTooLargeError(limit));
+        return;
+      }
+      data += decoder.write(c);
+    };
+    const onEnd = () => {
+      if (aborted) return;
+      try {
+        data += decoder.end();
+        if (!data) {
+          settle(null, {});
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(data);
+        } catch {
+          settle(new InvalidJsonBodyError('invalid JSON payload'));
+          return;
+        }
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          settle(new InvalidJsonBodyError('JSON request body must be an object'));
+          return;
+        }
+        settle(null, parsed as Record<string, unknown>);
+      } catch (e) {
+        settle(e);
+      }
+    };
+    const onError = (e: Error) => settle(e);
+    const onAborted = () => settle(new Error('request-body-incomplete'));
+    const onClose = () => { if (!aborted) settle(new Error('request-body-incomplete')); };
     const settle = (fail: unknown, ok?: Record<string, unknown>) => {
       if (aborted) return;
       aborted = true;
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
       if (fail !== null && fail !== undefined) reject(fail);
       else if (ok !== undefined) resolveBody(ok);
     };
@@ -95,25 +150,11 @@ export function readLimitedBody(
         settle(new BodyDeadlineError(options.deadlineMs as number));
       }, options.deadlineMs);
     }
-    req.on('data', (c: Buffer) => {
-      if (aborted) return;
-      size += c.length;
-      if (size > limit) {
-        req.resume();
-        settle(new PayloadTooLargeError(limit));
-        return;
-      }
-      data += c.toString('utf8');
-    });
-    req.on('end', () => {
-      if (aborted) return;
-      try {
-        settle(null, data ? JSON.parse(data) as Record<string, unknown> : {});
-      } catch (e) {
-        settle(e);
-      }
-    });
-    req.on('error', (e) => settle(e));
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 

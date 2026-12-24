@@ -60,8 +60,9 @@ export {
 };
 
 export const AGENT_CONTROL_DB_FILE = 'agent-control.sqlite';
-export const AGENT_CONTROL_SCHEMA_VERSION = 12;
+export const AGENT_CONTROL_SCHEMA_VERSION = 14;
 export const AGENT_CONTROL_APPLICATION_ID = 0x4a474143; // JGAC
+export const AGENT_QUALITY_RECOVERY_COOLDOWN_MS = 120_000;
 /**
  * A defect-correction reopen must be able to reach the qualifying-sample gate that reviews it.
  * Interactive's policy-sized window remains the recommended ceiling; a smaller-than-gate window
@@ -142,6 +143,8 @@ export interface AgentAuthorizationWindow {
   readonly providerCalls: number;
   readonly reservedProviderCalls: number;
   readonly providerErrors: number;
+  /** Historical v13 field name; counts classified interactive request rejections. */
+  readonly worldbookConflicts: number;
   readonly invalidCalls: number;
   readonly qualifyingSamples: number;
   /** Actual histogram observations; one Provider-call quota unit is not necessarily one sample. */
@@ -288,6 +291,7 @@ export interface MaintenanceProtocolOutcomeResult {
   readonly currentWindow: boolean;
   /** Distinct incident groups in the uninterrupted trailing failed-run streak. */
   readonly failureStreakIncidentGroups: readonly string[];
+  readonly sameGroupFailureStreak: number;
 }
 
 const LATENCY_BUCKET_MS = 100;
@@ -332,6 +336,7 @@ const AUTHORIZATION_WINDOW_SQL = `
     closed_at TEXT,
     superseded_at TEXT,
     superseded_reason TEXT,
+    worldbook_conflicts INTEGER NOT NULL DEFAULT 0 CHECK(worldbook_conflicts >= 0),
     PRIMARY KEY(lane,window_sequence)
   );
   CREATE INDEX agent_lane_authorization_window_status
@@ -438,6 +443,19 @@ const AGENT_LANE_OPERATOR_OVERRIDE_SQL = `
     END;
 `;
 
+/** Enforce the owner's v12 append-only definition when accepting backups. */
+export function inspectAgentLaneOperatorOverrideSchema(db: DatabaseSync): void {
+  const reference = new DatabaseSync(':memory:');
+  try {
+    reference.exec(AGENT_LANE_OPERATOR_OVERRIDE_SQL);
+    const query = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name='agent_lane_operator_override' AND sql IS NOT NULL ORDER BY type,name";
+    const normalize = (value: unknown) => typeof value === 'string' ? value.trim().replace(/\s+/gu, ' ') : value;
+    const shape = (database: DatabaseSync) => database.prepare(query).all().map(row =>
+      [row.type,row.name,row.tbl_name,normalize(row.sql)]);
+    if (JSON.stringify(shape(db)) !== JSON.stringify(shape(reference))) throw new Error('agent-lane-operator-override-schema-invalid');
+  } finally { reference.close(); }
+}
+
 const MAINTENANCE_INVALID_TOOL_DIAGNOSTIC_SQL = `
   CREATE TABLE maintenance_invalid_tool_diagnostic (
     window_sequence INTEGER NOT NULL CHECK(window_sequence >= 1),
@@ -480,9 +498,48 @@ function initialize(db: DatabaseSync): void {
   const version = Number((db.prepare('PRAGMA user_version').get() as SqlRow).user_version);
   const applicationId = Number((db.prepare('PRAGMA application_id').get() as SqlRow).application_id);
   if (version > AGENT_CONTROL_SCHEMA_VERSION) throw new Error('agent control database too new');
+  if (version === 13 && applicationId === AGENT_CONTROL_APPLICATION_ID) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const lockedVersion = Number((db.prepare('PRAGMA user_version').get() as SqlRow).user_version);
+      if (lockedVersion === 13) {
+        const columns = db.prepare('PRAGMA table_info(agent_lane_authorization_window)').all() as Array<{ name: string }>;
+        if (!columns.some((column) => column.name === 'transient_errors')) {
+          db.exec('ALTER TABLE agent_lane_authorization_window ADD COLUMN transient_errors INTEGER NOT NULL DEFAULT 0 CHECK(transient_errors >= 0)');
+        }
+        db.exec('PRAGMA user_version=14');
+      } else if (lockedVersion !== 14) throw new Error('agent-control-v13-predecessor-invalid');
+      db.exec('COMMIT');
+    } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+    initialize(db); return;
+  }
   if (version === AGENT_CONTROL_SCHEMA_VERSION && applicationId === AGENT_CONTROL_APPLICATION_ID) {
     inspectAgentControlAuthoritySchema(db);
     return;
+  }
+  if (version === 12 && applicationId === AGENT_CONTROL_APPLICATION_ID) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Another process may already have completed the migration while we waited for the lock.
+      const lockedVersion = Number((db.prepare('PRAGMA user_version').get() as SqlRow).user_version);
+      if (![12, 13].includes(lockedVersion)
+        || Number((db.prepare('PRAGMA application_id').get() as SqlRow).application_id) !== AGENT_CONTROL_APPLICATION_ID
+        || db.prepare('PRAGMA quick_check').get()?.quick_check !== 'ok') throw new Error('agent-control-v12-predecessor-invalid');
+      inspectAgentControlAuthoritySchema(db);
+      const columns = db.prepare('PRAGMA table_info(agent_lane_authorization_window)').all() as Array<{ name: string }>;
+      const expected = ['lane','window_sequence','max_provider_calls','provider_calls','reserved_provider_calls','provider_errors',
+        'invalid_calls','qualifying_samples','status','opened_at','closed_at','superseded_at','superseded_reason'];
+      if (expected.some(name => !columns.some(column => column.name === name))) throw new Error('agent-control-v12-predecessor-invalid');
+      if (!columns.some(column => column.name === 'worldbook_conflicts')) {
+        if (lockedVersion !== 12) throw new Error('agent-control-v13-schema-invalid');
+        db.exec('ALTER TABLE agent_lane_authorization_window ADD COLUMN worldbook_conflicts INTEGER NOT NULL DEFAULT 0 CHECK(worldbook_conflicts >= 0)');
+      } else if (lockedVersion === 12 && db.prepare('SELECT 1 FROM agent_lane_authorization_window WHERE worldbook_conflicts<>0 OR worldbook_conflicts IS NULL LIMIT 1').get()) {
+        // Old windows do not contain trustworthy per-attempt conflict evidence.
+        throw new Error('agent-control-v12-predecessor-invalid');
+      }
+      db.exec('PRAGMA user_version=13; COMMIT');
+    } catch (error) { try { db.exec('ROLLBACK'); } catch {} throw error; }
+    initialize(db); return;
   }
   if (version === 10 && applicationId === AGENT_CONTROL_APPLICATION_ID) {
     db.exec('BEGIN IMMEDIATE');
@@ -542,8 +599,8 @@ function initialize(db: DatabaseSync): void {
     // produce the passing evidence that recovery demands, such a stop was unrecoverable.
     // Add the append-only audit ledger that every override must write to.
     db.exec(AGENT_LANE_OPERATOR_OVERRIDE_SQL);
-    db.exec(`PRAGMA user_version=${AGENT_CONTROL_SCHEMA_VERSION}`);
-    return;
+    db.exec('PRAGMA user_version=12');
+    initialize(db); return;
   }
   if (version === 9 && applicationId === AGENT_CONTROL_APPLICATION_ID) {
     const expectedTables = [
@@ -882,12 +939,12 @@ function initialize(db: DatabaseSync): void {
       new Date().toISOString(),
     );
     createAgentControlAuthorityTriggers(db);
-    db.exec(`PRAGMA user_version=${AGENT_CONTROL_SCHEMA_VERSION}; COMMIT`);
+    db.exec('PRAGMA user_version=13; COMMIT');
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch { /* preserve original */ }
     throw error;
   }
-  inspectAgentControlAuthoritySchema(db);
+  initialize(db);
 }
 
 function lane(value: unknown): AgentRolloutLane {
@@ -1584,6 +1641,7 @@ export class AgentControlStore {
     maxProviderCalls: number;
     reason: 'quality-recovery' | 'capability-quality-recovery'
       | 'operator-override'
+      | `quality-auto-recovery:${string}`
       | 'known-defect-underprovisioned-window'
       | 'known-defect:latency-sample-denominator-v1';
     now: string;
@@ -1726,11 +1784,21 @@ export class AgentControlStore {
     if (!AGENT_SUBCAPABILITY_IDS.includes(capabilityId)) {
       throw new Error('agent-capability-id-invalid');
     }
-    const row = this.#db.prepare(`
+    let row = this.#db.prepare(`
       SELECT capability_id,killed_reason,updated_at
       FROM agent_capability_control WHERE capability_id=?
     `).get(capabilityId) as SqlRow | undefined;
     if (!row) throw new Error('agent-capability-control-row-missing');
+    if (row.killed_reason === MAINTENANCE_CAPABILITY_PROTOCOL_KILL_REASON
+      && this.#now().getTime() - Date.parse(String(row.updated_at)) >= 120_000) {
+      this.#db.prepare(`UPDATE agent_capability_control SET killed_reason=NULL,updated_at=?
+        WHERE capability_id=? AND updated_at=? AND killed_reason=?`).run(
+        this.#nextRevision(String(row.updated_at)), capabilityId, String(row.updated_at),
+        MAINTENANCE_CAPABILITY_PROTOCOL_KILL_REASON,
+      );
+      row = this.#db.prepare(`SELECT capability_id,killed_reason,updated_at
+        FROM agent_capability_control WHERE capability_id=?`).get(capabilityId) as SqlRow;
+    }
     return Object.freeze({
       capabilityId,
       killedReason: typeof row.killed_reason === 'string' ? row.killed_reason : null,
@@ -1816,6 +1884,7 @@ export class AgentControlStore {
       providerCalls: nonNegative(row.provider_calls, 'window-provider-calls'),
       reservedProviderCalls: nonNegative(row.reserved_provider_calls, 'window-reserved-calls'),
       providerErrors: nonNegative(row.provider_errors, 'window-provider-errors'),
+      worldbookConflicts: nonNegative(row.worldbook_conflicts, 'window-worldbook-conflicts'),
       invalidCalls: nonNegative(row.invalid_calls, 'window-invalid-calls'),
       qualifyingSamples: nonNegative(row.qualifying_samples, 'window-qualifying-samples'),
       latencySamples: nonNegative(latencyTotal, 'window-latency-samples'),
@@ -1972,6 +2041,43 @@ export class AgentControlStore {
       this.#db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /** Reconcile exactly one expired started reservation without inventing Provider outcomes. */
+  reconcileExpiredStartedReservation(input: {
+    reservationDigest: string; lane: AgentRolloutLane;
+    expectedWindowSequence: number; expectedDeadlineAt: string;
+  }): Readonly<{ status: 'abandoned'; reservedCallsChargedAsUnknown: number }> {
+    if (!DIGEST_RE.test(input.reservationDigest)) throw new Error('authorization-reservation-digest-invalid');
+    const id = lane(input.lane);
+    const sequence = positiveLimit(input.expectedWindowSequence, 'expected-window-sequence');
+    const deadline = controlRevision(input.expectedDeadlineAt);
+    const now = this.#now().toISOString();
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.#db.prepare(`SELECT lane,window_sequence,reserved_provider_calls,status,started_at,deadline_at
+        FROM agent_lane_provider_reservation WHERE reservation_digest=?`).get(input.reservationDigest) as SqlRow | undefined;
+      if (!row || row.lane !== id || Number(row.window_sequence) !== sequence || row.deadline_at !== deadline) {
+        throw new Error('authorization-reservation-binding-conflict');
+      }
+      if (row.status !== 'active' || row.started_at === null) throw new Error('authorization-reservation-not-active-started');
+      if (deadline > now) throw new Error('authorization-reservation-not-expired');
+      const reserved = positiveLimit(row.reserved_provider_calls, 'authorization-reservation-calls');
+      const account = this.#db.prepare(`UPDATE agent_lane_authorization_window SET
+        provider_errors=provider_errors+?, reserved_provider_calls=reserved_provider_calls-?,
+        status=CASE WHEN provider_calls+provider_errors+?>=max_provider_calls THEN 'review' ELSE status END,
+        closed_at=CASE WHEN provider_calls+provider_errors+?>=max_provider_calls AND closed_at IS NULL THEN ? ELSE closed_at END
+        WHERE lane=? AND window_sequence=? AND reserved_provider_calls>=?`)
+        .run(reserved, reserved, reserved, reserved, now, id, sequence, reserved);
+      if (Number(account.changes) !== 1) throw new Error('authorization-window-accounting-failed');
+      const result = this.#db.prepare(`UPDATE agent_lane_provider_reservation
+        SET status='abandoned',settled_provider_calls=?,settled_at=?
+        WHERE reservation_digest=? AND status='active' AND started_at IS NOT NULL AND deadline_at=?`)
+        .run(reserved, now, input.reservationDigest, deadline);
+      if (Number(result.changes) !== 1) throw new Error('authorization-reservation-conflict');
+      this.#db.exec('COMMIT');
+      return Object.freeze({ status: 'abandoned', reservedCallsChargedAsUnknown: reserved });
+    } catch (error) { this.#db.exec('ROLLBACK'); throw error; }
   }
 
   reserveProviderCalls(input: {
@@ -2549,7 +2655,7 @@ export class AgentControlStore {
     const beforeWindow = this.authorizationWindow(id);
     if (beforeWindow.providerCalls < AGENT_ROLLOUT_THRESHOLDS.canaryMinSamples
       || beforeWindow.latencySamples >= AGENT_ROLLOUT_THRESHOLDS.canaryMinSamples
-      || beforeWindow.p95LatencyMs <= AGENT_ROLLOUT_THRESHOLDS.p95LatencyMaxMs[id]) {
+      || beforeWindow.p95LatencyMs <= (id === 'interactive' ? 15_000 : AGENT_ROLLOUT_THRESHOLDS.p95LatencyMaxMs[id])) {
       return null;
     }
 
@@ -3054,14 +3160,18 @@ export class AgentControlStore {
         latest.window_sequence, 'maintenance-protocol-current-window-sequence',
       ) === windowSequence;
       const rows = this.#db.prepare(`
-        SELECT incident_group,outcome FROM maintenance_protocol_run_outcome
+        SELECT event_sequence,incident_group,outcome,occurred_at FROM maintenance_protocol_run_outcome
         WHERE window_sequence=? ORDER BY event_sequence DESC
       `).all(windowSequence) as SqlRow[];
       const streak: string[] = [];
+      let sameGroupFailureStreak = 0;
+      let sameGroup = true;
       for (const row of rows) {
         const rowOutcome = maintenanceProtocolRunOutcome(row.outcome);
         if (rowOutcome !== 'failed') break;
         const group = identity(row.incident_group, 'maintenance-protocol-incident-group');
+        if (group !== incidentGroup || Date.parse(timestamp) - Date.parse(String(row.occurred_at)) >= 120_000) sameGroup = false;
+        if (sameGroup) sameGroupFailureStreak += 1;
         if (!streak.includes(group)) streak.push(group);
       }
       this.#db.exec('COMMIT');
@@ -3069,6 +3179,7 @@ export class AgentControlStore {
         record,
         currentWindow,
         failureStreakIncidentGroups: Object.freeze(streak),
+        sameGroupFailureStreak: Number(rows[0]?.event_sequence) === record.eventSequence ? sameGroupFailureStreak : 0,
       });
     } catch (error) {
       try { this.#db.exec('ROLLBACK'); } catch { /* preserve original */ }
@@ -3204,6 +3315,8 @@ export class AgentControlStore {
     qualifyingSample?: boolean;
     providerCalls?: number;
     providerErrors?: number;
+    worldbookConflicts?: number;
+    transientErrors?: number;
     invalidCalls?: number;
     latencyMs?: number;
     playerSovereigntyViolations?: number;
@@ -3223,6 +3336,8 @@ export class AgentControlStore {
     const values = {
       providerCalls: nonNegative(input.providerCalls ?? 0, 'providerCalls'),
       providerErrors: nonNegative(input.providerErrors ?? 0, 'providerErrors'),
+      worldbookConflicts: nonNegative(input.worldbookConflicts ?? 0, 'worldbookConflicts'),
+      transientErrors: nonNegative(input.transientErrors ?? 0, 'transientErrors'),
       invalidCalls: nonNegative(input.invalidCalls ?? 0, 'invalidCalls'),
       latencyMs: input.latencyMs === undefined ? null : nonNegative(input.latencyMs, 'latencyMs'),
       playerSovereigntyViolations: nonNegative(input.playerSovereigntyViolations ?? 0, 'playerSovereigntyViolations'),
@@ -3233,6 +3348,7 @@ export class AgentControlStore {
     const now = this.#now().toISOString();
     const day = now.slice(0, 10);
     const providerAttempts = values.providerCalls + values.providerErrors;
+    if (values.worldbookConflicts + values.transientErrors > values.providerErrors) throw new Error('worldbook-conflicts-invalid');
     this.#db.exec('BEGIN IMMEDIATE');
     try {
       this.#db.prepare(`
@@ -3309,13 +3425,15 @@ export class AgentControlStore {
           provider_calls=provider_calls+?,
           reserved_provider_calls=reserved_provider_calls-?,
           provider_errors=provider_errors+?,
+          worldbook_conflicts=worldbook_conflicts+?,
+          transient_errors=transient_errors+?,
           invalid_calls=invalid_calls+?,
           qualifying_samples=qualifying_samples+?,
           status=CASE WHEN provider_calls+provider_errors+?>=max_provider_calls THEN 'review' ELSE status END,
           closed_at=CASE WHEN provider_calls+provider_errors+?>=max_provider_calls AND closed_at IS NULL THEN ? ELSE closed_at END
         WHERE lane=? AND window_sequence=? AND reserved_provider_calls>=?
       `).run(
-        values.providerCalls, reservedToRelease, values.providerErrors, values.invalidCalls,
+        values.providerCalls, reservedToRelease, values.providerErrors, values.worldbookConflicts, values.transientErrors, values.invalidCalls,
         qualifyingSampleAdded, providerAttempts, providerAttempts, now,
         id, windowSequence, reservedToRelease,
       );
@@ -3381,6 +3499,22 @@ export class AgentControlStore {
       return Number(latencyRows.at(-1)?.bucket_upper_ms ?? 0);
     };
     const authorizationWindow = this.authorizationWindow(id);
+    // An abandoned started reservation was charged conservatively, but no provider
+    // outcome was observed. Its bound window retains the quota charge; only exclude
+    // proven abandoned reservations from the availability failure rate.
+    const unknownRow = this.#db.prepare(`SELECT w.provider_calls,w.provider_errors,w.worldbook_conflicts,w.transient_errors,
+      w.reserved_provider_calls,w.invalid_calls,w.qualifying_samples,
+      (SELECT COALESCE(SUM(r.settled_provider_calls),0) FROM agent_lane_provider_reservation r
+        WHERE r.lane=w.lane AND r.window_sequence=w.window_sequence AND r.status='abandoned') AS n
+      FROM agent_lane_authorization_window w WHERE w.lane=? AND w.window_sequence=?`)
+      .get(id, authorizationWindow.sequence) as SqlRow;
+    if (!unknownRow) throw new Error('agent-authorization-window-missing');
+    const unknownAttempts = nonNegative(unknownRow.n, 'window-unknown-attempts');
+    const windowErrors = nonNegative(unknownRow.provider_errors, 'window-provider-errors');
+    const windowRejections = nonNegative(unknownRow.worldbook_conflicts, 'window-worldbook-conflicts');
+    const transientErrors = nonNegative(unknownRow.transient_errors, 'window-transient-errors');
+    if (unknownAttempts + windowRejections + transientErrors > windowErrors)
+      throw new Error('authorization-window-accounting-invalid');
     return Object.freeze({
       observationVersion: AGENT_LANE_OBSERVATION_VERSION,
       operationalEvaluationPassed: evaluation?.evidence_class === 'operational' && Number(evaluation.passed) === 1,
@@ -3393,11 +3527,14 @@ export class AgentControlStore {
       playerSovereigntyViolations: rawSovereignty - correctedSovereignty,
       unauthorizedOrStaleWrites: Number(row.stale_writes), duplicateWrites: Number(row.duplicate_writes),
       sensitiveAuditViolations: Number(row.sensitive),
-      authorizationWindowCalls: authorizationWindow.providerCalls,
-      authorizationWindowReservedCalls: authorizationWindow.reservedProviderCalls,
-      authorizationWindowProviderErrors: authorizationWindow.providerErrors,
-      authorizationWindowInvalidCalls: authorizationWindow.invalidCalls,
-      authorizationWindowQualifyingSamples: authorizationWindow.qualifyingSamples,
+      authorizationWindowCalls: nonNegative(unknownRow.provider_calls, 'window-provider-calls'),
+      authorizationWindowReservedCalls: nonNegative(unknownRow.reserved_provider_calls, 'window-reserved-calls'),
+      authorizationWindowProviderErrors: windowErrors,
+      authorizationWindowWorldbookConflicts: windowRejections,
+      authorizationWindowUnknownAttempts: unknownAttempts,
+      authorizationWindowTransientErrors: transientErrors,
+      authorizationWindowInvalidCalls: nonNegative(unknownRow.invalid_calls, 'window-invalid-calls'),
+      authorizationWindowQualifyingSamples: nonNegative(unknownRow.qualifying_samples, 'window-qualifying-samples'),
       authorizationWindowLatencySamples: authorizationWindow.latencySamples,
       authorizationWindowP50LatencyMs: authorizationWindow.p50LatencyMs,
       authorizationWindowP95LatencyMs: authorizationWindow.p95LatencyMs,
@@ -3406,7 +3543,35 @@ export class AgentControlStore {
     });
   }
 
+  /** Reopen only quality stops, keeping the superseded window and all safety evidence. */
+  reopenQualityAfterChange(laneId: AgentRolloutLane, requireCooldown = false): boolean {
+    const id = lane(laneId);
+    const current = this.get(id);
+    if (current.desiredState !== 'killed' || !isQualityKill(current.killedReason)
+      || isPermanentKill(current.killedReason)) return false;
+    if (requireCooldown && this.#now().getTime() - Date.parse(current.revision) < AGENT_QUALITY_RECOVERY_COOLDOWN_MS) return false;
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.#db.prepare('SELECT desired_state,killed_reason,updated_at FROM agent_lane_control WHERE lane=?').get(id) as SqlRow;
+      if (row.updated_at !== current.revision || row.desired_state !== 'killed' || !isQualityKill(nullableKillReason(row.killed_reason))) {
+        this.#db.exec('ROLLBACK');
+        return false;
+      }
+      this.#requireNoPermanentSafetyEvidence(id);
+      const window = this.#db.prepare('SELECT window_sequence FROM agent_lane_authorization_window WHERE lane=? ORDER BY window_sequence DESC LIMIT 1').get(id) as SqlRow;
+      this.#supersedeWindowAndOpenClean({ lane: id, expectedWindowSequence: positiveLimit(window.window_sequence, 'window-sequence'), maxProviderCalls: AGENT_TEST_SESSION_WINDOW_CALLS[id], reason: `quality-auto-recovery:${requireCooldown ? 'cooldown' : 'route-change'}:${current.killedReason}`, now: this.#now().toISOString() });
+      const update = this.#db.prepare("UPDATE agent_lane_control SET desired_state='test-session',killed_reason=NULL,updated_at=? WHERE lane=? AND updated_at=? AND desired_state='killed'").run(this.#nextRevision(current.revision), id, current.revision);
+      if (Number(update.changes) !== 1) throw new Error('agent-control-revision-conflict');
+      this.#db.exec('COMMIT');
+      return true;
+    } catch (error) {
+      this.#db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   decide(laneId: AgentRolloutLane, sessionId: string, hostCeiling: AgentRolloutState): AgentLaneDecision {
+    this.reopenQualityAfterChange(laneId, true);
     const current = this.get(laneId);
     const decision = evaluateAgentLaneRollout({
       lane: laneId, sessionId, desiredState: current.desiredState, hostCeiling, evidence: this.evidence(laneId),

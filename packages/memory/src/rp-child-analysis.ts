@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { types } from 'node:util';
 import type { MemoryDb } from './db.ts';
 import { RP_CHILD_ANALYSIS_SQL, SCHEMA_VERSION } from './schema.ts';
+import { SESSION_V17_PREDECESSOR_VERSION } from './session-storage-contract.ts';
 import { validateSessionAuthorityForOwnedAdapter } from './session-authority.ts';
 
 export const RP_CHILD_ANALYSIS_VERSION = 'rp-child-analysis-v1' as const;
@@ -268,7 +269,7 @@ export function inspectRpChildAnalysisStorage(db: DatabaseSync): boolean {
         .all();
     if (!marker && objects.length === 0 && temporary.length === 0) return false;
     const version = db.prepare('PRAGMA user_version').get() as { user_version?: unknown };
-    if (version.user_version !== SCHEMA_VERSION) throw new Error('rp-child-analysis-storage-version-invalid');
+    if (version.user_version !== SCHEMA_VERSION && version.user_version !== SESSION_V17_PREDECESSOR_VERSION) throw new Error('rp-child-analysis-storage-version-invalid');
     if (marker?.value !== MARKER_VALUE || temporary.length > 0 || objects.length !== SCHEMA_OBJECTS.length) {
         throw new Error('rp-child-analysis-storage-invalid');
     }
