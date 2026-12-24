@@ -1,13 +1,15 @@
-# 酒馆 Agent v0.1：自主安装 Agent 交接协议
+# 酒馆 Agent v0.3：自主安装 Agent 交接协议
 
 本文供 Codex、Claude Code 或其他自动化开发 Agent 使用。目标是在不读取、不复制、不泄露
-用户私人数据的前提下，安装并验证 Jiuguan v0.1。
+用户私人数据的前提下，安装并验证 Jiuguan v0.3。
+
+首次安装从 [模型与安装命令](MODELS.md) 开始。只在解压后、构建前执行清洁检查。构建已包含类型检查。不要重复构建。
 
 ## 1. 完成定义
 
 只有同时满足以下条件，才能报告“安装完成”：
 
-- Node.js `22.22.2`、pnpm `10.33.0` 和 Git 可用；
+- Node.js `22.22.2`、pnpm `10.33.0` 可用（仅克隆需要 Git）；
 - `pnpm install --frozen-lockfile` 成功；
 - `pnpm public:verify` 成功；
 - `pnpm typecheck` 成功；
@@ -46,8 +48,7 @@
 安装前检查：
 
 ```powershell
-git status --short
-git log -1 --oneline
+if (Test-Path .git) { git status --short; git log -1 --oneline }
 pnpm public:verify
 ```
 
@@ -71,7 +72,7 @@ pnpm public:verify
 ```powershell
 node --version
 pnpm --version
-git --version
+if (Test-Path .git) { git --version }
 ```
 
 版本不符时先报告。pnpm 缺失可在用户允许后安装锁定版本：
@@ -85,8 +86,8 @@ npm install --global pnpm@10.33.0
 ```powershell
 pnpm install --frozen-lockfile
 pnpm public:verify
-pnpm typecheck
 pnpm build
+pnpm smoke
 ```
 
 这份清洁版主动移除了依赖私人 fixture 的旧测试。不要声称“全量测试通过”；只能如实报告
@@ -132,85 +133,7 @@ Copy-Item .env.example .env.local
 推荐由用户双击 `一键启动.bat`。自动化 smoke test 可在隔离数据目录中启动后端和前端，但
 不得读取默认用户目录，也不得调用 Provider。
 
-完成 `pnpm build` 后，可直接复制执行以下 PowerShell。它加载公开安全 profile、使用本轮
-新建的隔离数据目录，并通过生产同源页面完成 smoke；不会启动 Vite、Tailscale 或真实
-Provider 请求：
-
-```powershell
-$repoRoot = (Resolve-Path '.').Path
-$jgSmokeData = Join-Path $env:TEMP ('jiuguan-v0.1-smoke-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $jgSmokeData | Out-Null
-
-$portProbe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
-$portProbe.Start()
-$smokePort = ([Net.IPEndPoint]$portProbe.LocalEndpoint).Port
-$portProbe.Stop()
-$smokeBase = "http://127.0.0.1:$smokePort"
-
-$env:JG_USER_DATA_DIR = $jgSmokeData
-$env:JG_WEB_PORT = [string]$smokePort
-$env:JG_DEV_WEB_PORT = '5173'
-$env:JG_AGENT_PROFILE = (Resolve-Path 'tools/windows/public-safe-v0.1.env').Path
-Get-Content -LiteralPath $env:JG_AGENT_PROFILE |
-  Where-Object { $_ -and -not $_.StartsWith('#') } |
-  ForEach-Object {
-    $name, $value = $_ -split '=', 2
-    Set-Item -LiteralPath ("Env:" + $name) -Value $value
-  }
-
-$serverOut = Join-Path $jgSmokeData 'server.stdout.log'
-$serverErr = Join-Path $jgSmokeData 'server.stderr.log'
-$server = Start-Process -FilePath (Get-Command pnpm.cmd).Source `
-  -ArgumentList @('web:server') `
-  -WorkingDirectory $repoRoot `
-  -WindowStyle Hidden `
-  -RedirectStandardOutput $serverOut `
-  -RedirectStandardError $serverErr `
-  -PassThru
-
-try {
-  $deadline = [DateTime]::UtcNow.AddSeconds(30)
-  do {
-    try {
-      $health = Invoke-RestMethod "$smokeBase/health"
-      break
-    } catch {
-      if ([DateTime]::UtcNow -ge $deadline) { throw }
-      Start-Sleep -Milliseconds 500
-    }
-  } while ($true)
-
-  $health
-  Invoke-RestMethod "$smokeBase/api/capabilities"
-  Invoke-WebRequest "$smokeBase/" -UseBasicParsing |
-    Select-Object StatusCode, ContentType
-} finally {
-  if (-not $server.HasExited) { Stop-Process -Id $server.Id }
-}
-```
-
-如需额外验证开发页，再在同一环境中运行 `pnpm web:dev` 并访问
-`http://localhost:5173`。上面的 `JG_DEV_WEB_PORT=5173` 是后端允许该 Vite Origin 的必要
-条件。保留 `$jgSmokeData` 路径供交接审计；只有确认它由本轮创建且位于临时目录后才可清理。
-
-公开端点：
-
-```text
-API：http://127.0.0.1:17800
-Web：http://localhost:5173
-```
-
-只读检查：
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:17800/health
-Invoke-RestMethod http://127.0.0.1:17800/api/capabilities
-```
-
-验收记录只能包含 HTTP 状态、应用名、公开版本、协议版本、认证模式和 Lane 公开状态。不得
-记录 cookie、设备凭据、完整数据库内容或用户输入。
-
-停止使用 `停止.bat`。不要留下后台进程。
+执行 pnpm smoke，它使用新的系统临时目录、独立端口与公开 profile，验证健康接口、HTML 首页并退出。无须登录、配对或发起推理。另需配置模型时见 [拉取清单](MODELS.md)。
 
 ## 8. Public-safe Agent 状态
 
@@ -306,7 +229,7 @@ Release 签名还要求用户自己的 JDK 17、Android SDK 34 和仓库外 keys
 ## 12. 标准交接回复
 
 ```text
-酒馆 v0.2 已安装到：<绝对路径>
+酒馆 v0.3 已安装到：<绝对路径>
 源码版本：<tag/commit>
 数据目录：<隔离或标准路径>
 本机入口：http://localhost:5173

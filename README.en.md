@@ -17,9 +17,11 @@ front-end ecosystem; Jiuguan currently focuses on server-side state, context orc
 controlled autonomy and one source of truth shared by PC and phone.
 
 > [!IMPORTANT]
-> This public `v0.2.0` repository contains no user sessions, character cards, worldbooks, presets,
+> This public `v0.3.0` repository contains no user sessions, character cards, worldbooks, presets,
 > learned Skills, installed plugins, API keys, device credentials, private hostnames or signing
 > material. Empty asset lists on first launch are expected.
+
+[Agent installation and model checklist](docs/MODELS.md)
 
 ## Source update
 
@@ -41,7 +43,7 @@ Session transfer, screenplay editing, storyboards and optional local media integ
 The normal chat path works after the user configures a Provider. Experimental autonomous lanes
 start fail-closed:
 
-| Capability | v0.2 default |
+| Capability | v0.3 default |
 |---|---|
 | Interactive Agent / bounded tool loop | Off |
 | Preference and Style model learning | Off |
@@ -80,8 +82,8 @@ Set-Location jiuguan
 
 pnpm install --frozen-lockfile
 pnpm public:verify
-pnpm typecheck
 pnpm build
+pnpm smoke
 ```
 
 Then run `一键启动.bat`. The local UI opens at `http://localhost:5173` and the API binds to
@@ -93,7 +95,7 @@ user-selected remote model runs offline.
 
 ## Mobile access
 
-The recommended v0.2 mobile path is a browser over Tailscale private HTTPS. Join the PC and phone
+The recommended v0.3 mobile path is a browser over Tailscale private HTTPS. Join the PC and phone
 to the same tailnet, enable MagicDNS and HTTPS Certificates, then run `私有远程启动.bat`. Jiuguan
 does not enable Funnel or public port mapping.
 

@@ -1,8 +1,8 @@
-# Jiuguan v0.2 clean-release manifest
+# Jiuguan v0.3 clean-release manifest
 
 ## Provenance
 
-- Public version: `0.2.0`（公开预览版；内部开发线版本号与公开版解耦）
+- Public version: `0.3.0`（公开预览版；内部开发线版本号与公开版解耦）
 - Source-only feature update on the existing public branch. No private Git history imported.
 - The export uses a tracked source allowlist and preserves public asset defaults.
 - Optional engines, recordings, weights, private workflow graphs and user data are excluded.

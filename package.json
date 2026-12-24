@@ -1,7 +1,7 @@
 {
   "name": "jiuguan",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "packageManager": "pnpm@10.33.0",
   "description": "酒馆提示词Agent - 下一代剧本游玩平台（headless-first MVP）",
   "type": "module",
@@ -12,7 +12,10 @@
     "plugins/*"
   ],
   "scripts": {
-    "embed:pull": "node --experimental-strip-types --experimental-transform-types tools/cli/embed-model-pull.ts",
+    "models": "node --experimental-strip-types --experimental-transform-types tools/models.mjs",
+    "smoke": "node tools/smoke.mjs",
+    "embed:pull": "node tools/models.mjs pull memory",
+    "embed:pull:custom": "node --experimental-strip-types --experimental-transform-types tools/cli/embed-model-pull.ts",
     "build:runtime-deps": "pnpm --filter @jiuguan/mobile-contracts build && pnpm --filter @jiuguan/prompt build",
     "typecheck": "pnpm build:runtime-deps && pnpm check:imports && tsc -p tsconfig.typecheck.json",
     "check:imports": "node --experimental-strip-types --experimental-transform-types tools/architecture/check-import-boundaries.ts",
